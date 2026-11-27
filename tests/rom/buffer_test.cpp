@@ -198,6 +198,11 @@ TEST_F(RomBuffer, EveryRecordKindReadsBackAsItWasWritten) {
                          .palette = {}};
   for (std::size_t i = 0; i < frame.palette.size(); ++i) frame.palette[i] = static_cast<std::uint8_t>(i * 7u);
   const ResetRecord reset{.after = cpu, .vpos = 0};
+  Joypad held;
+  held.b = true;
+  held.r = true;
+  PadsRecord pads{.port = JoypadPort::Two, .plugged = true, .pad = {}};
+  static_cast<void>(held.asBytes(pads.pad));
   const SoundAccessRecord sound{.address = 0x00F3u, .value = 0x01u, .write = true};
   Spc700State before;
   before.pc = 0xFFC0u;
@@ -222,6 +227,7 @@ TEST_F(RomBuffer, EveryRecordKindReadsBackAsItWasWritten) {
   ASSERT_NE(state, nullptr);
   std::copy_n(std::vector<std::uint8_t>{1, 2, 3, 4, 5}.begin(), 5, state);
   ASSERT_TRUE(putRecord(stream, RecordKind::Reset, reset));
+  ASSERT_TRUE(putRecord(stream, RecordKind::Pads, pads));
   std::uint8_t* const ram = putBytes(stream, RecordKind::KeyOnMemory, 65536u);
   ASSERT_NE(ram, nullptr);
   for (std::size_t i = 0; i < 65536u; ++i) ram[i] = static_cast<std::uint8_t>(i ^ (i >> 8));
@@ -279,6 +285,11 @@ TEST_F(RomBuffer, EveryRecordKindReadsBackAsItWasWritten) {
   EXPECT_EQ(std::vector<std::uint8_t>(keyframe.begin(), keyframe.end()), (std::vector<std::uint8_t>{1, 2, 3, 4, 5}));
   ASSERT_EQ(r.kind(), RecordKind::Reset);
   EXPECT_EQ(r.payload<ResetRecord>().after.a, 0xBEEFu);
+  ASSERT_EQ(r.kind(), RecordKind::Pads);
+  const PadsRecord p = r.payload<PadsRecord>();
+  EXPECT_EQ(p.port, JoypadPort::Two);
+  EXPECT_TRUE(p.plugged);
+  EXPECT_EQ(Joypad::fromBytes(p.pad), std::optional<Joypad>(held));
   ASSERT_EQ(r.kind(), RecordKind::KeyOnMemory);
   const std::span<const std::uint8_t> memory = r.bytes(65536u);
   EXPECT_EQ(memory[0x1234u], static_cast<std::uint8_t>(0x1234u ^ 0x12u));

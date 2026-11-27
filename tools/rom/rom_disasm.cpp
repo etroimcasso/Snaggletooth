@@ -2834,37 +2834,48 @@ CartridgeDisassembly disassembleCartridge(const CartridgeRequest& request) {
   // The routines that built what the run carried, run again by the toolkit
   // once for every value every path bounds their index to, from the machine
   // as the run entered them; and what the code proves about a transfer from
-  // work RAM the run never started. The second run's other findings are the
-  // first run's, which stand. Over a host's run, and without a run of its own,
-  // the plan is made and its notes said, and nothing is run. The second run's outcomes join those the records hold, and its notes
-  // stand after the plan's, after the records' notes of the same kind.
+  // work RAM the run never started. The plan is made whenever there is a run
+  // or a record, and its notes said. With a run of its own the cartridge runs
+  // again, the second run's other findings being the first run's, which stand;
+  // over a host's run the values are the host's `enumerate`, where it gives
+  // one; otherwise nothing is run. The values' outcomes join those the records
+  // hold, and their notes stand after the plan's, after the records' notes of
+  // the same kind.
   if (hasRun(request)) {
     std::vector<std::string> enumerationNotes;
-    const EnumerationPlan plan = enumerationPlan(out, *proven, out.notes);
+    out.plan = enumerationPlan(out, *proven, out.notes);
+    const EnumerationPlan& plan = out.plan;
+    std::optional<RunObservation> second;
     if (request.observed == nullptr && own && !plan.routines.empty()) {
-      RunObservation second = observeRun(request.rom, request.runMasterCycles, request.input, enumerationNotes,
-                                         request.progress, plan, firstInstructions, firstDivergences);
-      out.enumeration = EnumerationCount{.planned = second.variantsPlanned,
-                                         .run = second.variantsRun,
-                                         .returned = second.variantsReturned,
-                                         .confined = second.variantsConfined,
-                                         .cycles = second.enumerationCycles};
+      second = observeRun(request.rom, request.runMasterCycles, request.input, enumerationNotes, request.progress, plan,
+                          firstInstructions, firstDivergences);
+    } else if (request.observed != nullptr && request.enumerate && !plan.routines.empty()) {
+      second = request.enumerate(plan, enumerationNotes, request.progress);
+    }
+    if (second) {
+      out.enumeration = EnumerationCount{.planned = second->variantsPlanned,
+                                         .run = second->variantsRun,
+                                         .returned = second->variantsReturned,
+                                         .confined = second->variantsConfined,
+                                         .cycles = second->enumerationCycles};
       if (out.enumerated.empty()) {
-        out.enumerated = second.enumerated;
+        out.enumerated = second->enumerated;
       } else {
         RunObservation joined;
         joined.enumerated = std::move(out.enumerated);
         RunObservation more;
-        more.enumerated = second.enumerated;
+        more.enumerated = second->enumerated;
         joinObservation(joined, more);
         out.enumerated = std::move(joined.enumerated);
       }
-      own->observation.enumerated = std::move(second.enumerated);
-      own->observation.variantsPlanned = second.variantsPlanned;
-      own->observation.variantsRun = second.variantsRun;
-      own->observation.variantsReturned = second.variantsReturned;
-      own->observation.variantsConfined = second.variantsConfined;
-      own->observation.enumerationCycles = second.enumerationCycles;
+      if (own) {
+        own->observation.enumerated = std::move(second->enumerated);
+        own->observation.variantsPlanned = second->variantsPlanned;
+        own->observation.variantsRun = second->variantsRun;
+        own->observation.variantsReturned = second->variantsReturned;
+        own->observation.variantsConfined = second->variantsConfined;
+        own->observation.enumerationCycles = second->enumerationCycles;
+      }
     }
     sayRunNotes(&RunRecord::enumerationNotes, own ? &enumerationNotes : nullptr);
     if (own) own->enumerationNotes = std::move(enumerationNotes);

@@ -366,6 +366,29 @@ struct BufferedRun::Impl final : BusObserver, InstructionObserver, ApuObserver {
   std::atomic<std::uint64_t> keyframesDiffered{0};
   bool keyframeNoted = false;
 
+  // The plan and the snapshots, on the shadow thread. `baseState` is the last
+  // whole machine the run was handed — the state it was bound at, then each
+  // keyframe — `baseMaster` the run's master cycles at the instant it was
+  // taken, and `baseSequence` the events told before it. `resetMaster` is the
+  // run's master cycles at the last reset, where the machine's own counter
+  // starts again from zero. `padEvents` holds every pad told; those from
+  // `resolvedPads` on were told inside the step the shadow thread is playing,
+  // and take effect after its boundary.
+  bool awaitPlan = false;
+  std::unique_ptr<SnesState> baseState;
+  std::uint64_t baseMaster = 0;
+  std::uint64_t baseSequence = 0;
+  std::uint32_t baseFrame = 0;
+  std::uint64_t resetMaster = 0;
+  std::uint64_t sequence = 0;
+  bool stepUnderway = false;
+  std::vector<PadEvent> padEvents;
+  std::size_t resolvedPads = 0;
+  std::vector<ResetEvent> resetEvents;
+  std::unique_ptr<Snes> rebuilder;
+  std::atomic<std::uint64_t> snapshotsTaken{0};
+  std::atomic<std::uint64_t> snapshotsRefused{0};
+
   // A request for the observation, and the threads' answers.
   std::mutex requestOrder;  // one request at a time
   mutable std::mutex mutex;
@@ -383,6 +406,15 @@ struct BufferedRun::Impl final : BusObserver, InstructionObserver, ApuObserver {
   std::vector<std::string> cpuNotes;
   RunObservation soundPart;
   std::vector<std::string> soundNotes;
+  // The planned routines' records and the pads, as the request copied them;
+  // read by `enumerate()` under `requestOrder`.
+  std::vector<Planned> cpuPlanned;
+  std::vector<PadEvent> cpuPads;
+  // The plan, handed to the shadow thread between two of its blocks.
+  bool planGiven = false;
+  std::optional<EnumerationPlan> pendingPlan;
+  std::atomic<bool> planWaiting{false};
+  bool planObserved = false;  // an observation answered after the plan; under `requestOrder`
   bool stopping = false;
   std::string failure;  // the first a thread of the run met
 
@@ -393,7 +425,8 @@ struct BufferedRun::Impl final : BusObserver, InstructionObserver, ApuObserver {
       : machine(m),
         rom(image),
         directory(std::move(where)),
-        budget(options.memoryBytes, options.diskBytes, options.atLimit) {
+        budget(options.memoryBytes, options.diskBytes, options.atLimit),
+        awaitPlan(options.awaitPlan) {
     budget.setMemoryLevel(options.memoryLevelPercent);
     std::error_code error;
     std::filesystem::create_directories(directory, error);
@@ -409,6 +442,7 @@ struct BufferedRun::Impl final : BusObserver, InstructionObserver, ApuObserver {
     window = windowAt(machine, state.apu.cpu.pc, state.apu.cpu.pc);
     core = std::make_unique<Core>(MachineView{*kept, window}, rom);
     keyframeState = std::make_unique<SnesState>(state);
+    baseState = std::make_unique<SnesState>(state);
     poolThreads = poolSize(options.threads);
     pool = std::make_unique<Pool>(poolThreads, budget, core->board, rom.size(), state, window);
     shadowThread = std::thread([this] { shadowBody(); });
@@ -537,6 +571,41 @@ struct BufferedRun::Impl final : BusObserver, InstructionObserver, ApuObserver {
     if (!putRecord(*soundStream, RecordKind::SoundReset, sound)) markFull();
   }
 
+  void joypad(JoypadPort port, const std::optional<Joypad>& pad) {
+    if (stopped || isFull()) return;
+    PadsRecord record{.port = port, .plugged = pad.has_value(), .pad = {}};
+    if (pad) static_cast<void>(pad->asBytes(record.pad));
+    if (!putRecord(*cpuStream, RecordKind::Pads, record)) markFull();
+  }
+
+  void plan(const EnumerationPlan& given) {
+    {
+      std::lock_guard lock(mutex);
+      if (stopping) throw std::logic_error("a plan for a run that is finished");
+      if (planGiven) throw std::logic_error("a run is given its plan once");
+      planGiven = true;
+      if (!given.routines.empty()) {
+        pendingPlan = given;
+        planWaiting.store(true, std::memory_order_release);
+      }
+    }
+    wake.notify_all();
+  }
+
+  RunObservation enumerate(const EnumerationPlan& given, std::vector<std::string>& notes,
+                           const ProgressSink& progress) {
+    std::lock_guard one(requestOrder);
+    {
+      std::lock_guard lock(mutex);
+      if (stopping) throw std::logic_error("values for a run that is finished");
+    }
+    if (!planObserved) throw std::logic_error("values asked of a run before an observation after its plan");
+    RunObservation out;
+    SessionPads pads{cpuPads};
+    detail::runValues(out, cpuPlanned, &given, given.recordedClasses, rom, core->board, pads, notes, progress);
+    return out;
+  }
+
   void setLimits(std::uint64_t memoryBytes, std::uint64_t diskBytes) {
     if (stopped) throw std::logic_error("new ceilings for a run that is finished");
     budget.setLimits(memoryBytes, diskBytes);
@@ -606,6 +675,7 @@ struct BufferedRun::Impl final : BusObserver, InstructionObserver, ApuObserver {
       soundStream->flush();
     }
     std::unique_lock lock(mutex);
+    const bool withPlan = planGiven;
     cpuTarget = cpuStream->handed();
     soundTarget = soundStream->handed();
     cpuAnswered = false;
@@ -622,7 +692,9 @@ struct BufferedRun::Impl final : BusObserver, InstructionObserver, ApuObserver {
       cpuPart = RunObservation{};
       core->assembleCpu(cpuPart);
       cpuNotes = core->notes;
+      copyPlanned();
     }
+    if (withPlan) planObserved = true;
     if (!soundAnswered) {
       soundPart = RunObservation{};
       core->assembleSound(soundPart);
@@ -730,6 +802,10 @@ struct BufferedRun::Impl final : BusObserver, InstructionObserver, ApuObserver {
 
   void shadowBody() {
     try {
+      if (awaitPlan) {
+        std::unique_lock lock(mutex);
+        wake.wait(lock, [&] { return planGiven || stopping; });
+      }
       CpuStart start{.file = kept->cpu, .ordinal = 0, .prefix = {}};
       Cpu65816State playedFile = kept->cpu;
       // The pool's checks and the tree wait on the order this thread plays in,
@@ -763,7 +839,63 @@ struct BufferedRun::Impl final : BusObserver, InstructionObserver, ApuObserver {
     if (const std::optional<std::size_t> index = ir::Provenance::workRamIndex(a.address)) kept->wram[*index] = a.value;
   }
 
+  // A plan handed since the last block: kept from this block on.
+  void installPlan() {
+    if (!planWaiting.load(std::memory_order_acquire)) return;
+    std::optional<EnumerationPlan> given;
+    {
+      std::lock_guard lock(mutex);
+      given = std::move(pendingPlan);
+      pendingPlan.reset();
+      planWaiting.store(false, std::memory_order_relaxed);
+    }
+    if (!given) return;
+    core->enumerating.emplace(*given);
+    core->enumerating->spent = core->spent;
+    core->lockstep.enumerating = &*core->enumerating;
+  }
+
+  // The pads told inside the step that has just ended take effect after it.
+  void resolvePads() {
+    for (; resolvedPads < padEvents.size(); ++resolvedPads) {
+      padEvents[resolvedPads].master = core->spent;
+      padEvents[resolvedPads].frame = core->frame;
+    }
+  }
+
+  // The snapshot of the planned routine whose first entry this boundary is: the
+  // machine rebuilt from the last whole machine, checked against the entry's
+  // record and the kept work RAM, and the shadow as this thread holds it.
+  void takeSnapshot(const BoundaryRecord& boundary) {
+    Enumerating& enumerating = *core->enumerating;
+    Planned& due = enumerating.planned[*core->lockstep.snapshotDue];
+    core->lockstep.snapshotDue.reset();
+    if (!rebuilder) rebuilder = std::make_unique<Snes>(SnesConfig{.rom = rom, .region = machine.region()});
+    std::string why;
+    const std::span<const PadEvent> pads(padEvents.data(), resolvedPads);
+    if (!rebuildAt(*rebuilder, *baseState, baseMaster, baseSequence, pads, resetEvents, core->spent, boundary.after,
+                   kept->wram, why)) {
+      due.rebuildFailed = true;
+      snapshotsRefused.fetch_add(1u, std::memory_order_relaxed);
+      core->notes.push_back("enumerate " + due.routine.label +
+                            ": the machine at its entry could not be rebuilt from the keyframe at frame " +
+                            std::to_string(baseFrame) + ": " + why + "; nothing run");
+      return;
+    }
+    auto snapshot = std::make_shared<Snapshot>(Snapshot{.state = rebuilder->state(),
+                                                        .shadow = core->shadow,
+                                                        .returnTo = enumerating.dueReturn,
+                                                        .enteredFrom = enumerating.dueSite,
+                                                        .entryS = boundary.after.s,
+                                                        .frame = core->frame,
+                                                        .spent = core->spent});
+    snapshot->shadow.carries = nullptr;
+    due.snapshot = std::move(snapshot);
+    snapshotsTaken.fetch_add(1u, std::memory_order_relaxed);
+  }
+
   void playCpu(std::span<const std::uint8_t> block, const CpuChecks& checks, Cpu65816State& playedFile) {
+    installPlan();
     std::size_t step = 0;
     std::size_t tapeAt = 0;
     for (RecordReader r{block}; r.more();) {
@@ -773,6 +905,7 @@ struct BufferedRun::Impl final : BusObserver, InstructionObserver, ApuObserver {
           const BusAccess a = r.payload<BusAccess>();
           keepWrite(a);
           core->recorder.access(a);
+          stepUnderway = true;
           break;
         }
         case RecordKind::EngineAccess: {
@@ -781,12 +914,25 @@ struct BufferedRun::Impl final : BusObserver, InstructionObserver, ApuObserver {
           kept->dma[e.access.channel].bbad = e.bbad;
           keepWrite(e.access);
           core->recorder.access(e.access);
+          stepUnderway = true;
           break;
         }
         case RecordKind::Internal: {
           const InternalRecord internal = r.payload<InternalRecord>();
           core->recorder.internal(internal.address,
                                   internal.has ? std::optional<CycleKind>(internal.kind) : std::nullopt);
+          stepUnderway = true;
+          break;
+        }
+        case RecordKind::Pads: {
+          const PadsRecord record = r.payload<PadsRecord>();
+          PadEvent event{.master = core->spent,
+                         .frame = core->frame,
+                         .port = record.port,
+                         .pad = record.plugged ? Joypad::fromBytes(record.pad) : std::nullopt,
+                         .sequence = ++sequence};
+          padEvents.push_back(event);
+          if (!stepUnderway) resolvedPads = padEvents.size();
           break;
         }
         case RecordKind::FrameStart: {
@@ -813,6 +959,9 @@ struct BufferedRun::Impl final : BusObserver, InstructionObserver, ApuObserver {
           core->boundary(playedFile, boundary.after, boundary.masterCycles, &c, &checks.tape, tapeAt);
           tapeAt += c.calls;
           playedFile = boundary.after;
+          stepUnderway = false;
+          resolvePads();
+          if (core->enumerating && core->lockstep.snapshotDue) takeSnapshot(boundary);
           playedMaster.store(core->spent, std::memory_order_relaxed);
           break;
         }
@@ -828,6 +977,13 @@ struct BufferedRun::Impl final : BusObserver, InstructionObserver, ApuObserver {
                                     std::to_string(header.frame));
             }
           }
+          // The keyframe is the base the next entry's machine is rebuilt from:
+          // the machine's own counter, from the last reset, places it in the
+          // run's master cycles, inside a step when the host's call stopped there.
+          std::swap(keyframeState, baseState);
+          baseMaster = resetMaster + header.master;
+          baseSequence = sequence;
+          baseFrame = header.frame;
           break;
         }
         case RecordKind::Reset: {
@@ -836,6 +992,10 @@ struct BufferedRun::Impl final : BusObserver, InstructionObserver, ApuObserver {
           kept->vpos = reset.vpos;
           core->afterReset();
           playedFile = reset.after;
+          stepUnderway = false;
+          resolvePads();
+          resetEvents.push_back(ResetEvent{.master = core->spent, .sequence = ++sequence});
+          resetMaster = core->spent;
           break;
         }
         default: r.skip(kind); break;
@@ -890,8 +1050,19 @@ struct BufferedRun::Impl final : BusObserver, InstructionObserver, ApuObserver {
     cpuPart = RunObservation{};
     core->assembleCpu(cpuPart);
     cpuNotes = core->notes;
+    copyPlanned();
     cpuAnswered = true;
     answered.notify_all();
+  }
+
+  // The planned routines' records and the pads that took effect, for `enumerate()`.
+  void copyPlanned() {
+    if (core->enumerating) {
+      cpuPlanned = core->enumerating->planned;
+    } else {
+      cpuPlanned.clear();
+    }
+    cpuPads.assign(padEvents.begin(), padEvents.begin() + static_cast<std::ptrdiff_t>(resolvedPads));
   }
 
   void answerSound(std::uint64_t played, bool broken) {
@@ -931,6 +1102,15 @@ void BufferedRun::keyframe() { impl_->keyframe(); }
 
 void BufferedRun::reset() { impl_->reset(); }
 
+void BufferedRun::joypad(JoypadPort port, const std::optional<Joypad>& pad) { impl_->joypad(port, pad); }
+
+void BufferedRun::plan(const EnumerationPlan& plan) { impl_->plan(plan); }
+
+RunObservation BufferedRun::enumerate(const EnumerationPlan& plan, std::vector<std::string>& notes,
+                                      const ProgressSink& progress) {
+  return impl_->enumerate(plan, notes, progress);
+}
+
 std::uint32_t BufferedRun::frame() const noexcept { return impl_->frames; }
 
 bool BufferedRun::full() const noexcept { return impl_->isFull(); }
@@ -962,7 +1142,9 @@ BufferedRun::Progress BufferedRun::progress() const noexcept {
                   .diskWritten = impl_->cpuStream->diskWritten() + impl_->soundStream->diskWritten(),
                   .keyframesDiffered = impl_->keyframesDiffered.load(std::memory_order_relaxed),
                   .threads = impl_->poolThreads,
-                  .threadsLowered = budget.threadsLowered()};
+                  .threadsLowered = budget.threadsLowered(),
+                  .snapshotsTaken = impl_->snapshotsTaken.load(std::memory_order_relaxed),
+                  .snapshotsRefused = impl_->snapshotsRefused.load(std::memory_order_relaxed)};
 }
 
 RunObservation BufferedRun::observation(std::vector<std::string>& notes) { return impl_->observation(notes); }

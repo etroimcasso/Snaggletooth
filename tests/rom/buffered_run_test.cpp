@@ -57,7 +57,7 @@ struct Hosted {
 BufferedRunOptions withThreads(unsigned threads) {
   return BufferedRunOptions{
       .memoryBytes = 1'000'000'000, .diskBytes = 64'000'000'000, .threads = threads, .atLimit = AtLimit::Refuse,
-      .memoryLevelPercent = 100};
+      .memoryLevelPercent = 100, .awaitPlan = false};
 }
 
 // The host `observeRun` is: the machine stepped to the budget, each frame's pads
@@ -470,7 +470,7 @@ TEST_F(RomBufferedRun, ABufferThatGoesThroughFilesPlaysEveryRecord) {
   const RunObservation own = observeRun(rom, 12u * kFrame, script, ownNotes);
   const Hosted throughFiles = bufferedSteps(rom, 12u * kFrame, script, dir_,
                                         BufferedRunOptions{.memoryBytes = 1'000'000, .diskBytes = 256'000'000, .threads = 1,
-                                                           .atLimit = AtLimit::Refuse, .memoryLevelPercent = 100});
+                                                           .atLimit = AtLimit::Refuse, .memoryLevelPercent = 100, .awaitPlan = false});
   expectSameObservation(own, throughFiles.observation, "1 MB of RAM");
   EXPECT_EQ(throughFiles.notes, ownNotes);
   EXPECT_GT(throughFiles.progress.diskWritten, 0u) << "the run went through files";
@@ -488,7 +488,7 @@ TEST_F(RomBufferedRun, ABufferThatFillsLeavesTheObservationOfWhatCameBefore) {
   Snes machine{SnesConfig{.rom = rom}};
   BufferedRun run{machine, rom, dir_,
                   BufferedRunOptions{.memoryBytes = 1'000'000, .diskBytes = 3'000'000, .threads = 2,
-                                     .atLimit = AtLimit::Refuse, .memoryLevelPercent = 100}};
+                                     .atLimit = AtLimit::Refuse, .memoryLevelPercent = 100, .awaitPlan = false}};
   std::uint64_t spent = 0;
   std::uint32_t frame = 0;
   std::uint32_t wraps = 0;  // the beam's wraps, counted here
@@ -550,7 +550,7 @@ TEST_F(RomBufferedRun, AKeepingHostThatStopsAtTheCeilingsGetsTheWholeObservation
     const std::string what = std::to_string(memory / 1'000'000u) + " MB and no files";
     const Kept kept = keepingSteps(rom, 12u * kFrame, script, dir_,
                                    BufferedRunOptions{.memoryBytes = memory, .diskBytes = 0, .threads = 2,
-                                                      .atLimit = AtLimit::Keep, .memoryLevelPercent = 100},
+                                                      .atLimit = AtLimit::Keep, .memoryLevelPercent = 100, .awaitPlan = false},
                                    KeepingHost{.stops = true, .limitsAt = 0, .larger = {}, .smaller = {}});
     EXPECT_GT(kept.stopsMade, 0u) << what;
     expectSameObservation(own, kept.hosted.observation, what);
@@ -566,7 +566,7 @@ TEST_F(RomBufferedRun, AKeepingHostThatNeverStopsKeepsEveryCallsRecords) {
   const RunObservation own = observeRun(rom, 12u * kFrame, script, ownNotes);
   const Kept kept = keepingSteps(rom, 12u * kFrame, script, dir_,
                                  BufferedRunOptions{.memoryBytes = 3'000'000, .diskBytes = 0, .threads = 2,
-                                                    .atLimit = AtLimit::Keep, .memoryLevelPercent = 100},
+                                                    .atLimit = AtLimit::Keep, .memoryLevelPercent = 100, .awaitPlan = false},
                                  KeepingHost{.stops = false, .limitsAt = 0, .larger = {}, .smaller = {}});
   EXPECT_TRUE(kept.atLimitSeen) << "the ceilings were passed";
   expectSameObservation(own, kept.hosted.observation, "past the ceilings");
@@ -582,7 +582,7 @@ TEST_F(RomBufferedRun, CeilingsChangedInTheMiddleLoseNothing) {
     const std::string what = stops ? "stopping" : "never stopping";
     const Kept kept = keepingSteps(rom, 12u * kFrame, script, dir_,
                                    BufferedRunOptions{.memoryBytes = 8'000'000, .diskBytes = 0, .threads = 2,
-                                                      .atLimit = AtLimit::Keep, .memoryLevelPercent = 100},
+                                                      .atLimit = AtLimit::Keep, .memoryLevelPercent = 100, .awaitPlan = false},
                                    KeepingHost{.stops = stops,
                                                .limitsAt = 4u * kFrame,
                                                .larger = {64'000'000, 64'000'000},
@@ -673,7 +673,7 @@ TEST_F(RomBufferedRun, AFailureKeepsWhatWasPlayedBeforeIt) {
   Snes machine{SnesConfig{.rom = rom}};
   BufferedRun run{machine, rom, dir_,
                   BufferedRunOptions{.memoryBytes = 0, .diskBytes = 256'000'000, .threads = 1,
-                                     .atLimit = AtLimit::Refuse, .memoryLevelPercent = 100}};
+                                     .atLimit = AtLimit::Refuse, .memoryLevelPercent = 100, .awaitPlan = false}};
   std::filesystem::remove_all(dir_ / "cpu");
   { std::ofstream(dir_ / "cpu") << "a file, not a directory"; }
   std::uint64_t spent = 0;

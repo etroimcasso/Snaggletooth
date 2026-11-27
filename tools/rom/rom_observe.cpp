@@ -4,6 +4,7 @@
 #include <array>
 #include <cstdio>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -40,13 +41,8 @@ std::string scratchRanges(const std::vector<bool>& scratch) {
 }
 
 // The second run's end. The run is held to the first's counts, and nothing
-// runs when they differ. Otherwise every planned routine the run entered runs
-// once for each value of each of its inputs, on one second machine restored
-// from the routine's snapshot each time; a routine the run never entered is
-// noted, its values counted as planned. A value whose extents equal, field for
-// field, those of an outcome of the same routine, register, width and call
-// joins that outcome. After a routine's values, the scratch its kept values
-// wrote is noted once.
+// runs when they differ. Otherwise the planned routines' values run with the
+// script's pads (`runValues`).
 void enumerate(RunObservation& observation, const Enumerating& enumerating, std::span<const std::uint16_t> recordedClasses,
                const Lockstep& lockstep, std::span<const std::uint8_t> rom, const CartridgeBoard& board,
                const InputScript& input, std::vector<std::string>& notes, const ProgressSink& progress,
@@ -58,18 +54,36 @@ void enumerate(RunObservation& observation, const Enumerating& enumerating, std:
                     "; nothing enumerated");
     return;
   }
+  ScriptPads pads{input};
+  runValues(observation, enumerating.planned, nullptr, recordedClasses, rom, board, pads, notes, progress);
+}
+
+}  // namespace
+
+namespace detail {
+
+void runValues(RunObservation& observation, std::span<const Planned> planned, const EnumerationPlan* inputs,
+               std::span<const std::uint16_t> recordedClasses, std::span<const std::uint8_t> rom,
+               const CartridgeBoard& board, PadsSource& pads, std::vector<std::string>& notes,
+               const ProgressSink& progress) {
   Snes sandbox{SnesConfig{.rom = rom}};
-  for (const Planned& planned : enumerating.planned) {
-    const PlannedRoutine& routine = *planned.routine;
-    if (!planned.snapshot) {
-      notes.push_back("enumerate " + routine.label + ": the second run did not enter it; nothing run");
-      for (const EnumerationInput& in : routine.inputs) observation.variantsPlanned += in.values.size();
+  for (const Planned& entry : planned) {
+    const PlannedRoutine* routine = &entry.routine;
+    if (inputs != nullptr) {
+      const auto named = std::find_if(inputs->routines.begin(), inputs->routines.end(),
+                                      [&](const PlannedRoutine& r) { return r.address == entry.routine.address; });
+      if (named == inputs->routines.end()) continue;
+      routine = &*named;
+    }
+    if (!entry.snapshot) {
+      if (!entry.rebuildFailed) notes.push_back("enumerate " + routine->label + ": the run did not enter it; nothing run");
+      for (const EnumerationInput& in : routine->inputs) observation.variantsPlanned += in.values.size();
       continue;
     }
-    const Snapshot& snapshot = *planned.snapshot;
+    const Snapshot& snapshot = *entry.snapshot;
     std::vector<bool> scratch(0x20000u, false);
     std::uint64_t wroteScratch = 0;
-    for (const EnumerationInput& in : routine.inputs) {
+    for (const EnumerationInput& in : routine->inputs) {
       for (const std::uint32_t value : in.values) {
         ++observation.variantsPlanned;
         const VariantSetting setting{.reg = in.reg, .bits = in.bits, .value = value};
@@ -87,8 +101,8 @@ void enumerate(RunObservation& observation, const Enumerating& enumerating, std:
         ++observation.variantsRun;
         bool wrote = false;
         std::optional<EnumeratedRun> run =
-            runVariant(snapshot, planned, recordedClasses, scratch, wrote, setting, sandbox, step, rec, copy, rom, board,
-                       input, routine.label, notes, observation.enumerationCycles);
+            runVariant(snapshot, entry, recordedClasses, scratch, wrote, setting, sandbox, step, rec, copy, rom, board,
+                       pads, routine->label, notes, observation.enumerationCycles);
         sandbox.setObserver(nullptr);
         if (progress) progress(Progress{.stage = "enumerating", .spent = 0, .budget = 0});
         if (!run) continue;
@@ -110,14 +124,68 @@ void enumerate(RunObservation& observation, const Enumerating& enumerating, std:
       }
     }
     if (wroteScratch > 0) {
-      notes.push_back("enumerate " + routine.label + ": " + std::to_string(wroteScratch) +
+      notes.push_back("enumerate " + routine->label + ": " + std::to_string(wroteScratch) +
                       (wroteScratch == 1u ? " value" : " values") + " wrote " + scratchRanges(scratch) +
                       ", extents the run never carried; not lifted");
     }
   }
 }
 
-}  // namespace
+bool rebuildAt(Snes& sandbox, const SnesState& base, std::uint64_t baseMaster, std::uint64_t baseSequence,
+               std::span<const PadEvent> pads, std::span<const ResetEvent> resets, std::uint64_t master,
+               const Cpu65816State& after, std::span<const std::uint8_t> wram, std::string& why) {
+  if (!sandbox.restore(base)) {
+    why = "the keyframe's save is not the cartridge's size";
+    return false;
+  }
+  std::size_t pad = 0;
+  std::size_t reset = 0;
+  while (pad < pads.size() && pads[pad].sequence <= baseSequence) ++pad;
+  while (reset < resets.size() && resets[reset].sequence <= baseSequence) ++reset;
+  std::uint64_t spent = baseMaster;
+  // Every event the sandbox has reached, the pads and the resets in the order told.
+  const auto give = [&] {
+    for (;;) {
+      const bool padDue = pad < pads.size() && pads[pad].master <= spent;
+      const bool resetDue = reset < resets.size() && resets[reset].master <= spent;
+      if (!padDue && !resetDue) return;
+      if (padDue && (!resetDue || pads[pad].sequence < resets[reset].sequence)) {
+        sandbox.setJoypad(pads[pad].port, pads[pad].pad);
+        ++pad;
+      } else {
+        sandbox.reset();
+        ++reset;
+      }
+    }
+  };
+  give();
+  while (spent < master) {
+    spent += sandbox.step();
+    give();
+  }
+  if (spent != master) {
+    why = "the step ending at master cycle " + std::to_string(spent) + " passed the entry's " + std::to_string(master);
+    return false;
+  }
+  const SnesState& state = sandbox.state();
+  if (!(state.cpu == after)) {
+    why = "the register file differs from the entry's record";
+    return false;
+  }
+  if (wram.size() != state.wram.size()) {
+    why = "the kept work RAM is not the machine's size";
+    return false;
+  }
+  for (std::size_t i = 0; i < wram.size(); ++i) {
+    if (state.wram[i] != wram[i]) {
+      why = "work RAM differs at " + text::address24(ir::Provenance::workRamAddress(i));
+      return false;
+    }
+  }
+  return true;
+}
+
+}  // namespace detail
 
 bool sameLanding(const Landing& a, const Landing& b) {
   return a.site == b.site && a.target == b.target &&
@@ -382,14 +450,15 @@ RunObservation observeRun(std::span<const std::uint8_t> rom, std::uint64_t maste
     if (run.enumerating && run.lockstep.snapshotDue) {
       const SnesState& after = machine.state();
       Planned& due = run.enumerating->planned[*run.lockstep.snapshotDue];
-      due.snapshot.emplace(Snapshot{.state = after,
-                                    .shadow = run.shadow,
-                                    .returnTo = run.enumerating->dueReturn,
-                                    .enteredFrom = run.enumerating->dueSite,
-                                    .entryS = after.cpu.s,
-                                    .frame = frame,
-                                    .spent = spent});
-      due.snapshot->shadow.carries = nullptr;
+      auto snapshot = std::make_shared<Snapshot>(Snapshot{.state = after,
+                                                          .shadow = run.shadow,
+                                                          .returnTo = run.enumerating->dueReturn,
+                                                          .enteredFrom = run.enumerating->dueSite,
+                                                          .entryS = after.cpu.s,
+                                                          .frame = frame,
+                                                          .spent = spent});
+      snapshot->shadow.carries = nullptr;
+      due.snapshot = std::move(snapshot);
       run.lockstep.snapshotDue.reset();
     }
   }

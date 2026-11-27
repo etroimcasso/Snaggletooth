@@ -21,6 +21,7 @@
 #include "rom/rom_observe.h"
 #include "rom/rom_observe_internal.h"
 #include "rom/rom_text.h"
+#include "run_test_support.h"
 
 namespace snaggletooth::disasm {
 namespace {
@@ -849,7 +850,7 @@ TEST(RomEnumerate, ADivergingVariantIsRefused) {
   }
   const PlannedRoutine routine{.address = 0x008100u, .label = "sub_008100", .inputs = {}};
   detail::Planned planned;
-  planned.routine = &routine;
+  planned.routine = routine;
   const detail::Snapshot snapshot{.state = machine.state(),
                                   .shadow = ir::Provenance{board, rom.size(), 64},
                                   .returnTo = 0x00804Du,
@@ -884,9 +885,11 @@ TEST(RomEnumerate, ADivergingVariantIsRefused) {
   std::uint64_t cycles = 0;
   std::vector<bool> scratch(0x20000u, false);
   bool wroteScratch = false;
+  const InputScript none;
+  detail::ScriptPads pads{none};
   const std::optional<EnumeratedRun> run =
       detail::runVariant(snapshot, planned, {}, scratch, wroteScratch, setting, sandbox, step, rec, copy, rom, board,
-                         InputScript{}, routine.label, notes, cycles);
+                         pads, routine.label, notes, cycles);
   sandbox.setObserver(nullptr);
   EXPECT_FALSE(run.has_value());
   EXPECT_EQ(notes, (std::vector<std::string>{
@@ -1050,62 +1053,6 @@ TEST(RomEnumerate, ARoutineAHandlerCallsKeepsItsWrites) {
     EXPECT_EQ(note.find("never saw"), std::string::npos) << note;
     EXPECT_EQ(note.find("$7E:0020"), std::string::npos) << note;
   }
-}
-
-// A loader that reads its index, then calls the instruction its own caller
-// returns to — the caller's `RTS` — between its two stores: the run of a value
-// ends at the return to its caller, with the stack back above the entry's,
-// not at the first arrival at that address.
-std::vector<std::uint8_t> reenteringImage() {
-  std::vector<std::uint8_t> rom = loRomImage(1);
-  put(rom, 0x0000u, {
-      0x18u, 0xFBu,                // $8000 CLC / XCE
-      0xC2u, 0x30u,                // $8002 REP #$30
-      0xA2u, 0xFFu, 0x1Fu,         // $8004 LDX #$1FFF
-      0x9Au,                       // $8007 TXS
-      0xA9u, 0x00u, 0x00u,         // $8008 LDA #$0000
-      0x5Bu,                       // $800B TCD
-      0x8Fu, 0x10u, 0x00u, 0x7Eu,  // $800C STA $7E:0010
-      0x20u, 0x00u, 0x81u,         // $8010 JSR !$8100
-      0x80u, 0xFEu,                // $8013 BRA *
-  });
-  put(rom, 0x0100u, {
-      0xAFu, 0x10u, 0x00u, 0x7Eu,  // $8100 LDA $7E:0010
-      0x29u, 0x01u, 0x00u,         // $8104 AND #$0001
-      0x0Au,                       // $8107 ASL A
-      0xAAu,                       // $8108 TAX
-      0xA9u, 0x00u, 0x00u,         // $8109 LDA #$0000
-      0xA0u, 0x00u, 0x00u,         // $810C LDY #$0000
-      0x20u, 0x00u, 0x82u,         // $810F JSR !$8200      the loader
-      0x60u,                       // $8112 RTS             where the loader returns, and what it calls
-  });
-  put(rom, 0x0200u, {
-      0xE2u, 0x20u,                // $8200 SEP #$20
-      0xBFu, 0x00u, 0x90u, 0x00u,  // $8202 LDA $00:9000,X  $11 for either entry
-      0x8Fu, 0x00u, 0x00u, 0x7Fu,  // $8206 STA $7F:0000
-      0x20u, 0x12u, 0x81u,         // $820A JSR !$8112      its caller's return address
-      0xA9u, 0x22u,                // $820D LDA #$22
-      0x8Fu, 0x01u, 0x00u, 0x7Fu,  // $820F STA $7F:0001
-      0xA9u, 0x00u,                // $8213 LDA #$00
-      0x8Fu, 0x00u, 0x43u, 0x00u,  // $8215 STA $00:4300    DMAP0
-      0x8Fu, 0x02u, 0x43u, 0x00u,  // $8219 STA $00:4302    A1T0 low
-      0x8Fu, 0x03u, 0x43u, 0x00u,  // $821D STA $00:4303    A1T0 high
-      0x8Fu, 0x06u, 0x43u, 0x00u,  // $8221 STA $00:4306    DAS0 high
-      0x8Fu, 0x21u, 0x21u, 0x00u,  // $8225 STA $00:2121    CGADD
-      0xA9u, 0x22u,                // $8229 LDA #$22
-      0x8Fu, 0x01u, 0x43u, 0x00u,  // $822B STA $00:4301    BBAD0 = CGDATA
-      0xA9u, 0x7Fu,                // $822F LDA #$7F
-      0x8Fu, 0x04u, 0x43u, 0x00u,  // $8231 STA $00:4304    A1B0
-      0xA9u, 0x02u,                // $8235 LDA #$02
-      0x8Fu, 0x05u, 0x43u, 0x00u,  // $8237 STA $00:4305    DAS0 low: 2
-      0xA9u, 0x01u,                // $823B LDA #$01
-      0x8Fu, 0x0Bu, 0x42u, 0x00u,  // $823D STA $00:420B    MDMAEN
-      0xC2u, 0x20u,                // $8241 REP #$20
-      0x60u,                       // $8243 RTS
-  });
-  rom[0x1000u] = 0x11u;  // $9000: entry 0's byte
-  rom[0x1002u] = 0x11u;  // $9002: entry 1's
-  return rom;
 }
 
 TEST(RomEnumerate, AReturnIsTheStackPointerAsWellAsTheAddress) {

@@ -322,15 +322,22 @@ struct CartridgeDisassembly {
   std::vector<StagedRange> staged;
   std::vector<StreamedRange> streamed;
   // The outcomes of the values the toolkit ran each planned routine for and
-  // kept — see `rom/rom_enumerate.h` and `rom/rom_observe.h` — this
-  // disassembly's second run's and every record's; empty without a run or a
-  // record. An outcome's sources join a file the runs recorded only where they
-  // leave its classes, its directory and its form as they are, and are
+  // kept — see `rom/rom_enumerate.h` and `rom/rom_observe.h` — those this
+  // disassembly ran — its second run's, or the host's through
+  // `CartridgeRequest::enumerate` — and every record's; empty without a run or
+  // a record. An outcome's sources join a file the runs recorded only where
+  // they leave its classes, its directory and its form as they are, and are
   // otherwise lifted as files of their own kind, `enumerated`, or refused with
-  // a note. `enumeration` counts how many values this disassembly's second run
-  // planned, ran and kept, and is zero without one.
+  // a note. `enumeration` counts the values this disassembly planned, ran and
+  // kept, and is zero when it ran none.
   std::vector<EnumeratedRun> enumerated;
   EnumerationCount enumeration;
+  // The routines the toolkit runs once for each value of each of their inputs
+  // (`rom/rom_enumerate.h`): made from the staged extents, the routines and
+  // the proven program whenever the request has a run or a record, before the
+  // files are lifted, so a request stopped as the lift begins carries it. Empty
+  // without a run or a record.
+  EnumerationPlan plan;
   // One lift of what the toolkit's run of a routine built: the file its sources were lifted into, the run and the extent
   // (indices into `enumerated`), and the class; made by the lift and read back by nothing.
   struct EnumeratedLift {
@@ -347,7 +354,7 @@ struct CartridgeDisassembly {
   // when the request made or was handed a run and asked for it to be kept
   // (`CartridgeRequest::recordRun`), and the disassembly was not stopped. The
   // observation is the run's as it gave it, with the outcomes and counts of the
-  // second run, and the notes are the two runs' own.
+  // values this disassembly ran, and the notes are the runs' own.
   std::optional<RunRecord> record;
 };
 
@@ -392,11 +399,21 @@ struct CartridgeRequest {
   // set, the cartridge is not booted for a run, `observeRun`,
   // `runMasterCycles` and `input` are not read, and `observedNotes` join the
   // notes where the run's own notes would. The tree is the one the disassembly
-  // writes from a run of its own that saw what the host's run saw, except that
-  // no routine is run again for the values its index takes: its `enumerated`
-  // lines are those the tree's records hold.
+  // writes from a run of its own that saw what the host's run saw; the values
+  // of the planned routines are run by `enumerate` where the host gives one,
+  // and otherwise not run, the `enumerated` lines being the tree's records'.
   const RunObservation* observed = nullptr;
   std::span<const std::string> observedNotes;
+  // How the values of `plan` are run when the disassembly was handed a host's
+  // run (`observed`): given the plan and the sinks, answers an observation
+  // whose `enumerated` and five enumeration counts are the outcomes and counts
+  // of the values it ran, as the toolkit's second run answers them, with the
+  // values' notes in `notes` in the order made. The rest of the answer is not
+  // read. Without it a host's run runs no routine again. Not read for a run
+  // the disassembly makes itself, which runs the cartridge again.
+  std::function<RunObservation(const EnumerationPlan& plan, std::vector<std::string>& notes,
+                               const ProgressSink& progress)>
+      enumerate;
   // The records the tree holds (`rom/rom_record.h`), which `treeRequest` reads:
   // the disassembly is made from them and its own run together, so the tree
   // holds what every run over it found. A disassembly without a run of its own
@@ -416,7 +433,9 @@ struct CartridgeRequest {
   // `booting the sound program` against `bootMasterCycles` for each of the two
   // boots, then, where a routine is planned, `running the cartridge again` the
   // way the first run is told and `enumerating` once a value, then `lifting
-  // the files` and `drawing the previews` (`rom/progress.h`). Nothing is
+  // the files` and `drawing the previews` (`rom/progress.h`). Over a host's
+  // run with `enumerate`, `enumerating` is told as the host's function tells
+  // it, in place of the second run's stages. Nothing is
   // printed by the library; `snes_disasm` prints these to standard error
   // unless `--quiet`.
   ProgressSink progress;

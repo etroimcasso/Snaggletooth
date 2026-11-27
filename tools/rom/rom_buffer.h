@@ -51,7 +51,7 @@
 
 namespace snaggletooth::disasm {
 
-// What a record holds. The first eight are the CPU stream's, the rest the
+// What a record holds. The first nine are the CPU stream's, the rest the
 // sound stream's.
 enum class RecordKind : std::uint8_t {
   Access = 1,        // BusAccess: a CPU access, or the work-RAM port's
@@ -62,6 +62,7 @@ enum class RecordKind : std::uint8_t {
   Keyframe = 6,      // KeyframeHeader, then the whole machine as SnesState::asBytes writes it
   Reset = 7,         // ResetRecord: the console's reset line
   End = 8,           // nothing: the run is over
+  Pads = 9,          // PadsRecord: a pad the host presented to a port
   SoundAccess = 17,  // SoundAccessRecord: a sound-CPU access
   SoundStep = 18,    // SoundStepRecord: a sound-CPU boundary
   KeyOnMemory = 19,  // the 65,536 bytes of audio RAM, before the access that keys a voice on
@@ -119,6 +120,14 @@ struct KeyframeHeader {
 struct ResetRecord {
   Cpu65816State after;
   std::uint16_t vpos = 0;
+};
+
+// A pad the host presented: the port, whether a controller is in it, and the
+// pad's twelve bytes (`Joypad::asBytes`), zero without a controller.
+struct PadsRecord {
+  JoypadPort port = JoypadPort::One;
+  bool plugged = false;
+  std::array<std::uint8_t, 12> pad{};
 };
 
 struct SoundAccessRecord {

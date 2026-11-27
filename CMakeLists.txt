@@ -745,6 +745,7 @@ if(SNAGGLETOOTH_BUILD_TESTS)
     tests/rom/record_test.cpp
     tests/rom/rom_disasm_test.cpp
     tests/rom/routines_test.cpp
+    tests/rom/values_test.cpp
     tests/rom/verify_test.cpp
     tests/ir/lift_test.cpp
     tests/ir/ir_vector_test.cpp

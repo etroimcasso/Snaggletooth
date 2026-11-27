@@ -46,6 +46,7 @@ std::size_t payloadBytes(RecordKind kind, const std::uint8_t* payload) noexcept 
     }
     case RecordKind::Reset: return sizeof(ResetRecord);
     case RecordKind::End: return 0;
+    case RecordKind::Pads: return sizeof(PadsRecord);
     case RecordKind::SoundAccess: return sizeof(SoundAccessRecord);
     case RecordKind::SoundStep: return sizeof(SoundStepRecord);
     case RecordKind::KeyOnMemory: return 65536u;

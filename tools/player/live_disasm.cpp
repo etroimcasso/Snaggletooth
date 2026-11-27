@@ -247,7 +247,8 @@ struct LiveDisassembly::Impl {
                                                                            .diskBytes = options.diskBytes,
                                                                            .threads = options.threads,
                                                                            .atLimit = disasm::AtLimit::Keep,
-                                                                           .memoryLevelPercent = options.pause.resumePercent});
+                                                                           .memoryLevelPercent = options.pause.resumePercent,
+                                                                           .awaitPlan = false});
   }
 
   void say(const std::string& line) const {

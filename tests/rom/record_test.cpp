@@ -646,7 +646,7 @@ TEST(RomRecord, RecordsOfOneRunCountItsSightingsOnceAndJoinTheirOutcomes) {
   second.observation.enumerated = {outcome({7}, 0x7E7000)};
   second.observation.variantsRun = 1;
   second.notes.push_back("enumerate sub_0080C0: a note only the second holds");
-  second.enumerationNotes.push_back("enumerate sub_0080C0: the second run did not enter it; nothing run");
+  second.enumerationNotes.push_back("enumerate sub_0080C0: the run did not enter it; nothing run");
 
   const RunRecord one = foldRecords(std::vector<RunRecord>{first, second});
   EXPECT_EQ(one.observation.instructions, first.observation.instructions);

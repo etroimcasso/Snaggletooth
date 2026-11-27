@@ -719,7 +719,9 @@ class ObservedRun {
 // write while the routine's frames were live included — every register
 // `$2100`-`$43FF` its frames wrote, and the cycles of its longest invocation.
 // A routine an interrupt handler calls is followed the same way, inside the
-// handler.
+// handler. A run a host plays (`BufferedRun::plan`) keeps the same for each
+// planned routine and takes the copy at the routine's first entry after the
+// plan reaches it.
 //
 // When the run is over, each value runs on a second machine restored from
 // that copy with the register set to it, the rest of the machine as the run

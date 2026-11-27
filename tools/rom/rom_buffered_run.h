@@ -25,7 +25,7 @@
 // The observation is the one `observeRun` makes of the same play, field for
 // field, with the same notes. Once a frame the host puts the whole machine into
 // the buffer with `keyframe()`, and the run checks the work RAM it keeps against
-// it.
+// it. The host tells the run each pad it presents with `joypad()`.
 //
 //   Snes machine{SnesConfig{.rom = rom}};
 //   disasm::BufferedRun run{machine, rom, directory, {}};  // 1 GB of RAM, 10 GB of files
@@ -39,6 +39,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -86,6 +87,11 @@ struct BufferedRunOptions {
   // are moved to files until RAM stands at the level, and read back only up to
   // it. At 100 the level is the ceiling.
   unsigned memoryLevelPercent = 100;
+  // Whether the thread that plays the main CPU's records waits for `plan()`
+  // before it plays the first block; the buffer holds the records meanwhile and
+  // the sound CPU's thread plays. Off, the run plays from the start and a plan
+  // handed later is kept from the block the thread plays next.
+  bool awaitPlan = false;
 };
 
 // Bound like ObservedRun — to a machine at power-on, from the image it was built
@@ -93,8 +99,9 @@ struct BufferedRunOptions {
 // observers; the host runs the machine as it likes with `step()` or `run()`,
 // presents its own pads, and calls `keyframe()` between two of its calls once a
 // frame. Every member but `progress()`, `full()`, `atLimit()`, `memoryOver()`,
-// `memoryAtLevel()` and `observation()` is called on the host's thread between
-// two of its calls into the machine, and none from inside a report.
+// `memoryAtLevel()`, `observation()`, `plan()` and `enumerate()` is called on
+// the host's thread between two of its calls into the machine, and none from
+// inside a report, but joypad(), which a frame report may call.
 class BufferedRun {
  public:
   // Throws `std::logic_error` as `ObservedRun`'s constructor does: a machine that
@@ -117,6 +124,36 @@ class BufferedRun {
   // Pulls the console's reset line (`Snes::reset()`) and takes the run through
   // it, as `ObservedRun::reset` does.
   void reset();
+
+  // A pad the host presents to a port, told as the host presents it, from
+  // wherever it calls `Snes::setJoypad` — inside a frame report included, the
+  // one member a report may call. The run keeps it for the values it runs
+  // (`enumerate`) and for the machine it rebuilds at a planned routine's entry.
+  // A pad presented before the run was bound is in the state the run was bound
+  // at and need not be told. Does nothing once the buffer is full or the run is
+  // finished.
+  void joypad(JoypadPort port, const std::optional<Joypad>& pad);
+
+  // The routines to keep a footprint and a snapshot for, as the toolkit's
+  // second run keeps them (`rom/rom_observe.h`): each one's first entry from
+  // here on takes its snapshot, the machine rebuilt from the keyframe before it.
+  // Called once, on any thread but a report's; a second call, or one after
+  // `finish()`, throws `std::logic_error`. An empty plan releases a run built
+  // with `awaitPlan` and keeps nothing.
+  void plan(const EnumerationPlan& plan);
+
+  // Runs, on the calling thread, each value of each input of each routine of
+  // `plan` that the run holds a snapshot for, from the snapshot, the footprint
+  // and the registers as they stood at the last `observation()`, with the pads
+  // the host presented, as `observeRun`'s second run runs them at its end; the
+  // classes are `plan.recordedClasses`. Answers an observation holding the
+  // outcomes and the five enumeration counts and nothing else; the values'
+  // notes go to `notes`, and `progress` is told `enumerating` once a value. A
+  // routine of `plan` the run was handed and has not entered is noted; one the
+  // run was never handed is not. Throws `std::logic_error` before the first
+  // `observation()` after `plan()`, and once the run is finished.
+  [[nodiscard]] RunObservation enumerate(const EnumerationPlan& plan, std::vector<std::string>& notes,
+                                         const ProgressSink& progress);
 
   // How many times the beam has wrapped to line 0 since power-on, counted on
   // the host's thread: the frame a host presents an input script's pads for.
@@ -167,8 +204,9 @@ class BufferedRun {
   // level its RAM is kept to while files hold blocks; the bytes written to
   // files so far; how many keyframes the work RAM the run keeps
   // differed from, which is 0 for a record that holds everything the run reads;
-  // the pool's threads; and how many of the run's threads stand at a lowered
-  // class.
+  // the pool's threads; how many of the run's threads stand at a lowered
+  // class; and the planned routines whose entry the run kept a snapshot at, and
+  // those whose machine could not be rebuilt there (noted once each).
   struct Progress {
     std::uint64_t playedMaster = 0;
     std::uint64_t hostMaster = 0;
@@ -182,6 +220,8 @@ class BufferedRun {
     std::uint64_t keyframesDiffered = 0;
     unsigned threads = 0;
     unsigned threadsLowered = 0;
+    std::uint64_t snapshotsTaken = 0;
+    std::uint64_t snapshotsRefused = 0;
   };
   [[nodiscard]] Progress progress() const noexcept;
 
@@ -191,7 +231,8 @@ class BufferedRun {
   // the host's boundary; asked on another thread, it is of every block the
   // buffer had handed over when it was asked. It waits for the threads to reach
   // that block. `notes` gains the notes so far, the main CPU's and then the sound
-  // CPU's. Throws `std::logic_error` once the run is finished.
+  // CPU's. Under `awaitPlan` it waits for `plan()` as well. Throws
+  // `std::logic_error` once the run is finished.
   [[nodiscard]] RunObservation observation(std::vector<std::string>& notes);
 
   // Ends the run: the observers are cleared, the buffer ends, the threads play

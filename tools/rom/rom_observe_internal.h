@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <deque>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <span>
@@ -85,6 +86,78 @@ inline void presentPads(Snes& machine, const InputScript& input, std::uint32_t f
   machine.setJoypad(JoypadPort::One, input.padAt(JoypadPort::One, frame));
   machine.setJoypad(JoypadPort::Two, input.padAt(JoypadPort::Two, frame));
 }
+
+// What presents the controllers to a value's second machine as it runs: a
+// script by frame, as `observeRun` presents it, or a session's pads by master
+// cycle, as the host presented them.
+class PadsSource {
+ public:
+  virtual ~PadsSource() = default;
+  // After the machine's step: `frame` is the run's frame, `master` the run's
+  // master cycles at this boundary, `wrapped` whether the step wrapped the beam.
+  // Called once more before a value's first step, with the snapshot's frame and
+  // master cycles and `wrapped` false.
+  virtual void present(Snes& machine, std::uint32_t frame, std::uint64_t master, bool wrapped) = 0;
+};
+
+// The script's pads, each frame's presented after the step that wraps the beam.
+class ScriptPads final : public PadsSource {
+ public:
+  explicit ScriptPads(const InputScript& script) : input(script) {}
+  void present(Snes& machine, std::uint32_t frame, std::uint64_t, bool wrapped) override {
+    if (wrapped) presentPads(machine, input, frame);
+  }
+
+ private:
+  const InputScript& input;
+};
+
+// One pad a host presented: the run's master cycles after the step it takes
+// effect after, the frame then, the port, and the pad or no controller.
+// `sequence` orders it among the pads and resets the run was told, from 1.
+struct PadEvent {
+  std::uint64_t master = 0;
+  std::uint32_t frame = 0;
+  JoypadPort port = JoypadPort::One;
+  std::optional<Joypad> pad;
+  std::uint64_t sequence = 0;
+};
+
+// The console's reset line, pulled at the run's master cycles `master`, between
+// two steps; `sequence` orders it as a pad's does.
+struct ResetEvent {
+  std::uint64_t master = 0;
+  std::uint64_t sequence = 0;
+};
+
+// A session's pads, each presented once the machine's master cycles reach its
+// event's: the events ascending by master, those at one master in the order
+// presented. A call with fewer master cycles than the last starts again from
+// the first event at those cycles, so one source serves every value from any
+// snapshot: a pad presented before the snapshot is in the snapshot's state, and
+// one presented again at the snapshot's own cycles sets the port to what it
+// holds.
+class SessionPads final : public PadsSource {
+ public:
+  explicit SessionPads(std::span<const PadEvent> presented) : events(presented) {}
+  void present(Snes& machine, std::uint32_t, std::uint64_t master, bool) override {
+    if (master < last) {
+      next = static_cast<std::size_t>(
+          std::lower_bound(events.begin(), events.end(), master,
+                           [](const PadEvent& e, std::uint64_t m) { return e.master < m; }) -
+          events.begin());
+    }
+    last = master;
+    for (; next < events.size() && events[next].master <= master; ++next) {
+      machine.setJoypad(events[next].port, events[next].pad);
+    }
+  }
+
+ private:
+  std::span<const PadEvent> events;
+  std::size_t next = 0;
+  std::uint64_t last = 0;
+};
 
 // Whether a CPU access reaches the registers: offsets `$2100`-`$43FF` of the
 // system banks. The two start registers live there, and nowhere else.
@@ -956,7 +1029,9 @@ struct Recorder final : BusObserver, ir::CarrySink {
 };
 
 // The machine and the shadow as they stood at the first instruction of a
-// planned routine's first invocation, and that invocation's call: the address
+// planned routine's first invocation — the machine as the run's loop held it,
+// or rebuilt from the keyframe before the entry (`rebuildAt`) — and that
+// invocation's call: the address
 // it returns to and the call's site, both as the tree places them, the stack
 // pointer just after the call, and the frame and the master cycles the run had
 // counted. The shadow's `carries` is null until a value's run binds it.
@@ -970,19 +1045,23 @@ struct Snapshot {
   std::uint64_t spent = 0;
 };
 
-// What the second run keeps for one planned routine over the whole run: every
-// byte of work RAM its frames wrote, as one bit an index; the offsets
-// `$2100`-`$43FF` of every register its frames wrote; the master cycles of its
-// longest invocation; and its snapshot, once its first invocation is entered.
+// What a run given a plan keeps for one planned routine over the whole run:
+// the routine as the plan holds it; every byte of work RAM its frames wrote, as
+// one bit an index; the offsets `$2100`-`$43FF` of every register its frames
+// wrote; the master cycles of its longest invocation; its snapshot, once its
+// first invocation is entered, shared by every copy of this record; and whether
+// the machine at its entry could not be rebuilt, after which no snapshot is
+// taken for it.
 struct Planned {
-  const PlannedRoutine* routine = nullptr;
+  PlannedRoutine routine;
   std::vector<bool> footprint = std::vector<bool>(0x20000u, false);
   std::set<std::uint16_t> registers;
   std::uint64_t longest = 0;
-  std::optional<Snapshot> snapshot;
+  std::shared_ptr<const Snapshot> snapshot;
+  bool rebuildFailed = false;
 };
 
-// The second run's record of the planned routines, one entry per routine in
+// A run's record of the planned routines, one entry per routine in
 // the plan's order, and which of them are live: each live invocation,
 // outermost first, with the shadow's id for it and the master cycles the
 // run had counted when it was entered. What the CPU or an engine writes is a
@@ -1007,20 +1086,21 @@ struct Enumerating {
   explicit Enumerating(const EnumerationPlan& plan) {
     for (const PlannedRoutine& routine : plan.routines) {
       Planned entry;
-      entry.routine = &routine;
+      entry.routine = routine;
       planned.push_back(std::move(entry));
     }
   }
 
   // A call landed on `landed`, opening `invocation`: when that is a planned
   // routine, its invocation is live, and its snapshot falls due when it has
-  // none yet. Answers the routine whose snapshot is due.
+  // none yet and its machine has not failed to be rebuilt. Answers the routine
+  // whose snapshot is due.
   std::optional<std::size_t> entered(Address landed, Address site, Address returnTo, std::uint32_t invocation) {
     std::optional<std::size_t> due;
     for (std::size_t p = 0; p < planned.size(); ++p) {
-      if (planned[p].routine->address != landed) continue;
+      if (planned[p].routine.address != landed) continue;
       live.push_back(Live{.planned = p, .invocation = invocation, .enteredAt = spent});
-      if (!planned[p].snapshot) {
+      if (!planned[p].snapshot && !planned[p].rebuildFailed) {
         due = p;
         dueSite = site;
         dueReturn = returnTo;
@@ -1269,9 +1349,9 @@ struct Lockstep final : CheckHook {
   std::uint64_t diverged = 0;
   std::uint64_t steps = 0;
 
-  // The second run's record of the planned routines, told of every call and
-  // of every invocation that ends; nothing in the first run. `snapshotDue` names the
-  // planned routine whose snapshot the loop takes once this step is done.
+  // A run's record of the planned routines, told of every call and of every
+  // invocation that ends; nothing in a run given no plan. `snapshotDue` names
+  // the planned routine whose snapshot the loop takes once this step is done.
   Enumerating* enumerating = nullptr;
   std::optional<std::size_t> snapshotDue;
 
@@ -1418,7 +1498,7 @@ struct Lockstep final : CheckHook {
     ran.push_back(Landing{.target = rawLanded, .mode = arrived, .site = c.site, .name = {}});
   }
 
-  // The second run's record told what a step did to the planned routines'
+  // The run's record told what a step did to the planned routines'
   // frames: a call, not a software interrupt, that lands on a planned routine
   // enters it; every live routine whose invocation the step ended leaves.
   void followRoutines(const Checked& c, const Cpu65816State& after) {
@@ -1479,7 +1559,8 @@ inline void setInput(SnesState& state, const VariantSetting& setting) {
 
 // One value: the sandbox restored from the snapshot with the input set, run
 // beside `step` and `rec` until the routine returns, refuses or runs out of
-// budget. Answers the run, or nothing with the refusing note in `notes`.
+// budget, `pads` told before the first step and after each. Answers the run,
+// or nothing with the refusing note in `notes`.
 //
 // The caller restores `sandbox`, binds `copy` — the snapshot's shadow — to
 // `rec`, and builds `step` over `copy` from the restored registers, expecting
@@ -1513,7 +1594,7 @@ inline void setInput(SnesState& state, const VariantSetting& setting) {
                                                              const VariantSetting& setting, Snes& sandbox, Lockstep& step,
                                                              Recorder& rec, ir::Provenance& copy,
                                                              std::span<const std::uint8_t> rom, const CartridgeBoard& board,
-                                                             const InputScript& input, std::string_view label,
+                                                             PadsSource& pads, std::string_view label,
                                                              std::vector<std::string>& notes, std::uint64_t& cycles) {
   constexpr std::uint64_t kOneSecond = 21'477'272u;
   constexpr std::uint64_t kFactor = 64u;
@@ -1530,6 +1611,7 @@ inline void setInput(SnesState& state, const VariantSetting& setting) {
     cycles += spent;
     return std::optional<EnumeratedRun>{};
   };
+  pads.present(sandbox, frame, snapshot.spent, false);
   for (;;) {
     const SnesState& before = sandbox.state();
     const Cpu65816State cpuBefore = before.cpu;
@@ -1537,11 +1619,10 @@ inline void setInput(SnesState& state, const VariantSetting& setting) {
     const std::uint16_t lineBefore = before.vpos;
     rec.stepBegan(site);
     spent += sandbox.step();
-    if (sandbox.state().vpos < lineBefore) {
-      ++frame;
-      presentPads(sandbox, input, frame);
-      rec.frameBegan();
-    }
+    const bool wrapped = sandbox.state().vpos < lineBefore;
+    if (wrapped) ++frame;
+    pads.present(sandbox, frame, snapshot.spent + spent, wrapped);
+    if (wrapped) rec.frameBegan();
     const SnesState& after = sandbox.state();
     step.step(cpuBefore, after.cpu, rec.cpu, dropped);
 
@@ -1613,7 +1694,7 @@ inline void setInput(SnesState& state, const VariantSetting& setting) {
     return bits;
   };
 
-  EnumeratedRun run{.routine = planned.routine->address,
+  EnumeratedRun run{.routine = planned.routine.address,
                     .reg = setting.reg,
                     .bits = setting.bits,
                     .values = {setting.value},
@@ -1667,6 +1748,43 @@ inline void setInput(SnesState& state, const VariantSetting& setting) {
   if (!wroteAny) notes.push_back(head + "wrote no byte of work RAM; nothing to lift");
   return run;
 }
+
+// Runs each value of each input of each planned routine with a snapshot on one
+// second machine restored from it, as `observeRun`'s second run runs them at its
+// end: the outcomes into `observation.enumerated`, the five counts added, the
+// values' notes to `notes`, `enumerating` told `progress` once a value. A routine
+// without a snapshot is noted `enumerate <label>: the run did not enter it;
+// nothing run` and its values counted as planned; one whose machine could not
+// be rebuilt at its entry was noted then, and its values are counted as
+// planned with no note more. `inputs` names, for each planned routine by
+// address, the inputs to run — a plan made later than the routines were — or
+// nothing to run each routine's own; with it, a planned routine `inputs` does
+// not hold is not run, counted or noted, and the label is the one `inputs`
+// gives. A value whose extents equal, field for field, those of an outcome of
+// the same routine, register, width and call joins that outcome; after a
+// routine's values, the scratch its kept values wrote is noted once.
+void runValues(RunObservation& observation, std::span<const Planned> planned, const EnumerationPlan* inputs,
+               std::span<const std::uint16_t> recordedClasses, std::span<const std::uint8_t> rom,
+               const CartridgeBoard& board, PadsSource& pads, std::vector<std::string>& notes,
+               const ProgressSink& progress);
+
+// The machine at a boundary, rebuilt from the last whole machine the host put
+// into the buffer before it: `sandbox` restored from `base`, given every pad
+// and reset event after `baseSequence` whose master cycles the sandbox reaches,
+// and stepped from `baseMaster` to `master`. Answers true when the sandbox's
+// steps fall on `master` exactly, its register file is `after` and its work RAM
+// is `wram`; false, with `why` set, when the base does not restore, a step
+// passes `master`, or either differs — then the sandbox holds nothing to keep.
+//
+// `baseMaster` is the run's master cycles at the instant `base` was taken,
+// which falls inside a step when the host's call stopped there: the first step
+// then finishes that step. The events are in the order told; a pad or a reset
+// whose master cycles the sandbox has reached is given to it before the next
+// step, those at one master in sequence order, the reset through
+// `Snes::reset()`.
+[[nodiscard]] bool rebuildAt(Snes& sandbox, const SnesState& base, std::uint64_t baseMaster, std::uint64_t baseSequence,
+                             std::span<const PadEvent> pads, std::span<const ResetEvent> resets, std::uint64_t master,
+                             const Cpu65816State& after, std::span<const std::uint8_t> wram, std::string& why);
 
 inline std::optional<std::uint16_t> readWord(const CartridgeBoard& board, std::span<const std::uint8_t> rom,
                                              const SnesState& state, Address address) {
