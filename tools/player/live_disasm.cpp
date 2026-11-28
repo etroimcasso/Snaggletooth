@@ -677,7 +677,7 @@ struct LiveDisassembly::Impl {
     setWork(Work::Records);
     const std::uint64_t began = steadyNanos();
     std::string error;
-    std::optional<std::vector<disasm::RunRecord>> records =
+    std::optional<std::vector<disasm::RunRecord>> readBack =
         disasm::readRecords(directory, rom, error, [this](const disasm::Progress& progress) {
           if (progress.stage.rfind("decompressing ", 0) == 0u) {
             std::lock_guard lock(mutex);
@@ -688,13 +688,13 @@ struct LiveDisassembly::Impl {
         });
     setStep({});
     forgetSteps();
-    if (!records) {
+    if (!readBack) {
       sessionError = error;
       sessionRequest.reset();
       always(error);
-    } else if (!records->empty()) {
-      const std::size_t count = records->size();
-      sessionRequest->records = std::make_shared<const std::vector<disasm::RunRecord>>(std::move(*records));
+    } else if (!readBack->empty()) {
+      const std::size_t count = readBack->size();
+      sessionRequest->records = std::make_shared<const std::vector<disasm::RunRecord>>(std::move(*readBack));
       say("read " + std::to_string(count) + (count == 1u ? " run record" : " run records") + " in " +
           durationText(static_cast<double>(steadyNanos() - began) / static_cast<double>(kNanosPerSecond)));
     }
