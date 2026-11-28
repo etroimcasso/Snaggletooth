@@ -23,6 +23,13 @@
 // the session's run as a record under `runs/`, and a session ended by a forced
 // kill keeps none.
 //
+// The plan of the routines the toolkit runs is made from the tree's records
+// once they are read, before the first tree, and handed to the run
+// (`disasm::BufferedRun::plan`); each tree runs the values through
+// `disasm::BufferedRun::enumerate` from the run's snapshots. A directory that
+// cannot be read hands an empty plan. The host tells the pads it presents with
+// `joypad()`.
+//
 // The game stops when the buffer stands at its ceilings, when its RAM stands
 // past its own ceiling because the files are written more slowly than the game
 // fills the buffer (`disasm::BufferedRun::memoryOver`), and when the person
@@ -117,7 +124,9 @@ struct LiveHooks {
 // What the tree's thread is doing.
 // `Records` is the reading of the tree's run records, which comes before the
 // session's first tree.
-enum class Work : std::uint8_t { Watching, Tree, Render, Verify, Done, Records };
+// `Plan` is the making of the plan from the tree's records, after `Records` and
+// before the first tree.
+enum class Work : std::uint8_t { Watching, Tree, Render, Verify, Done, Records, Plan };
 
 // One look at the disassembly, for a title, a line or a panel.
 struct LiveStatus {
@@ -301,6 +310,13 @@ class LiveDisassembly {
   void togglePause();
   // The console's reset line, through the run (`disasm::BufferedRun::reset`).
   void reset();
+  // A pad the host presents, told as `disasm::BufferedRun::joypad` takes it,
+  // from inside a frame report or between runs of the machine.
+  void joypad(JoypadPort port, const std::optional<Joypad>& pad);
+  // How many times the beam has wrapped to line 0 since power-on
+  // (`disasm::BufferedRun::frame`): the frame a host presents an input script's
+  // pads for.
+  [[nodiscard]] std::uint32_t frame() const noexcept;
   [[nodiscard]] PauseSettings pauseSettings() const;
   // New pause settings for the rest of the session. The resume percent is the
   // level the buffer's RAM is kept to as well

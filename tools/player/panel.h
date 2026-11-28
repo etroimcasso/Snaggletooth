@@ -38,7 +38,11 @@
 // level (`RAM 1.2 GB of 1.0 GB`, `Its files are being written: 300 MB of 10.0
 // GB.`, `The game resumes at 400 MB of RAM.`) and has no fill line, which is the
 // ceilings'. Under `hold` and by hand the game resumes when the person resumes
-// it.
+// it. A stop before the session's first tree, while the run records are read or
+// the plan of the routines to run is made, names that stage in a line of its
+// own, since the buffer is played only once the plan is made: `Planning the
+// routines to run: proving what every path reaches. The buffer is played once
+// the plan is made.`
 //
 // The close's meter is the close's own progress and carries no mark and no
 // control. While the buffer holds anything it is what the close has played of
@@ -46,7 +50,8 @@
 // drain under it. Once the buffer is empty the stage has no known end, so the
 // meter is a stripe that moves while it works, and the line names the stage as
 // the window's title does: `Reading the run records: decompressing
-// runs/0009.snagrun.zst (5.5 MB).`, `Writing the last tree: proving what every
+// runs/0009.snagrun.zst (5.5 MB).`, `Planning the routines to run: tracing.`,
+// `Writing the last tree: proving what every
 // path reaches.` with `about 40 s left` beside the meter where the session's
 // last tree gives a time, `Running snes_render over the tree.`, `Running
 // snes_verify over the tree.`, `Closing the buffer.` The last line is always
@@ -80,7 +85,7 @@ struct PanelModel {
   std::string summary;             // when the game resumes, or what the close has left
   std::string meter;               // beside the meter: "6.0 GB of 11.0 GB"
   std::string parts;               // under the meter: "RAM 1.0 GB of 1.0 GB · files 5.0 GB of 10.0 GB"; may be empty
-  std::vector<std::string> notes;  // the rates and the times, a sentence each
+  std::vector<std::string> notes;  // the stage before the first tree, the rates and the times, a sentence each
   float fill = 0.0f;               // what the meter holds over its ceiling, 0 to 1
   float resumeAt = 0.0f;           // the resume level over that ceiling, where the meter marks it
   bool mark = true;                // false while closing: the meter has no resume level

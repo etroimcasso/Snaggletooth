@@ -106,6 +106,32 @@ TEST(PlayerPanel, AStopAtTheCeilingsBeforeAnyRateSaysTheLevelAlone) {
   EXPECT_TRUE(model.notes.empty());
 }
 
+// Before the session's first tree the buffer is not played, and a stop says
+// which of the two stages it waits on, before the rates.
+TEST(PlayerPanel, AStopBeforeTheFirstTreeSaysTheStageItWaitsOn) {
+  LiveStatus status = atTheCeilingsWithRates();
+  status.work = Work::Plan;
+  status.step = "proving what every path reaches";
+  const PanelModel planning = panelOf(status, "Cmd+P");
+  ASSERT_EQ(planning.notes.size(), 3u);
+  EXPECT_EQ(planning.notes[0],
+            "Planning the routines to run: proving what every path reaches. The buffer is played once the plan is made.");
+  EXPECT_EQ(planning.notes[1], "Draining at 610 MB a second; empty in about 10 s.");
+  status.work = Work::Records;
+  status.step = "decompressing runs/0009.snagrun.zst (5.5 MB)";
+  EXPECT_EQ(panelOf(status, "Cmd+P").notes.front(),
+            "Reading the run records: decompressing runs/0009.snagrun.zst (5.5 MB). The buffer is played once the "
+            "plan is made.");
+  status.work = Work::Plan;
+  status.step.clear();
+  EXPECT_EQ(panelOf(status, "Cmd+P").notes.front(),
+            "Planning the routines to run. The buffer is played once the plan is made.");
+  for (const Work work : {Work::Watching, Work::Tree, Work::Render, Work::Verify}) {
+    status.work = work;
+    EXPECT_EQ(panelOf(status, "Cmd+P").notes.size(), 2u) << "no stage line once the first tree is begun";
+  }
+}
+
 TEST(PlayerPanel, TheDrainIsSaidByWhatTheStatusHasOfIt) {
   LiveStatus status = atTheCeilings();
   status.drainBytesPerSecond = 610.0 * kMegabyte;
@@ -183,7 +209,7 @@ TEST(PlayerPanel, WhileTheBufferHoldsAnythingTheCloseMetersWhatItHasPlayed) {
   // 12.3 GB left of the 16.4 GB the buffer held once the close began: 4.1 GB
   // played. A tree from the middle of the session running over it is not the
   // close's stage.
-  for (const Work work : {Work::Watching, Work::Tree, Work::Records}) {
+  for (const Work work : {Work::Watching, Work::Tree, Work::Records, Work::Plan}) {
     const PanelModel model = panelOf(closingAt(work), "Cmd+P", 16'400'000'000u);
     EXPECT_EQ(model.kind, PanelKind::Closing);
     EXPECT_EQ(model.heading, "Finishing the disassembly");
@@ -209,6 +235,7 @@ TEST(PlayerPanel, WhileTheBufferHoldsAnythingTheCloseMetersWhatItHasPlayed) {
 TEST(PlayerPanel, OnceTheBufferIsEmptyTheCloseNamesItsStageAndItsMeterMoves) {
   const std::vector<std::pair<Work, std::string>> said{
       {Work::Records, "Reading the run records: decompressing runs/0009.snagrun.zst (5.5 MB)."},
+      {Work::Plan, "Planning the routines to run: proving what every path reaches."},
       {Work::Tree, "Writing the last tree: proving what every path reaches."},
       {Work::Render, "Running snes_render over the tree."},
       {Work::Verify, "Running snes_verify over the tree."},

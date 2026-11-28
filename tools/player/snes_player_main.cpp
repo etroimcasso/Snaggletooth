@@ -746,6 +746,14 @@ class Player final : public snaggletooth::FrameObserver, public snaggletooth::Pp
     titleExtra_ = std::move(extra);
   }
 
+  // Told each pad as it is presented to the machine, a port at a time, from
+  // inside the frame report and at frame zero. None unless a run disassembles
+  // as it plays.
+  void setPadListener(
+      std::function<void(snaggletooth::JoypadPort, const std::optional<snaggletooth::Joypad>&)> listener) {
+    padListener_ = std::move(listener);
+  }
+
   // Under --disasm: the panel each stop and the close draw over the picture
   // (`panel.h`), made over the open window. `look` gives the panel at each pass
   // and `act` takes what the person did in it. False with `error` set where Dear
@@ -1161,6 +1169,10 @@ class Player final : public snaggletooth::FrameObserver, public snaggletooth::Pp
                   : devices_.port(snaggletooth::JoypadPort::Two);
     machine_.setJoypad(snaggletooth::JoypadPort::One, one);
     machine_.setJoypad(snaggletooth::JoypadPort::Two, two);
+    if (padListener_) {
+      padListener_(snaggletooth::JoypadPort::One, one);
+      padListener_(snaggletooth::JoypadPort::Two, two);
+    }
     if (!scriptAt_.empty()) recorder_.frame(at, one, two);
   }
 
@@ -1285,6 +1297,8 @@ class Player final : public snaggletooth::FrameObserver, public snaggletooth::Pp
   unsigned lastShownRows_ = 0;
   // Everything after the game's name in the title, under --disasm.
   std::function<std::string(const std::string&, std::uint64_t, std::size_t)> titleExtra_;
+  // Each pad presented, under --disasm.
+  std::function<void(snaggletooth::JoypadPort, const std::optional<snaggletooth::Joypad>&)> padListener_;
   std::string stoppedTitle_;        // the title last set during a stop or the close
   std::uint64_t stoppedTitleAt_ = 0;
   std::uint64_t heldNanos_ = 0;     // the game's stops, past the first frame
@@ -1742,6 +1756,10 @@ int main(int argc, char** argv) {
         [&live, title = player::LiveTitle{}](const std::string& lead, std::uint64_t now, std::size_t room) mutable {
           return title.text(lead, live->status(), now, room);
         });
+    // Each pad the player presents, told to the run for the values it runs from the play.
+    player.setPadListener([&live](snaggletooth::JoypadPort port, const std::optional<snaggletooth::Joypad>& pad) {
+      live->joypad(port, pad);
+    });
     // The panel over a stopped game and the close, which calls what the pause chord
     // and the flags reach: the chord's toggle, the pause settings and the ceilings.
     std::string error;

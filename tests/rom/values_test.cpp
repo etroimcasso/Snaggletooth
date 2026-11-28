@@ -102,8 +102,15 @@ struct Played {
   std::uint64_t master = 0;
 };
 
-// The observation at the host's boundary, then the values of `asked`, then the end.
-void closeOut(BufferedRun& run, const EnumerationPlan& asked, Played& out) {
+// The observation at the host's boundary, then the values of `asked`, then the
+// end; with `afterEnd`, the end and then the values.
+void closeOut(BufferedRun& run, const EnumerationPlan& asked, Played& out, bool afterEnd = false) {
+  if (afterEnd) {
+    static_cast<void>(run.finish(out.observedNotes));
+    out.values = run.enumerate(asked, out.notes, {});
+    out.progress = run.progress();
+    return;
+  }
   static_cast<void>(run.observation(out.observedNotes));
   out.values = run.enumerate(asked, out.notes, {});
   out.progress = run.progress();
@@ -123,10 +130,10 @@ void presentAndTell(Snes& machine, BufferedRun& run, const InputScript& input, s
 // The host `observeRun` is: the machine stepped to the budget, each frame's
 // pads presented after the step that wrapped the beam and told to the run,
 // and a keyframe there. The run is handed `plan`, and asked for the values of
-// `asked`, or of `plan` without it.
+// `asked`, or of `plan` without it, before its end or, with `afterEnd`, after.
 Played steppedPlay(std::span<const std::uint8_t> rom, std::uint64_t cycles, const InputScript& input,
                    const std::filesystem::path& dir, const EnumerationPlan& plan,
-                   const EnumerationPlan* asked = nullptr) {
+                   const EnumerationPlan* asked = nullptr, bool afterEnd = false) {
   Snes machine{SnesConfig{.rom = rom}};
   BufferedRun run{machine, rom, dir, waiting(true)};
   run.plan(plan);
@@ -143,7 +150,7 @@ Played steppedPlay(std::span<const std::uint8_t> rom, std::uint64_t cycles, cons
   }
   Played out;
   out.master = machine.state().master;
-  closeOut(run, asked != nullptr ? *asked : plan, out);
+  closeOut(run, asked != nullptr ? *asked : plan, out, afterEnd);
   return out;
 }
 
@@ -338,10 +345,25 @@ TEST_F(RomValues, TheValuesFromThePlayAreTheSecondRuns) {
   EXPECT_TRUE(planned) << "an example plans a routine";
 }
 
+// The values asked once the run is finished are run from the planned
+// routines as the whole run left them: the second run's, as the values asked
+// before the end are.
+TEST_F(RomValues, TheValuesAfterTheEndAreTheSecondRuns) {
+  const std::vector<std::uint8_t> rom = examples::enumeratingImage();
+  const InputScript script = exampleScript();
+  const Toolkit toolkit = toolkitOf(rom, kCycles, script);
+  ASSERT_FALSE(toolkit.plan.routines.empty());
+  const Values reference = secondRun(rom, kCycles, script, toolkit.plan, toolkit.first);
+  ASSERT_FALSE(reference.observation.enumerated.empty());
+  const Played played = steppedPlay(rom, kCycles, script, dir_, toolkit.plan, nullptr, true);
+  expectSameValues(reference, played, "after the end");
+  EXPECT_EQ(played.progress.snapshotsTaken, enteredOf(toolkit.plan, reference.notes));
+}
+
 // A run built to wait for its plan holds the main CPU's records until it is
 // handed one, and an empty plan releases it; a second plan, a plan once the
-// run is finished, and the values before an observation after the plan or
-// once the run is finished, each throw.
+// run is finished, and the values before an observation or the end after the
+// plan, each throw. The values once the run is finished answer.
 TEST_F(RomValues, TheRunHoldsUntilItsPlan) {
   const std::vector<std::uint8_t> rom = examples::enumeratingImage();
   {
@@ -364,7 +386,9 @@ TEST_F(RomValues, TheRunHoldsUntilItsPlan) {
     EXPECT_THROW(run.plan(EnumerationPlan{}), std::logic_error);
     static_cast<void>(run.finish(notes));
     EXPECT_THROW(run.plan(EnumerationPlan{}), std::logic_error);
-    EXPECT_THROW(static_cast<void>(run.enumerate(EnumerationPlan{}, notes, {})), std::logic_error);
+    RunObservation after;
+    EXPECT_NO_THROW(after = run.enumerate(EnumerationPlan{}, notes, {})) << "the values once the run is finished";
+    EXPECT_EQ(after.variantsPlanned, 0u);
   }
   {
     Snes machine{SnesConfig{.rom = rom}};
@@ -385,6 +409,8 @@ TEST_F(RomValues, TheRunHoldsUntilItsPlan) {
     std::vector<std::string> notes;
     static_cast<void>(run.finish(notes));
     EXPECT_THROW(run.plan(EnumerationPlan{}), std::logic_error) << "a run finished with no plan";
+    EXPECT_THROW(static_cast<void>(run.enumerate(EnumerationPlan{}, notes, {})), std::logic_error)
+        << "the values of a run finished with no plan";
   }
 }
 

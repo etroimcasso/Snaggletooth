@@ -248,7 +248,7 @@ struct LiveDisassembly::Impl {
                                                                            .threads = options.threads,
                                                                            .atLimit = disasm::AtLimit::Keep,
                                                                            .memoryLevelPercent = options.pause.resumePercent,
-                                                                           .awaitPlan = false});
+                                                                           .awaitPlan = true});
   }
 
   void say(const std::string& line) const {
@@ -483,6 +483,11 @@ struct LiveDisassembly::Impl {
         request->captureSound = true;
         request->progress = [this](const disasm::Progress& progress) { setStep(progress.stage); };
         if (!last) request->stop = [this] { return closeIsRequested(); };
+        // The values of the tree's plan, run from the run's snapshots.
+        request->enumerate = [this](const disasm::EnumerationPlan& plan, std::vector<std::string>& valueNotes,
+                                    const disasm::ProgressSink& progress) {
+          return run->enumerate(plan, valueNotes, progress);
+        };
         const disasm::CartridgeDisassembly disassembly = disasm::disassembleCartridge(*request);
         // The files are a step as the disassembly's own are, told and asked
         // the same way.
@@ -641,8 +646,41 @@ struct LiveDisassembly::Impl {
     return "runs/" + newest.filename().string() + " (" + size + ")";
   }
 
+  // The plan of the routines the toolkit runs, made from the request and the
+  // records it holds and handed to the run, which plays the main CPU's records
+  // once it has it: a disassembly with no run of its own and the sound program
+  // not captured, stopped as the lift begins. A session with no request, or with
+  // no record to make a plan from, hands an empty plan; a plan that cannot be
+  // made hands one too, its error said.
+  void makePlan() {
+    disasm::EnumerationPlan plan;
+    if (sessionRequest && sessionRequest->records && !sessionRequest->records->empty()) {
+      setWork(Work::Plan);
+      try {
+        disasm::CartridgeRequest request = *sessionRequest;
+        request.captureSound = false;
+        request.recordRun = false;
+        bool liftTold = false;
+        request.progress = [this, &liftTold](const disasm::Progress& progress) {
+          if (progress.stage == "lifting the files") liftTold = true;
+          setStep(progress.stage);
+        };
+        request.stop = [this, &liftTold] { return liftTold || closeIsRequested(); };
+        plan = disasm::disassembleCartridge(request).plan;
+      } catch (const std::exception& e) {
+        plan = disasm::EnumerationPlan{};
+        always(e.what());
+      }
+      setStep({});
+      forgetSteps();
+    }
+    run->plan(plan);
+    setWork(Work::Watching);
+  }
+
   void treeBody() {
     readRecords();
+    makePlan();
     std::optional<Found> last;
     for (;;) {
       {
@@ -696,6 +734,7 @@ struct LiveDisassembly::Impl {
   [[nodiscard]] std::string whatIsLeft(const LiveStatus& status) const {
     switch (status.work) {
       case Work::Records: return "the run records are being read, then the last tree";
+      case Work::Plan: return "the routines to run are being planned, then the last tree";
       case Work::Tree: return "the last tree is being made";
       case Work::Render: return "snes_render is running";
       case Work::Verify: return "snes_verify is running";
@@ -790,6 +829,9 @@ std::string LiveTitle::closeText(const LiveStatus& status, std::uint64_t stageNa
       case Work::Done: return "finishing: closing the buffer" + sofar;
       case Work::Records:
         return "finishing: reading the run records" + (status.step.empty() ? std::string() : ", " + status.step) + sofar;
+      case Work::Plan:
+        return "finishing: planning the routines to run" + (status.step.empty() ? std::string() : ", " + status.step) +
+               sofar;
       case Work::Watching: break;
     }
   }
@@ -849,8 +891,12 @@ std::string LiveTitle::text(std::string_view lead, const LiveStatus& status, std
   std::array<std::string_view, 4> parts;
   std::size_t count = 0;
   if (!lead.empty()) parts[count++] = lead;
-  // The records being read beside the game, before the session's first tree.
+  // The records being read beside the game, and the plan made after them,
+  // before the session's first tree.
   if (!status.closing && status.work == Work::Records && !status.step.empty()) parts[count++] = status.step;
+  const std::string planning =
+      "planning the routines to run" + (status.step.empty() ? std::string() : ", " + status.step);
+  if (!status.closing && status.work == Work::Plan) parts[count++] = planning;
   parts[count++] = ram_;
   parts[count++] = files_;
   // How many parts the page beginning at `from` holds: that one, and each one
@@ -922,6 +968,10 @@ void LiveDisassembly::togglePause() {
 }
 
 void LiveDisassembly::reset() { impl_->run->reset(); }
+
+void LiveDisassembly::joypad(JoypadPort port, const std::optional<Joypad>& pad) { impl_->run->joypad(port, pad); }
+
+std::uint32_t LiveDisassembly::frame() const noexcept { return impl_->run->frame(); }
 
 PauseSettings LiveDisassembly::pauseSettings() const { return impl_->settings(); }
 

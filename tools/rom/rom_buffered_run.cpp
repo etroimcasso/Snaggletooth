@@ -406,15 +406,15 @@ struct BufferedRun::Impl final : BusObserver, InstructionObserver, ApuObserver {
   std::vector<std::string> cpuNotes;
   RunObservation soundPart;
   std::vector<std::string> soundNotes;
-  // The planned routines' records and the pads, as the request copied them;
-  // read by `enumerate()` under `requestOrder`.
+  // The planned routines' records and the pads, as the last request or the
+  // run's end copied them; read by `enumerate()` under `requestOrder`.
   std::vector<Planned> cpuPlanned;
   std::vector<PadEvent> cpuPads;
   // The plan, handed to the shadow thread between two of its blocks.
   bool planGiven = false;
   std::optional<EnumerationPlan> pendingPlan;
   std::atomic<bool> planWaiting{false};
-  bool planObserved = false;  // an observation answered after the plan; under `requestOrder`
+  bool planObserved = false;  // an observation answered, or the run finished, after the plan; under `requestOrder`
   bool stopping = false;
   std::string failure;  // the first a thread of the run met
 
@@ -595,10 +595,6 @@ struct BufferedRun::Impl final : BusObserver, InstructionObserver, ApuObserver {
   RunObservation enumerate(const EnumerationPlan& given, std::vector<std::string>& notes,
                            const ProgressSink& progress) {
     std::lock_guard one(requestOrder);
-    {
-      std::lock_guard lock(mutex);
-      if (stopping) throw std::logic_error("values for a run that is finished");
-    }
     if (!planObserved) throw std::logic_error("values asked of a run before an observation after its plan");
     RunObservation out;
     SessionPads pads{cpuPads};
@@ -653,6 +649,13 @@ struct BufferedRun::Impl final : BusObserver, InstructionObserver, ApuObserver {
     core->finish(observation);
     core->notesInto(notes);
     noteFailure(notes);
+    // The planned routines as the whole run left them, for `enumerate()`.
+    {
+      std::lock_guard one(requestOrder);
+      std::lock_guard lock(mutex);
+      copyPlanned();
+      if (planGiven) planObserved = true;
+    }
     return observation;
   }
 

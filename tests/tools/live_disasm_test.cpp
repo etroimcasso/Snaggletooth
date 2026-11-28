@@ -7,8 +7,10 @@
 // session, and either machine thread; the directory refused for another image;
 // the two commands asked for after each tree; the close answering a request
 // and ending only when its work is done; the status through a stop; the
-// title's parts, its pages and the close's progress in it; and the buffer's
-// directory gone at the close.
+// title's parts, its pages and the close's progress in it; the buffer's
+// directory gone at the close; and the plan made before the first tree, the
+// values its trees run from the play, and a second session's closing tree held
+// to the tree `snes_disasm` writes from its own run.
 
 #include <algorithm>
 #include <array>
@@ -68,15 +70,25 @@ class PlayerLiveDisassembly : public ::testing::Test {
   std::filesystem::path root_;
 };
 
-// A player's pads: the next frame's presented at every frame the PPU finishes.
+// A player's pads: the next frame's presented at every frame the PPU finishes,
+// each told to `live` from inside the report where there is one, as the player
+// tells its own.
 struct FramePads final : FrameObserver {
   Snes& machine;
   const disasm::InputScript& input;
+  LiveDisassembly* live = nullptr;
   std::uint32_t count = 0;
   FramePads(Snes& m, const disasm::InputScript& i) : machine(m), input(i) {
     disasm::detail::presentPads(machine, input, 0);
   }
-  void frame(const VideoFrame&) override { disasm::detail::presentPads(machine, input, ++count); }
+  void frame(const VideoFrame&) override {
+    ++count;
+    for (const JoypadPort port : {JoypadPort::One, JoypadPort::Two}) {
+      const std::optional<Joypad> pad = input.padAt(port, count);
+      machine.setJoypad(port, pad);
+      if (live != nullptr) live->joypad(port, pad);
+    }
+  }
 };
 
 SnesConfig configFor(std::span<const std::uint8_t> rom, bool audioThread, bool pictureThread) {
@@ -179,6 +191,7 @@ Played play(std::span<const std::uint8_t> rom, const std::filesystem::path& dire
   Played out;
   {
     LiveDisassembly live{machine, rom, directory, std::move(options), std::move(hooks)};
+    pads.live = &live;
     live.start();
     bool reset = false;
     const auto runOnce = [&] {
@@ -222,9 +235,171 @@ Played play(std::span<const std::uint8_t> rom, const std::filesystem::path& dire
     out.last = live.status();
     out.trees = out.last.trees;
     if (plan.afterClose) plan.afterClose(live);
+    pads.live = nullptr;
   }
   machine.setFrameObserver(nullptr);
   return out;
+}
+
+// The loop `observeRun` is, under a live disassembly: the machine stepped to
+// `cycles`, the script's pads for frame 0 presented before the first step and
+// each frame's after the step that wraps the beam, each told to the live run,
+// and `afterRun` once a quarter frame of master cycles has passed. A stop is
+// waited out a millisecond a pass. `beforeClose` runs once the play is over and
+// before the close begins.
+Played steppedPlay(std::span<const std::uint8_t> rom, const std::filesystem::path& directory, LiveOptions options,
+                   LiveHooks hooks, std::uint64_t cycles, LiveDisassembly** bound = nullptr,
+                   const std::function<void(LiveDisassembly&)>& beforeClose = {}) {
+  const disasm::InputScript script = disasm::exampleScript();
+  Snes machine{configFor(rom, false, false)};
+  Played out;
+  LiveDisassembly live{machine, rom, directory, std::move(options), std::move(hooks)};
+  if (bound != nullptr) *bound = &live;
+  const auto present = [&](std::uint32_t frame) {
+    for (const JoypadPort port : {JoypadPort::One, JoypadPort::Two}) {
+      const std::optional<Joypad> pad = script.padAt(port, frame);
+      machine.setJoypad(port, pad);
+      live.joypad(port, pad);
+    }
+  };
+  live.start();
+  std::uint32_t frame = 0;
+  present(frame);
+  std::uint64_t spent = 0;
+  std::uint64_t nextLook = kFrame / 4u;
+  while (spent < cycles) {
+    spent += machine.step();
+    if (live.frame() != frame) {
+      frame = live.frame();
+      present(frame);
+    }
+    if (spent < nextLook) continue;
+    nextLook = spent + kFrame / 4u;
+    Stopped why = live.afterRun(nowNanos());
+    for (unsigned pass = 0; why != Stopped::No; ++pass) {
+      if (pass == kStuckPasses) {
+        ADD_FAILURE() << "the game stayed stopped for " << kStuckPasses << " passes";
+        live.togglePause();
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      why = live.whileStopped(nowNanos());
+    }
+  }
+  if (beforeClose) beforeClose(live);
+  live.beginClose();
+  while (!live.closed()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  out.closing = live.closingTree(out.error);
+  out.last = live.status();
+  out.trees = out.last.trees;
+  if (bound != nullptr) *bound = nullptr;
+  return out;
+}
+
+// The tree `snes_disasm` writes into `directory` from a run of its own of
+// `cycles` under the example script, its second run included.
+void toolkitTree(std::span<const std::uint8_t> rom, const std::filesystem::path& directory, std::uint64_t cycles) {
+  bool found = false;
+  std::string error;
+  std::optional<disasm::CartridgeRequest> request = disasm::treeRequest(rom, directory, found, error);
+  ASSERT_TRUE(request.has_value()) << error;
+  request->captureSound = true;
+  request->observeRun = true;
+  request->runMasterCycles = cycles;
+  request->input = disasm::exampleScript();
+  const disasm::CartridgeDisassembly disassembly = disasm::disassembleCartridge(*request);
+  ASSERT_TRUE(disasm::writeProject(disassembly, directory, error)) << error;
+}
+
+// The `enumerating` cartridge with its fifth loader called only while B alone
+// is down: reset turns the auto-read on beside the vertical-blank interrupt,
+// and the handler, in place of reading RDNMI and counting the frame, stores
+// `$4219` exclusive-or `$80` to `$7E:0020` and takes the index it bounds below
+// five from there. With no button the index is `$80` and there is no call; with
+// B alone it is 0. So the routine's first entry follows a pad. With
+// `thisFrames`, the handler reads `$4219` through a routine at `$9F00` that
+// first waits for the frame's auto-read to begin, 64 polls at most, and to end,
+// so the pad it reads is the one presented in the frame's own report, after the
+// frame's keyframe: the machine at the entry is rebuilt only from a run told
+// that pad.
+std::vector<std::uint8_t> padGatedEnumeratingImage(bool thisFrames = false) {
+  std::vector<std::uint8_t> rom = examples::enumeratingImage();
+  const auto expectAt = [&](std::size_t at, std::initializer_list<std::uint8_t> bytes) {
+    for (const std::uint8_t byte : bytes) EXPECT_EQ(rom[at++], byte) << "the enumerating cartridge's layout";
+  };
+  expectAt(0x002Cu, {0xA9u, 0x80u});                                                       // $802C LDA #$80 (NMITIMEN)
+  expectAt(0x0E04u, {0xAFu, 0x10u, 0x42u, 0x00u, 0xAFu, 0x20u, 0x00u, 0x7Eu, 0x1Au});      // $8E04: RDNMI, the count
+  expectAt(0x0E1Du, {0xAFu, 0x22u, 0x00u, 0x7Eu});                                         // $8E1D LDA $7E:0022
+  rom[0x002Du] = 0x81u;  // NMITIMEN = $81: the interrupt and the auto-read
+  const std::array<std::uint8_t, 9> handler{0xAFu, 0x19u, 0x42u, 0x00u,  // $8E04 LDA $00:4219
+                                            0x49u, 0x80u,                // $8E08 EOR #$80
+                                            0xEAu, 0xEAu, 0xEAu};        // $8E0A NOP x3, then STA $7E:0020
+  std::copy(handler.begin(), handler.end(), rom.begin() + 0x0E04);
+  rom[0x0E1Eu] = 0x20u;  // $8E1D LDA $7E:0020
+  if (thisFrames) {
+    const std::array<std::uint8_t, 9> calling{0x20u, 0x00u, 0x9Fu,                         // $8E04 JSR !$9F00
+                                              0xEAu, 0xEAu, 0xEAu, 0xEAu, 0xEAu, 0xEAu};  // $8E07 NOP x6
+    std::copy(calling.begin(), calling.end(), rom.begin() + 0x0E04);
+    const std::array<std::uint8_t, 31> reading{
+        0x5Au,                       // $9F00 PHY             A8, X16
+        0xA0u, 0x40u, 0x00u,         // $9F01 LDY #$0040
+        0xAFu, 0x12u, 0x42u, 0x00u,  // $9F04 LDA $00:4212    HVBJOY
+        0x29u, 0x01u,                // $9F08 AND #$01
+        0xD0u, 0x03u,                // $9F0A BNE $9F0F       the auto-read has begun
+        0x88u,                       // $9F0C DEY
+        0xD0u, 0xF5u,                // $9F0D BNE $9F04
+        0xAFu, 0x12u, 0x42u, 0x00u,  // $9F0F LDA $00:4212
+        0x29u, 0x01u,                // $9F13 AND #$01
+        0xD0u, 0xF8u,                // $9F15 BNE $9F0F       until it ends
+        0xAFu, 0x19u, 0x42u, 0x00u,  // $9F17 LDA $00:4219
+        0x49u, 0x80u,                // $9F1B EOR #$80
+        0x7Au,                       // $9F1D PLY
+        0x60u,                       // $9F1E RTS
+    };
+    for (std::size_t i = 0; i < reading.size(); ++i) EXPECT_EQ(rom[0x1F00u + i], 0u) << "the space at $9F00 is free";
+    std::copy(reading.begin(), reading.end(), rom.begin() + 0x1F00);
+  }
+  return rom;
+}
+
+// The manifest under `directory`, whole.
+std::string manifestOf(const std::filesystem::path& directory) {
+  std::ifstream in(directory / "project.snagifest", std::ios::binary);
+  return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+}
+
+// How many of the manifest's lines are `enumerated` lines.
+std::size_t enumeratedLines(const std::string& manifest) {
+  std::size_t count = 0;
+  std::istringstream in(manifest);
+  for (std::string line; std::getline(in, line);) count += line.rfind("enumerated ", 0) == 0u ? 1u : 0u;
+  return count;
+}
+
+// A tree written over an earlier one held to a tree written fresh, file for
+// file but for the files under `runs/`: every file of the fresh tree is there,
+// the same; a file only the earlier tree holds is one `earlier` names and the
+// tree's manifest does not, since a tree's files are written in place.
+void expectSameTreeButRuns(const std::filesystem::path& over, const std::filesystem::path& fresh,
+                           const std::map<std::string, std::string>& earlier, const std::string& what) {
+  std::map<std::string, std::string> left = filesUnder(over);
+  std::map<std::string, std::string> right = filesUnder(fresh);
+  std::erase_if(left, [](const auto& file) { return file.first.rfind("runs/", 0) == 0u; });
+  std::erase_if(right, [](const auto& file) { return file.first.rfind("runs/", 0) == 0u; });
+  ASSERT_FALSE(right.empty()) << what;
+  for (const auto& [name, bytes] : right) {
+    const auto there = left.find(name);
+    if (there == left.end()) {
+      ADD_FAILURE() << what << ": " << name << " is missing";
+      continue;
+    }
+    EXPECT_TRUE(bytes == there->second) << what << ": " << name << " differs";
+  }
+  const std::string manifest = manifestOf(over);
+  for (const auto& [name, bytes] : left) {
+    if (right.count(name) != 0u) continue;
+    EXPECT_EQ(earlier.count(name), 1u) << what << ": " << name << " is the tree's own";
+    EXPECT_EQ(manifest.find(name), std::string::npos) << what << ": the manifest names " << name;
+  }
 }
 
 // The tree the disassembly writes from the same run, made by an `ObservedRun`
@@ -688,6 +863,23 @@ TEST_F(PlayerLiveDisassembly, TheTitleSaysTheBuffersSizesAndTurnsWhileTheWorkMov
   const std::string closing = title.text("60.1 fps", s, 3u * kSecond, kWide);
   EXPECT_EQ(closing.rfind("finishing: reading the run records, decompressing runs/0002.snagrun.zst (20.3 MB), ", 0), 0u)
       << closing;
+  // The plan made after them stands there the same way, with its step where it has one.
+  s.closing = false;
+  s.work = Work::Plan;
+  s.step = "proving what every path reaches";
+  const std::string planning = title.text("60.1 fps", s, 3u * kSecond, kWide);
+  EXPECT_EQ(planning.rfind("60.1 fps" + kDash + "planning the routines to run, proving what every path reaches" + kDash +
+                               "RAM ",
+                           0),
+            0u)
+      << planning;
+  s.step.clear();
+  const std::string unnamed = title.text("60.1 fps", s, 3u * kSecond, kWide);
+  EXPECT_EQ(unnamed.rfind("60.1 fps" + kDash + "planning the routines to run" + kDash + "RAM ", 0), 0u) << unnamed;
+  s.closing = true;
+  s.step = "tracing";
+  const std::string closingPlan = title.text("60.1 fps", s, 4u * kSecond, kWide);
+  EXPECT_EQ(closingPlan.rfind("finishing: planning the routines to run, tracing, ", 0), 0u) << closingPlan;
 }
 
 TEST_F(PlayerLiveDisassembly, TheTitleIsAPageAtATimeWhereTheRoomDoesNotHoldIt) {
@@ -1607,6 +1799,263 @@ TEST_F(PlayerLiveDisassembly, ASecondSessionsFirstTreeHoldsWhatOnlyTheFirstSessi
   EXPECT_EQ(lines.count("the session's run is already kept as runs/0002.snagrun.zst ("), 1u);
   EXPECT_EQ(lines.count("read 2 run records in "), 1u);
   EXPECT_EQ(filesUnder(root_ / "live").count("runs/0003.snagrun.zst"), 0u);
+}
+
+// Two sessions of a cartridge whose routines the toolkit runs, into one
+// directory, stepped as the toolkit's run steps: the first session's tree has
+// no plan when it opens and holds no value; the second's closing tree is the
+// tree `snes_disasm` writes from its own run of the same script, in every file
+// but those under `runs/`.
+TEST_F(PlayerLiveDisassembly, ASecondSessionsTreeIsTheToolkitsTree) {
+  const std::vector<std::uint8_t> rom = examples::enumeratingImage();
+  const std::uint64_t cycles = 12u * kFrame;
+  Lines lines;
+  LiveDisassembly* firstBound = nullptr;
+  std::atomic<bool> firstPlanned{false};
+  const auto firstStep = [&](std::string_view) {
+    if (firstBound != nullptr && firstBound->status().work == Work::Plan) firstPlanned = true;
+  };
+  const Played first =
+      steppedPlay(rom, root_ / "live", quiet(), hooksInto(lines, {}, firstStep), cycles, &firstBound);
+  ASSERT_TRUE(first.closing.has_value()) << first.error;
+  EXPECT_FALSE(firstPlanned) << "a directory with no record makes no plan";
+  EXPECT_EQ(enumeratedLines(manifestOf(root_ / "live")), 0u) << "the first session opens with no plan";
+  EXPECT_EQ(first.last.buffer.snapshotsTaken, 0u);
+  const std::map<std::string, std::string> firstFiles = filesUnder(root_ / "live");
+  const Played second = steppedPlay(rom, root_ / "live", quiet(), hooksInto(lines), cycles);
+  ASSERT_TRUE(second.closing.has_value()) << second.error;
+  EXPECT_GT(second.last.buffer.snapshotsTaken, 0u);
+  EXPECT_EQ(second.last.buffer.snapshotsRefused, 0u);
+  EXPECT_GT(enumeratedLines(manifestOf(root_ / "live")), 0u) << "the second session runs the values";
+  toolkitTree(rom, root_ / "toolkit", cycles);
+  expectSameTreeButRuns(root_ / "live", root_ / "toolkit", firstFiles, "the second session's closing tree");
+}
+
+// Before a second session's first tree the tree's thread makes the plan: the
+// status says `Plan`, the step hook is told the disassembly's steps from
+// `tracing`, and the title names the planning; a tree from the middle of the
+// session holds the values run from the play.
+TEST_F(PlayerLiveDisassembly, TheSessionPlansBeforeItsFirstTreeAndItsTreesRunTheValues) {
+  const std::vector<std::uint8_t> rom = examples::enumeratingImage();
+  const std::uint64_t cycles = 12u * kFrame;
+  Lines lines;
+  ASSERT_TRUE(steppedPlay(rom, root_ / "live", quiet(), hooksInto(lines), cycles).closing.has_value());
+
+  std::mutex mutex;
+  std::vector<std::string> steps;
+  std::vector<Work> works;
+  std::vector<std::string> titles;
+  LiveDisassembly* bound = nullptr;
+  std::atomic<bool> treeBegun{false};
+  const auto step = [&](std::string_view name) {
+    if (bound == nullptr || name.empty()) return;
+    const LiveStatus status = bound->status();
+    LiveTitle title;
+    std::lock_guard lock(mutex);
+    if (status.trees == 0u && status.work != Work::Records && status.work != Work::Tree && !treeBegun) {
+      steps.emplace_back(name);
+      works.push_back(status.work);
+      titles.push_back(title.text("60.0 fps", status, nowNanos(), kWide));
+    }
+    if (status.work == Work::Tree) treeBegun = true;
+  };
+  LiveOptions options = quiet();
+  options.treeIntervalNanos = 1'000'000u;
+  std::string middle;
+  const Played second = steppedPlay(rom, root_ / "live", options, hooksInto(lines, {}, step), cycles, &bound,
+                                    [&](LiveDisassembly& live) {
+                                      const auto deadline = std::chrono::steady_clock::now() + std::chrono::minutes(2);
+                                      while (std::chrono::steady_clock::now() < deadline) {
+                                        if (live.status().trees != 0u) {
+                                          middle = manifestOf(root_ / "live");
+                                          if (enumeratedLines(middle) != 0u) break;
+                                        }
+                                        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                                      }
+                                    });
+  ASSERT_TRUE(second.closing.has_value()) << second.error;
+  std::lock_guard lock(mutex);
+  ASSERT_FALSE(steps.empty());
+  EXPECT_EQ(steps.front(), "tracing") << "the plan's disassembly begins with the trace";
+  bool planned = false;
+  for (std::size_t i = 0; i < steps.size(); ++i) {
+    if (works[i] != Work::Plan) continue;
+    planned = true;
+    EXPECT_NE(titles[i].find(kDash + "planning the routines to run, " + steps[i] + kDash), std::string::npos)
+        << titles[i];
+  }
+  EXPECT_TRUE(planned) << "the status passes through Plan";
+  // The plan's disassembly boots no sound program and stops as the lift begins.
+  for (std::size_t i = 0; i < steps.size(); ++i) {
+    if (works[i] != Work::Plan) continue;
+    EXPECT_EQ(steps[i].rfind("booting the sound program", 0), std::string::npos) << steps[i];
+    EXPECT_NE(steps[i], "drawing the previews");
+  }
+  EXPECT_NE(std::find(steps.begin(), steps.end(), "lifting the files"), steps.end()) << "the plan reaches the lift";
+  EXPECT_GT(enumeratedLines(middle), 0u) << "a tree from the middle of the session runs the values";
+}
+
+// A directory the session cannot read hands the run an empty plan: the game's
+// records are played, and the error is said once, by the closing tree.
+TEST_F(PlayerLiveDisassembly, AnUnreadableDirectoryPlaysWithAnEmptyPlan) {
+  Lines lines;
+  ASSERT_TRUE(steppedPlay(examples::movingImage(), root_ / "live", quiet(), hooksInto(lines), kFrame).closing.has_value());
+  std::uint64_t played = 0;
+  // An image of three banks, where the tree was written for one of one bank.
+  const Played other = steppedPlay(examples::threeBankImage(), root_ / "live", quiet(), hooksInto(lines), 4u * kFrame,
+                                   nullptr, [&](LiveDisassembly& live) {
+                                     const auto deadline = std::chrono::steady_clock::now() + std::chrono::minutes(2);
+                                     while (live.status().buffer.playedMaster == 0u &&
+                                            std::chrono::steady_clock::now() < deadline) {
+                                       std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                                     }
+                                     played = live.status().buffer.playedMaster;
+                                   });
+  EXPECT_FALSE(other.closing.has_value());
+  EXPECT_GT(played, 0u) << "the run plays with an empty plan";
+  std::lock_guard lock(lines.mutex);
+  const std::string manifest = (root_ / "live" / "project.snagifest").string();
+  EXPECT_EQ(std::count_if(lines.always.begin(), lines.always.end(),
+                          [&](const std::string& line) { return line.find(manifest) != std::string::npos; }),
+            1) << "said once";
+}
+
+// A close asked while the plan is made says what is left, in the status line
+// and in the answer to a request to close; the plan stops at its next step and
+// the last tree follows.
+TEST_F(PlayerLiveDisassembly, ACloseWhileThePlanIsMadeSaysSo) {
+  const std::vector<std::uint8_t> rom = examples::enumeratingImage();
+  Lines lines;
+  ASSERT_TRUE(steppedPlay(rom, root_ / "live", quiet(), hooksInto(lines), 4u * kFrame).closing.has_value());
+
+  LiveDisassembly* bound = nullptr;
+  std::atomic<bool> planning{false};
+  std::atomic<bool> release{false};
+  std::mutex mutex;
+  std::vector<std::string> afterHeld;  // the plan's steps once the close was asked
+  const auto step = [&](std::string_view name) {
+    if (bound == nullptr || name.empty() || bound->status().work != Work::Plan) return;
+    if (planning) {
+      std::lock_guard lock(mutex);
+      afterHeld.emplace_back(name);
+      return;
+    }
+    if (name != "tracing") return;
+    planning = true;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::minutes(2);
+    while (!release && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  };
+  Snes machine{configFor(rom, false, false)};
+  LiveDisassembly live{machine, rom, root_ / "live", quiet(), hooksInto(lines, {}, step)};
+  bound = &live;
+  live.start();
+  std::uint64_t spent = 0;
+  while (spent < kFrame) spent += machine.step();
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::minutes(2);
+  while (!planning && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  ASSERT_TRUE(planning) << "the plan begins";
+  live.beginClose();
+  EXPECT_EQ(live.statusText(), "finishing the disassembly, the routines to run are being planned, then the last tree");
+  live.closeAsked("kill -9 1");
+  release = true;
+  while (!live.closed()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  bound = nullptr;
+  std::string error;
+  EXPECT_TRUE(live.closingTree(error).has_value()) << error;
+  EXPECT_EQ(lines.count("still finishing the disassembly: the routines to run are being planned, then the last tree. "),
+            1u);
+  std::lock_guard lock(mutex);
+  EXPECT_TRUE(afterHeld.empty()) << "the plan stops at its next step: " << (afterHeld.empty() ? "" : afterHeld.front());
+}
+
+// A routine the game calls only once a pad is down is run from the play: its
+// machine is rebuilt across the pad the player told the run, every snapshot is
+// taken, and the second session's closing tree is the toolkit's.
+TEST_F(PlayerLiveDisassembly, ARoutineCalledOnAPadIsRunFromThePlay) {
+  const std::vector<std::uint8_t> rom = padGatedEnumeratingImage();
+  const std::uint64_t cycles = 12u * kFrame;
+  Lines lines;
+  const Played first = steppedPlay(rom, root_ / "live", quiet(), hooksInto(lines), cycles);
+  ASSERT_TRUE(first.closing.has_value()) << first.error;
+  const std::map<std::string, std::string> firstFiles = filesUnder(root_ / "live");
+  const Played second = steppedPlay(rom, root_ / "live", quiet(), hooksInto(lines), cycles);
+  ASSERT_TRUE(second.closing.has_value()) << second.error;
+  EXPECT_GT(second.last.buffer.snapshotsTaken, 0u);
+  EXPECT_EQ(second.last.buffer.snapshotsRefused, 0u) << "the pads the run was told rebuild the machine";
+  const std::string manifest = manifestOf(root_ / "live");
+  EXPECT_NE(manifest.find(" by sub_008D00 A="), std::string::npos) << "the loader behind the pad ran its values";
+  toolkitTree(rom, root_ / "toolkit", cycles);
+  expectSameTreeButRuns(root_ / "live", root_ / "toolkit", firstFiles, "the second session's closing tree");
+}
+
+// The plan's steps measure no tree: with the plan held five seconds in its
+// trace, the time a later tree has left, by the last written tree's steps, is
+// no more than that tree took, and not the plan's five seconds more.
+TEST_F(PlayerLiveDisassembly, ThePlansStepsMeasureNoTree) {
+  const std::vector<std::uint8_t> rom = examples::enumeratingImage();
+  const std::uint64_t cycles = 4u * kFrame;
+  Lines lines;
+  ASSERT_TRUE(steppedPlay(rom, root_ / "live", quiet(), hooksInto(lines), cycles).closing.has_value());
+
+  constexpr double kHeldSeconds = 5.0;
+  LiveDisassembly* bound = nullptr;
+  std::atomic<bool> held{false};
+  std::mutex mutex;
+  std::optional<double> mostLeft;
+  bool measured = false;
+  std::uint64_t firstBegan = 0;  // the first tree's trace, on the steady clock
+  std::uint64_t firstEnded = 0;  // and its last step's end
+  const auto step = [&](std::string_view name) {
+    if (bound == nullptr) return;
+    const LiveStatus status = bound->status();
+    if (status.work == Work::Plan && name == "tracing" && !held) {
+      held = true;
+      std::this_thread::sleep_for(std::chrono::duration<double>(kHeldSeconds));
+      return;
+    }
+    if (status.work != Work::Tree) return;
+    std::lock_guard lock(mutex);
+    if (status.trees == 0u && name == "tracing" && firstBegan == 0u) firstBegan = nowNanos();
+    if (status.trees == 1u && name.empty() && firstEnded == 0u) firstEnded = nowNanos();
+    if (status.trees == 0u || name != "tracing") return;
+    measured = true;
+    if (status.treeSecondsLeft && (!mostLeft || *status.treeSecondsLeft > *mostLeft)) mostLeft = status.treeSecondsLeft;
+  };
+  LiveOptions options = quiet();
+  options.treeIntervalNanos = 1'000'000u;
+  const Played second = steppedPlay(rom, root_ / "live", options, hooksInto(lines, {}, step), cycles, &bound,
+                                    [](LiveDisassembly& live) {
+                                      const auto deadline = std::chrono::steady_clock::now() + std::chrono::minutes(2);
+                                      while (live.status().trees == 0u && std::chrono::steady_clock::now() < deadline) {
+                                        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                                      }
+                                    });
+  ASSERT_TRUE(second.closing.has_value()) << second.error;
+  EXPECT_TRUE(held) << "the plan was held";
+  std::lock_guard lock(mutex);
+  ASSERT_TRUE(measured) << "a tree began after one was written";
+  ASSERT_TRUE(mostLeft.has_value());
+  ASSERT_NE(firstEnded, 0u);
+  const double firstSeconds = static_cast<double>(firstEnded - firstBegan) / 1e9;
+  EXPECT_LT(*mostLeft, firstSeconds + kHeldSeconds / 2.0) << "the plan's trace is not the last tree's: the first took "
+                                                          << firstSeconds << " s";
+}
+
+// Played as the player plays, each pad presented in the frame report after
+// the frame's keyframe and told to the run there: a routine called on a pad
+// the frame's own auto-read latched has its machine rebuilt across that pad,
+// and its values run from the play.
+TEST_F(PlayerLiveDisassembly, APadPresentedInTheReportIsInTheRebuiltMachine) {
+  const std::vector<std::uint8_t> rom = padGatedEnumeratingImage(true);
+  Lines lines;
+  const Played first = play(rom, root_ / "live", quiet(), hooksInto(lines), Plan{});
+  ASSERT_TRUE(first.closing.has_value()) << first.error;
+  const Played second = play(rom, root_ / "live", quiet(), hooksInto(lines), Plan{});
+  ASSERT_TRUE(second.closing.has_value()) << second.error;
+  EXPECT_GT(second.last.buffer.snapshotsTaken, 0u);
+  EXPECT_EQ(second.last.buffer.snapshotsRefused, 0u) << "the pads the run was told rebuild the machine";
+  EXPECT_NE(manifestOf(root_ / "live").find(" by sub_008D00 A="), std::string::npos)
+      << "the loader behind the pad ran its values";
 }
 
 }  // namespace snaggletooth::player

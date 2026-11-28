@@ -144,14 +144,15 @@ class BufferedRun {
 
   // Runs, on the calling thread, each value of each input of each routine of
   // `plan` that the run holds a snapshot for, from the snapshot, the footprint
-  // and the registers as they stood at the last `observation()`, with the pads
-  // the host presented, as `observeRun`'s second run runs them at its end; the
-  // classes are `plan.recordedClasses`. Answers an observation holding the
-  // outcomes and the five enumeration counts and nothing else; the values'
-  // notes go to `notes`, and `progress` is told `enumerating` once a value. A
-  // routine of `plan` the run was handed and has not entered is noted; one the
-  // run was never handed is not. Throws `std::logic_error` before the first
-  // `observation()` after `plan()`, and once the run is finished.
+  // and the registers as they stood at the last `observation()`, or at
+  // `finish()` once the run is finished, with the pads the host presented, as
+  // `observeRun`'s second run runs them at its end; the classes are
+  // `plan.recordedClasses`. Answers an observation holding the outcomes and the
+  // five enumeration counts and nothing else; the values' notes go to `notes`,
+  // and `progress` is told `enumerating` once a value. A routine of `plan` the
+  // run was handed and has not entered is noted; one the run was never handed
+  // is not. Throws `std::logic_error` before the first `observation()` or
+  // `finish()` after `plan()`.
   [[nodiscard]] RunObservation enumerate(const EnumerationPlan& plan, std::vector<std::string>& notes,
                                          const ProgressSink& progress);
 

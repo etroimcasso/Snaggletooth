@@ -80,6 +80,7 @@ void closeOf(const LiveStatus& status, std::uint64_t closeMost, PanelModel& mode
   model.meter.clear();
   switch (status.work) {
     case Work::Records: model.summary = withStep("Reading the run records", status.step); break;
+    case Work::Plan: model.summary = withStep("Planning the routines to run", status.step); break;
     case Work::Tree:
       model.summary = withStep("Writing the last tree", status.step);
       if (status.treeSecondsLeft && *status.treeSecondsLeft > 0.0) {
@@ -255,6 +256,13 @@ PanelModel panelOf(const LiveStatus& status, std::string_view chord, std::uint64
                     durationText(*status.secondsToResume) + ".";
   } else {
     model.summary = "The game resumes at " + sizeText(status.resumeLevel) + ".";
+  }
+  // Before the session's first tree the buffer is played only once the plan is
+  // made, so a stop then waits on the records and the plan.
+  if (status.work == Work::Records || status.work == Work::Plan) {
+    model.notes.push_back(
+        withStep(status.work == Work::Records ? "Reading the run records" : "Planning the routines to run", status.step) +
+        " The buffer is played once the plan is made.");
   }
   if (std::optional<std::string> drain = drainText(status)) model.notes.push_back(std::move(*drain));
   if (!status.memoryStop && status.fillBytesPerSecond && *status.fillBytesPerSecond > 0.0 &&
