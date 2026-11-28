@@ -36,6 +36,8 @@ Stopped PauseControl::update(bool atLimit, std::uint64_t held, std::uint64_t cei
     case Stopped::ByHand:
       if (asked) state_ = atLimit && !drained ? Stopped::AtLimit : Stopped::No;
       break;
+    case Stopped::Opening:
+      break;
   }
   return state_;
 }

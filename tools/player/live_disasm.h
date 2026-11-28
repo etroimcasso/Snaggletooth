@@ -30,6 +30,13 @@
 // cannot be read hands an empty plan. The host tells the pads it presents with
 // `joypad()`.
 //
+// A session over a tree that holds run records opens with the game stopped
+// (`Stopped::Opening`) while the records are read and the plan is made, and
+// resumes by itself once the plan is handed to the run; the person's toggle
+// (`togglePause`) plays on before then, the buffer holding the game's records
+// until the plan reaches the run. A session over a tree with no record has no
+// plan to make and opens playing.
+//
 // The game stops when the buffer stands at its ceilings, when its RAM stands
 // past its own ceiling because the files are written more slowly than the game
 // fills the buffer (`disasm::BufferedRun::memoryOver`), and when the person
@@ -113,7 +120,8 @@ struct LiveHooks {
   // could not be started. `lowered` asks for a class under the host's thread's.
   std::function<std::optional<int>(const std::vector<std::string>& arguments, bool lowered)> run;
   // Told each step of a tree as it begins, on the tree's thread, with the names
-  // `disasm::CartridgeRequest::progress` gives, then `writing the files` and,
+  // `disasm::CartridgeRequest::progress` gives — the last tree's first step is
+  // `ending the run`, the run's end — then `writing the files` and,
   // where the tree keeps the session's run, `compressing the run's record`;
   // told `decompressing runs/<name> (<size>)` as each of the tree's records is
   // read before the first tree; and nothing, an empty name, when the steps are
@@ -138,6 +146,13 @@ struct LiveStatus {
   Work work = Work::Watching;
   std::string step;                               // the step of the tree being made (`LiveHooks::step`), or empty
   std::optional<double> treeSecondsLeft;          // what that tree has left (`TreeSteps::secondsLeft`)
+  std::size_t records = 0;                        // the run records the tree held when the session began
+  std::size_t recordsRead = 0;                    // of those, the ones read so far
+  // The steps of the disassembly's preparation, or of its close: those finished
+  // and how many there are, the close's counted from the steps of the last tree
+  // the session wrote. Both 0 outside the two.
+  std::size_t stepsDone = 0;
+  std::size_t stepsTotal = 0;
   std::size_t trees = 0;                          // trees written so far
   std::uint64_t ceiling = 0;                      // the two ceilings together
   std::uint64_t resumeLevel = 0;
@@ -182,6 +197,9 @@ class TreeSteps {
   // runs, in a step that tree did not have, and once the step that runs has
   // run longer than it did in that tree, which measures it no more.
   [[nodiscard]] std::optional<double> secondsLeft(std::uint64_t nanos) const;
+  // The last written tree's steps, in the order it first began each; empty
+  // before a tree is written.
+  [[nodiscard]] std::vector<std::string> lastSteps() const;
 
  private:
   struct Step {
@@ -306,7 +324,8 @@ class LiveDisassembly {
   // stopped; the run's threads change class as the answer changes.
   [[nodiscard]] Stopped afterRun(std::uint64_t nanos);
   [[nodiscard]] Stopped whileStopped(std::uint64_t nanos);
-  // The person's chord or button (`PauseControl::toggle`).
+  // The person's chord or button (`PauseControl::toggle`); during the session's
+  // opening (`Stopped::Opening`) it plays on.
   void togglePause();
   // The console's reset line, through the run (`disasm::BufferedRun::reset`).
   void reset();

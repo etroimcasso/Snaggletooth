@@ -106,30 +106,98 @@ TEST(PlayerPanel, AStopAtTheCeilingsBeforeAnyRateSaysTheLevelAlone) {
   EXPECT_TRUE(model.notes.empty());
 }
 
-// Before the session's first tree the buffer is not played, and a stop says
-// which of the two stages it waits on, before the rates.
-TEST(PlayerPanel, AStopBeforeTheFirstTreeSaysTheStageItWaitsOn) {
+// The session's opening is a sheet of its own: while the records are read,
+// how many are, beside a meter of them; while the plan is made, a stripe with
+// the plan's step; resumed when the plan is made or by the person.
+TEST(PlayerPanel, TheOpeningIsASheetOfItsOwn) {
+  LiveStatus status = atTheCeilingsWithRates();
+  status.atLimit = false;
+  status.stopped = Stopped::Opening;
+  status.work = Work::Records;
+  status.records = 14;
+  status.recordsRead = 3;
+  status.step = "decompressing runs/0003.snagrun.zst (5.5 MB)";
+  const PanelModel reading = panelOf(status, "Cmd+P");
+  EXPECT_EQ(reading.kind, PanelKind::Opening);
+  EXPECT_EQ(reading.heading, "Preparing Disassembly");
+  EXPECT_EQ(reading.summary,
+            "Snaggletooth reads the sessions you've already played, so the disassembly can build on them as you "
+            "play. The game starts automatically when it's ready.");
+  EXPECT_EQ(reading.resumeLabel, "Run in Background");
+  EXPECT_EQ(reading.meter, "3 of 14");
+  EXPECT_FLOAT_EQ(reading.fill, 3.0f / 14.0f);
+  EXPECT_FALSE(reading.indeterminate);
+  EXPECT_EQ(reading.parts, "Reading earlier sessions\xE2\x80\xA6");
+  const std::vector<std::string> cost{
+      "If you play now, everything you play is saved to the buffer until preparation finishes. If the buffer "
+      "fills, the game pauses until the disassembly catches up."};
+  EXPECT_EQ(reading.notes, cost) << "what playing now costs; the rates are not the opening's";
+  EXPECT_FALSE(reading.mark);
+  EXPECT_TRUE(reading.controls);
+  EXPECT_FALSE(reading.settings) << "the pause's two sections are not the opening's";
+  EXPECT_TRUE(reading.canResume);
+  EXPECT_EQ(reading.chord, "Cmd+P");
+
+  status.work = Work::Plan;
+  status.step = "proving what every path reaches";
+  const PanelModel planning = panelOf(status, "Cmd+P");
+  EXPECT_EQ(planning.kind, PanelKind::Opening);
+  EXPECT_EQ(planning.heading, "Preparing Disassembly");
+  EXPECT_TRUE(planning.indeterminate);
+  EXPECT_TRUE(planning.meter.empty());
+  EXPECT_EQ(planning.parts, "Analyzing earlier sessions\xE2\x80\xA6") << "the engine's step is not the person's";
+  EXPECT_EQ(planning.notes, cost);
+  EXPECT_TRUE(planning.canResume);
+
+  // Between the plan's end and the host's next look, the sheet still says the analysis.
+  status.work = Work::Watching;
+  status.step.clear();
+  EXPECT_EQ(panelOf(status, "").parts, "Analyzing earlier sessions\xE2\x80\xA6");
+}
+
+// A stop while the disassembly is still preparing is the pause's panel, with
+// the preparation's progress, and only that, above it; once the first tree is
+// begun the panel stands alone.
+TEST(PlayerPanel, AStopWhileTheDisassemblyPreparesShowsItsProgressAbove) {
   LiveStatus status = atTheCeilingsWithRates();
   status.work = Work::Plan;
   status.step = "proving what every path reaches";
   const PanelModel planning = panelOf(status, "Cmd+P");
-  ASSERT_EQ(planning.notes.size(), 3u);
-  EXPECT_EQ(planning.notes[0],
-            "Planning the routines to run: proving what every path reaches. The buffer is played once the plan is made.");
-  EXPECT_EQ(planning.notes[1], "Draining at 610 MB a second; empty in about 10 s.");
+  EXPECT_EQ(planning.kind, PanelKind::AtCeilings) << "the pause's panel";
+  EXPECT_EQ(planning.heading, "Stopped: the buffer is at its ceilings");
+  EXPECT_TRUE(planning.settings);
+  EXPECT_EQ(planning.resumeLabel, "Resume");
+  ASSERT_EQ(planning.notes.size(), 2u) << "the stop's own notes, and nothing of the preparation";
+  EXPECT_EQ(planning.notes[0], "Draining at 610 MB a second; empty in about 10 s.");
+  ASSERT_TRUE(planning.preparing.has_value());
+  EXPECT_EQ(planning.preparing->heading, "Preparing Disassembly");
+  EXPECT_TRUE(planning.preparing->indeterminate);
+  EXPECT_TRUE(planning.preparing->meter.empty());
+  EXPECT_EQ(planning.preparing->stage, "Analyzing earlier sessions\xE2\x80\xA6");
+
+  status.stopped = Stopped::ByHand;
   status.work = Work::Records;
-  status.step = "decompressing runs/0009.snagrun.zst (5.5 MB)";
-  EXPECT_EQ(panelOf(status, "Cmd+P").notes.front(),
-            "Reading the run records: decompressing runs/0009.snagrun.zst (5.5 MB). The buffer is played once the "
-            "plan is made.");
-  status.work = Work::Plan;
-  status.step.clear();
-  EXPECT_EQ(panelOf(status, "Cmd+P").notes.front(),
-            "Planning the routines to run. The buffer is played once the plan is made.");
+  status.records = 14;
+  status.recordsRead = 5;
+  const PanelModel reading = panelOf(status, "Cmd+P");
+  EXPECT_EQ(reading.kind, PanelKind::ByHand);
+  EXPECT_EQ(reading.heading, "Disassembly paused");
+  ASSERT_TRUE(reading.preparing.has_value());
+  EXPECT_FALSE(reading.preparing->indeterminate);
+  EXPECT_FLOAT_EQ(reading.preparing->fill, 5.0f / 14.0f);
+  EXPECT_EQ(reading.preparing->meter, "5 of 14");
+  EXPECT_EQ(reading.preparing->stage, "Reading earlier sessions\xE2\x80\xA6");
+
   for (const Work work : {Work::Watching, Work::Tree, Work::Render, Work::Verify}) {
     status.work = work;
-    EXPECT_EQ(panelOf(status, "Cmd+P").notes.size(), 2u) << "no stage line once the first tree is begun";
+    EXPECT_FALSE(panelOf(status, "Cmd+P").preparing.has_value()) << "no progress once the first tree is begun";
   }
+  status.work = Work::Plan;
+  status.stopped = Stopped::Opening;
+  EXPECT_FALSE(panelOf(status, "Cmd+P").preparing.has_value()) << "the opening's own sheet holds its progress";
+  status.stopped = Stopped::No;
+  status.closing = true;
+  EXPECT_FALSE(panelOf(status, "Cmd+P").preparing.has_value()) << "the close is its own panel";
 }
 
 TEST(PlayerPanel, TheDrainIsSaidByWhatTheStatusHasOfIt) {
@@ -156,7 +224,7 @@ TEST(PlayerPanel, AStopByHandResumesAtTheButtonWhateverTheBufferHolds) {
   status.stopped = Stopped::ByHand;
   const PanelModel model = panelOf(status, "Ctrl+P");
   EXPECT_EQ(model.kind, PanelKind::ByHand);
-  EXPECT_EQ(model.heading, "Stopped by hand");
+  EXPECT_EQ(model.heading, "Disassembly paused");
   EXPECT_EQ(model.summary, "The game resumes when you resume it.");
   EXPECT_EQ(model.meter, "6.0 GB of 11.0 GB");
   EXPECT_TRUE(model.notes.empty());
@@ -429,6 +497,112 @@ TEST(PlayerPanel, TheDrawingHoldsThePanelAndEveryControl) {
   EXPECT_EQ(edits.disk, "10");
 }
 
+// The opening's sheet is drawn with its meter and Resume alone: neither of the
+// pause's two sections, and Resume plays on.
+TEST(PlayerPanel, TheOpeningIsDrawnWithResumeAlone) {
+  Context context;
+  PanelEdits edits;
+  LiveStatus status = atTheCeilingsWithRates();
+  status.stopped = Stopped::Opening;
+  status.work = Work::Plan;
+  status.step = "tracing";
+  const PanelModel model = panelOf(status, "Cmd+P");
+  EXPECT_FALSE(model.settings);
+  const PanelLayout layout = context.layoutOf(model, edits);
+  EXPECT_TRUE(layout.bar.drawn());
+  EXPECT_TRUE(layout.resume.drawn());
+  for (const PanelRect& rect : {layout.resumeAt, layout.hold, layout.memory, layout.disk, layout.apply}) {
+    EXPECT_FALSE(rect.drawn());
+  }
+  const PanelActions did = context.click(model, edits, layout.resume);
+  EXPECT_TRUE(did.toggle);
+  EXPECT_FALSE(did.pause);
+  EXPECT_FALSE(did.limits);
+  EXPECT_TRUE(panelOf(atTheCeilingsWithRates(), "").settings) << "a stop's panel has both sections";
+  EXPECT_EQ(panelOf(atTheCeilingsWithRates(), "").resumeLabel, "Resume");
+}
+
+// A stop while the disassembly prepares is drawn as two windows, the progress
+// the gap above the panel, the panel whole under it; the progress window's
+// height is kept for centering the two at the next drawing.
+TEST(PlayerPanel, TheProgressIsDrawnAboveThePanel) {
+  Context context;
+  PanelEdits edits;
+  LiveStatus status = atTheCeilingsWithRates();
+  status.stopped = Stopped::ByHand;
+  status.work = Work::Records;
+  status.records = 14;
+  status.recordsRead = 5;
+  const PanelModel model = panelOf(status, "Cmd+P");
+  const PanelLayout layout = context.layoutOf(model, edits);
+  EXPECT_TRUE(layout.preparingBar.drawn());
+  for (const PanelRect& rect : {layout.bar, layout.resumeAt, layout.hold, layout.memory, layout.disk, layout.apply,
+                                layout.resume}) {
+    EXPECT_TRUE(rect.drawn());
+  }
+  EXPECT_LT(layout.preparingBar.bottom, layout.bar.top) << "the progress above the panel";
+  EXPECT_GT(edits.preparingHeight, 0.0f);
+  EXPECT_TRUE(context.click(model, edits, layout.resume).toggle) << "the panel's one button resumes";
+
+  PanelEdits alone;
+  const PanelLayout without = context.layoutOf(panelOf(atTheCeilingsWithRates(), "Cmd+P"), alone);
+  EXPECT_FALSE(without.preparingBar.drawn());
+  EXPECT_EQ(alone.preparingHeight, 0.0f);
+}
+
+// The step bar: the opening's and the close's steps pass through to the model,
+// and the bar is drawn under the meter only where there are steps, in the
+// progress window too.
+TEST(PlayerPanel, TheStepBarIsDrawnWhereThereAreSteps) {
+  LiveStatus status = atTheCeilingsWithRates();
+  status.stopped = Stopped::Opening;
+  status.work = Work::Plan;
+  status.stepsDone = 2;
+  status.stepsTotal = 3;
+  const PanelModel opening = panelOf(status, "Cmd+P");
+  EXPECT_EQ(opening.stepsDone, 2u);
+  EXPECT_EQ(opening.stepsTotal, 3u);
+  Context context;
+  PanelEdits edits;
+  const PanelLayout drawn = context.layoutOf(opening, edits);
+  EXPECT_TRUE(drawn.steps.drawn());
+  EXPECT_GT(drawn.steps.top, drawn.bar.top) << "under the meter";
+
+  LiveStatus closing = closingAt(Work::Tree);
+  closing.buffer.held = 0u;
+  closing.stepsDone = 9;
+  closing.stepsTotal = 13;
+  const PanelModel close = panelOf(closing, "Cmd+P");
+  EXPECT_EQ(close.stepsDone, 9u);
+  EXPECT_EQ(close.stepsTotal, 13u);
+  // The close's meter has no figure; the count still fits inside the sheet,
+  // and the meter and the bar end at one edge.
+  PanelEdits closeEdits;
+  const PanelLayout closeLayout = context.layoutOf(close, closeEdits);
+  ASSERT_TRUE(closeLayout.steps.drawn());
+  EXPECT_FLOAT_EQ(closeLayout.steps.right, closeLayout.bar.right);
+  const ImVec2 count = ImGui::CalcTextSize("9/13");
+  EXPECT_LE(closeLayout.steps.right + ImGui::GetStyle().ItemSpacing.x * 2.0f + count.x,
+            closeLayout.window.right - ImGui::GetStyle().WindowPadding.x + 0.5f)
+      << "the count inside the sheet";
+
+  status.stopped = Stopped::ByHand;
+  const PanelModel paused = panelOf(status, "Cmd+P");
+  ASSERT_TRUE(paused.preparing.has_value());
+  EXPECT_EQ(paused.preparing->stepsDone, 2u);
+  EXPECT_EQ(paused.preparing->stepsTotal, 3u);
+  EXPECT_EQ(paused.stepsTotal, 0u) << "the pause's own panel has no steps";
+  PanelEdits pausedEdits;
+  const PanelLayout both = context.layoutOf(paused, pausedEdits);
+  EXPECT_TRUE(both.preparingSteps.drawn());
+  EXPECT_FALSE(both.steps.drawn());
+
+  PanelEdits plainEdits;
+  const PanelLayout plain = context.layoutOf(panelOf(atTheCeilingsWithRates(), "Cmd+P"), plainEdits);
+  EXPECT_FALSE(plain.steps.drawn());
+  EXPECT_FALSE(plain.preparingSteps.drawn());
+}
+
 TEST(PlayerPanel, TheResumeButtonAnswersOnlyWhereResumeIsGranted) {
   Context context;
   PanelEdits edits;
@@ -480,19 +654,19 @@ TEST(PlayerPanel, ApplyAnswersTheTwoSizesExactAndNothingForASizeThatDoesNotRead)
   EXPECT_EQ(did.limits->memoryBytes, 2u * kGigabyte);
   EXPECT_EQ(did.limits->diskBytes, 500u * kMegabyte);
 
-  edits = PanelEdits{.memory = "abc", .disk = "0.5", .seeded = true};
+  edits = PanelEdits{.memory = "abc", .disk = "0.5", .seeded = true, .preparingHeight = 0.0f};
   layout = context.layoutOf(model, edits);
   did = context.click(model, edits, layout.apply);
   EXPECT_FALSE(did.limits);
   EXPECT_EQ(edits.memory, "abc");
 
-  edits = PanelEdits{.memory = "2", .disk = "0.5.1", .seeded = true};
+  edits = PanelEdits{.memory = "2", .disk = "0.5.1", .seeded = true, .preparingHeight = 0.0f};
   layout = context.layoutOf(model, edits);
   did = context.click(model, edits, layout.apply);
   EXPECT_FALSE(did.limits);
 
   // The ceilings as they stand: nothing to apply.
-  edits = PanelEdits{.memory = "1", .disk = "10", .seeded = true};
+  edits = PanelEdits{.memory = "1", .disk = "10", .seeded = true, .preparingHeight = 0.0f};
   layout = context.layoutOf(model, edits);
   did = context.click(model, edits, layout.apply);
   EXPECT_FALSE(did.limits);

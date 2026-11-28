@@ -538,6 +538,7 @@ TEST_F(PlayerLiveDisassembly, AStopByHandLastsUntilTheResumeByHand) {
   Plan plan;
   bool toggled = false;
   unsigned longest = 0;
+  std::string pausedText;
   plan.afterEachRun = [&](LiveDisassembly& live, std::uint64_t master) {
     if (!toggled && master >= 4u * kFrame) {
       toggled = true;
@@ -547,6 +548,7 @@ TEST_F(PlayerLiveDisassembly, AStopByHandLastsUntilTheResumeByHand) {
   plan.eachStopPass = [&](LiveDisassembly& live, Stopped why, unsigned pass) {
     ASSERT_EQ(why, Stopped::ByHand);
     longest = std::max(longest, pass);
+    if (pass == 0u) pausedText = live.statusText();
     if (pass == 10u) live.togglePause();
   };
   Lines lines;
@@ -554,7 +556,8 @@ TEST_F(PlayerLiveDisassembly, AStopByHandLastsUntilTheResumeByHand) {
   ASSERT_TRUE(played.closing.has_value()) << played.error;
   EXPECT_EQ(played.stopsByHand, 1u);
   EXPECT_EQ(longest, 10u);
-  EXPECT_EQ(lines.count("stopped by hand: the buffer holds "), 1u);
+  EXPECT_EQ(lines.count("disassembly paused: the buffer holds "), 1u);
+  EXPECT_EQ(pausedText.rfind("paused, ", 0), 0u) << pausedText;
   EXPECT_EQ(lines.count("resumed after "), 1u);
   expectSameTree(root_ / "live", root_ / "reference", "a stop by hand");
 }
@@ -1217,6 +1220,7 @@ TEST_F(PlayerLiveDisassembly, ATreeBegunInTheMiddleIsGivenUpAtTheClose) {
   plan.eachClosePass = [&](LiveDisassembly& live) {
     if (std::exchange(asked, true)) return;
     EXPECT_EQ(live.status().step, "tracing") << "the status says the step the tree is at";
+    EXPECT_EQ(live.status().stepsDone, 0u) << "the close counts no step of a tree from the middle of the session";
     release = true;
   };
   Lines lines;
@@ -1230,11 +1234,12 @@ TEST_F(PlayerLiveDisassembly, ATreeBegunInTheMiddleIsGivenUpAtTheClose) {
   // was asked for; the last tree went through every step, the files after the
   // disassembly's own and the session's record after the files.
   std::lock_guard lock(mutex);
-  ASSERT_GE(steps.size(), 8u);
+  ASSERT_GE(steps.size(), 9u);
   EXPECT_EQ(steps[0], "tracing");
   EXPECT_EQ(steps[1], "") << "given up there: its steps over";
-  EXPECT_EQ(steps[2], "tracing") << "the last tree, from its first step";
-  EXPECT_EQ(steps[3], "proving what every path reaches");
+  EXPECT_EQ(steps[2], "ending the run") << "the last tree, from its first step: the run's end";
+  EXPECT_EQ(steps[3], "tracing");
+  EXPECT_EQ(steps[4], "proving what every path reaches");
   const std::vector<std::string> end(steps.end() - 5, steps.end());
   EXPECT_EQ(end, (std::vector<std::string>{"lifting the files", "drawing the previews", "writing the files",
                                            "compressing the run's record", ""}));
@@ -2056,6 +2061,192 @@ TEST_F(PlayerLiveDisassembly, APadPresentedInTheReportIsInTheRebuiltMachine) {
   EXPECT_EQ(second.last.buffer.snapshotsRefused, 0u) << "the pads the run was told rebuild the machine";
   EXPECT_NE(manifestOf(root_ / "live").find(" by sub_008D00 A="), std::string::npos)
       << "the loader behind the pad ran its values";
+}
+
+// A session over a tree with run records opens with the game stopped while the
+// records are read and the plan is made, says so, and resumes by itself once
+// the plan is handed; a session over an empty directory opens playing.
+TEST_F(PlayerLiveDisassembly, ASessionOverRecordsOpensPausedUntilThePlan) {
+  const std::vector<std::uint8_t> rom = examples::enumeratingImage();
+  Lines lines;
+  const Played first = play(rom, root_ / "live", quiet(), hooksInto(lines), Plan{});
+  ASSERT_TRUE(first.closing.has_value()) << first.error;
+  EXPECT_EQ(first.stops, 0u) << "a first session has no plan to wait for";
+  EXPECT_EQ(lines.count("preparing the disassembly"), 0u);
+
+  Plan plan;
+  std::vector<Stopped> kinds;
+  std::string text;
+  Work work = Work::Watching;
+  plan.eachStopPass = [&](LiveDisassembly& live, Stopped why, unsigned pass) {
+    if (pass != 0u) return;
+    kinds.push_back(why);
+    const LiveStatus status = live.status();
+    work = status.work;
+    text = live.statusText();
+    EXPECT_EQ(status.records, 1u);
+  };
+  std::uint64_t playedAfter = 0;
+  plan.afterStop = [&](LiveDisassembly& live) {
+    const LiveStatus status = live.status();
+    EXPECT_NE(status.work, Work::Records) << "the records are read before the game resumes";
+    EXPECT_NE(status.work, Work::Plan) << "the plan is made before the game resumes";
+    EXPECT_EQ(status.recordsRead, 1u);
+    playedAfter = status.buffer.hostMaster;
+  };
+  const Played second = play(rom, root_ / "live", quiet(), hooksInto(lines), plan);
+  ASSERT_TRUE(second.closing.has_value()) << second.error;
+  ASSERT_EQ(kinds.size(), 1u) << "one stop, the opening";
+  EXPECT_EQ(kinds.front(), Stopped::Opening);
+  EXPECT_TRUE(work == Work::Records || work == Work::Plan || work == Work::Watching);
+  EXPECT_TRUE(text == "preparing disassembly: reading session 0 of 1" || text == "preparing disassembly: reading session 1 of 1" ||
+              text == "preparing disassembly: analyzing earlier sessions")
+      << text;
+  EXPECT_EQ(second.stopsByHand, 0u);
+  EXPECT_EQ(second.stopsAtLimit, 0u);
+  EXPECT_EQ(lines.count("preparing the disassembly from 1 earlier session; the game starts when it is ready, and the pause chord runs it "
+                        "in the background"), 1u);
+  EXPECT_EQ(lines.count("resumed after "), 1u);
+  EXPECT_GT(second.last.buffer.snapshotsTaken, 0u) << "the plan reached the run";
+  EXPECT_LT(playedAfter, 2u * kFrame) << "the game waited at the first look: " << playedAfter;
+}
+
+// The toggle during the opening plays on while the plan is still being made:
+// the game runs with the buffer holding its records, no stop by hand is
+// counted, and the plan, when it is handed, is the run's.
+TEST_F(PlayerLiveDisassembly, TheToggleDuringTheOpeningPlaysOn) {
+  const std::vector<std::uint8_t> rom = examples::enumeratingImage();
+  Lines lines;
+  ASSERT_TRUE(play(rom, root_ / "live", quiet(), hooksInto(lines), Plan{}).closing.has_value());
+
+  // The plan's disassembly is the first to trace: the trees come after it.
+  std::atomic<bool> held{false};
+  std::atomic<bool> release{false};
+  const auto step = [&](std::string_view name) {
+    if (name != "tracing" || held) return;
+    held = true;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::minutes(2);
+    while (!release && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  };
+  Plan plan;
+  bool toggled = false;
+  plan.eachStopPass = [&](LiveDisassembly& live, Stopped why, unsigned) {
+    EXPECT_EQ(why, Stopped::Opening);
+    if (held && !toggled) {
+      toggled = true;
+      live.togglePause();
+    }
+  };
+  std::uint64_t playedWhileHeld = 0;
+  plan.afterEachRun = [&](LiveDisassembly& live, std::uint64_t master) {
+    if (!toggled || release) return;
+    if (live.status().work == Work::Plan) playedWhileHeld = master;
+    if (master >= 6u * kFrame) release = true;
+  };
+  const Played second = play(rom, root_ / "live", quiet(), hooksInto(lines, {}, step), plan);
+  release = true;
+  ASSERT_TRUE(second.closing.has_value()) << second.error;
+  EXPECT_TRUE(toggled);
+  EXPECT_GE(playedWhileHeld, 6u * kFrame) << "the game played while the plan was held";
+  EXPECT_EQ(second.stopsByHand, 0u) << "the toggle played on and paused nothing";
+  EXPECT_EQ(second.stops, 1u);
+  EXPECT_GT(second.last.buffer.snapshotsTaken, 0u) << "the plan reached the run after the game played on";
+}
+
+// The run's end is a step of the last tree, so the close names it, and the
+// title's spinner, which turns while a tree is made, turns through it.
+TEST_F(PlayerLiveDisassembly, TheRunsEndIsTheLastTreesFirstStep) {
+  const std::vector<std::uint8_t> rom = examples::movingImage();
+  LiveDisassembly* bound = nullptr;
+  std::mutex mutex;
+  std::vector<std::string> steps;
+  std::optional<LiveStatus> ending;
+  const auto step = [&](std::string_view name) {
+    if (bound == nullptr || name.empty()) return;
+    const LiveStatus status = bound->status();
+    std::lock_guard lock(mutex);
+    if (status.closing) steps.emplace_back(name);
+    if (name == "ending the run") ending = status;
+  };
+  Lines lines;
+  Plan plan;
+  plan.afterEachRun = [&](LiveDisassembly& live, std::uint64_t) { bound = &live; };
+  plan.afterClose = [&](LiveDisassembly&) { bound = nullptr; };
+  const Played played = play(rom, root_ / "live", quiet(), hooksInto(lines, {}, step), plan);
+  ASSERT_TRUE(played.closing.has_value()) << played.error;
+  std::lock_guard lock(mutex);
+  ASSERT_FALSE(steps.empty());
+  EXPECT_EQ(steps.front(), "ending the run") << "the close's first step";
+  ASSERT_GE(steps.size(), 2u);
+  EXPECT_EQ(steps[1], "tracing") << "the last tree's disassembly follows it";
+  ASSERT_TRUE(ending.has_value());
+  EXPECT_EQ(ending->work, Work::Tree);
+  EXPECT_EQ(ending->buffer.held, 0u) << "the buffer is played before the run ends";
+  LiveTitle title;
+  const std::string a = title.text("", *ending, 1'000'000'000u, kWide);
+  const std::string b = title.text("", *ending, 1'000'000'001u, kWide);
+  EXPECT_EQ(a.rfind("finishing: writing the last tree, ending the run", 0), 0u) << a;
+  EXPECT_NE(a.substr(a.size() - 3u), b.substr(b.size() - 3u)) << "the spinner turns through the run's end";
+}
+
+// The preparation counts three steps and the close the steps of the last tree
+// the session wrote with the buffer, the run's end, the record and the buffer's
+// close around them; each count only rises, and the close's ends whole.
+TEST_F(PlayerLiveDisassembly, ThePreparationAndTheCloseCountTheirSteps) {
+  const std::vector<std::uint8_t> rom = examples::enumeratingImage();
+  Lines lines;
+  ASSERT_TRUE(play(rom, root_ / "live", quiet(), hooksInto(lines), Plan{}).closing.has_value());
+
+  std::mutex mutex;
+  std::vector<std::pair<std::size_t, std::size_t>> preparing;
+  std::vector<std::pair<std::size_t, std::size_t>> closing;
+  std::atomic<LiveDisassembly*> bound{nullptr};
+  const auto step = [&](std::string_view) {
+    LiveDisassembly* const live = bound.load();
+    if (live == nullptr) return;
+    const LiveStatus status = live->status();
+    if (status.stepsTotal == 0u) return;
+    std::lock_guard lock(mutex);
+    (status.closing ? closing : preparing).emplace_back(status.stepsDone, status.stepsTotal);
+  };
+  LiveOptions options = quiet();
+  options.treeIntervalNanos = 1'000'000u;
+  Plan plan;
+  plan.eachStopPass = [&](LiveDisassembly& live, Stopped, unsigned) { bound = &live; };
+  bool waited = false;
+  plan.afterEachRun = [&](LiveDisassembly& live, std::uint64_t) {
+    bound = &live;
+    if (std::exchange(waited, true)) return;
+    // A tree from the middle of the session gives the close its steps.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::minutes(2);
+    while (live.status().trees == 0u && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+  };
+  LiveStatus last;
+  plan.afterClose = [&](LiveDisassembly& live) {
+    last = live.status();
+    bound = nullptr;
+  };
+  const Played second = play(rom, root_ / "live", options, hooksInto(lines, {}, step), plan);
+  ASSERT_TRUE(second.closing.has_value()) << second.error;
+  std::lock_guard lock(mutex);
+  ASSERT_FALSE(preparing.empty());
+  for (std::size_t i = 0; i < preparing.size(); ++i) {
+    EXPECT_EQ(preparing[i].second, 3u);
+    if (i != 0u) {
+      EXPECT_GE(preparing[i].first, preparing[i - 1u].first) << "the preparation's count only rises";
+    }
+  }
+  ASSERT_FALSE(closing.empty());
+  const std::size_t total = closing.front().second;
+  EXPECT_GE(total, 9u) << "the buffer, the run's end, the tree's steps, the record and the buffer's close";
+  for (std::size_t i = 1; i < closing.size(); ++i) {
+    EXPECT_GE(closing[i].first, closing[i - 1u].first) << "the close's count only rises";
+    EXPECT_GE(closing[i].second, total) << "a step joins the list, none leaves it";
+  }
+  EXPECT_EQ(last.stepsDone, last.stepsTotal) << "the close ends whole";
+  EXPECT_GE(last.stepsTotal, total);
 }
 
 }  // namespace snaggletooth::player

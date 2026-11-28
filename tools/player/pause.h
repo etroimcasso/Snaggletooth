@@ -32,6 +32,9 @@ enum class Stopped : std::uint8_t {
   No,
   AtLimit,  // the buffer reached its ceilings and has not drained to the resume level
   ByHand,   // the person stopped it
+  // The session's opening, while the tree's run records are read and the plan of
+  // the routines to run is made (`LiveDisassembly`); the pause control never takes it.
+  Opening,
 };
 
 // How a stop at the ceilings ends.

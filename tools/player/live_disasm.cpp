@@ -33,6 +33,25 @@ namespace snaggletooth::player {
 
 namespace {
 
+// Whether `name` is a run record's file name under a tree's `runs/`: digits, then
+// `.snagrun.zst`.
+[[nodiscard]] bool isRecordName(const std::string& name) {
+  const std::size_t dot = name.find('.');
+  if (dot == 0u || dot == std::string::npos || name.substr(dot) != ".snagrun.zst") return false;
+  return std::all_of(name.begin(), name.begin() + static_cast<std::ptrdiff_t>(dot),
+                     [](char c) { return c >= '0' && c <= '9'; });
+}
+
+// How many run records the tree under `directory` holds.
+[[nodiscard]] std::size_t recordFiles(const std::filesystem::path& directory) {
+  std::size_t count = 0;
+  std::error_code ec;
+  for (std::filesystem::directory_iterator it(directory / "runs", ec), end; !ec && it != end; it.increment(ec)) {
+    if (isRecordName(it->path().filename().string())) ++count;
+  }
+  return count;
+}
+
 // A thread with the stack a disassembly takes: it is written for a process's
 // first thread, which has 8 MB on macOS and Linux, where a thread the process
 // starts has 512 KB on macOS and 1 MB on Windows.
@@ -184,6 +203,7 @@ struct LiveDisassembly::Impl {
   std::uint64_t stopBegan = 0;
   bool drainSaid = false;
   bool memoryStop = false;  // the stop at the ceilings is RAM alone past its ceiling
+  bool openingStopped = false;  // the game stands stopped for the session's opening
 
   // Published for any thread.
   std::atomic<Stopped> stopped{Stopped::No};
@@ -196,6 +216,10 @@ struct LiveDisassembly::Impl {
   std::atomic<double> drainRate{0.0};
   std::atomic<bool> closing{false};
   std::atomic<bool> closedFlag{false};
+  // The session's opening holds the game: set at construction where the tree
+  // holds run records, cleared once the plan is handed to the run, by the
+  // person's toggle, and at the close.
+  std::atomic<bool> opening{false};
   // The session's counts, written by the host's thread at its looks.
   std::atomic<std::uint64_t> mostHeld{0};
   std::atomic<unsigned> stops{0};
@@ -213,6 +237,16 @@ struct LiveDisassembly::Impl {
   std::string step;  // what a tree being made is at, empty otherwise
   TreeSteps treeSteps;  // that tree's steps beside the last written tree's
   std::size_t trees = 0;
+  std::size_t records = 0;      // the run records under `runs/` when the session began
+  std::size_t recordsRead = 0;  // of those, the ones decompressed so far
+  // The close's steps in order, made at the first look at the close, and how
+  // many of them are finished; a step the list did not foresee joins it as it begins.
+  mutable std::vector<std::string> closeSteps;
+  mutable std::size_t closeDone = 0;
+  mutable std::size_t preparedDone = 0;  // the preparation's steps finished, which only rise
+  // The close's own work has begun: until then a tree or a command running is
+  // one from the middle of the session, and the close is playing the buffer.
+  bool lastTreeBegun = false;
   std::optional<TreeSummary> closingSummary;
   std::string closingError;
   bool runGone = false;  // the run is let go at the close, its last progress kept
@@ -240,6 +274,8 @@ struct LiveDisassembly::Impl {
     // The records are only checked here; the tree's thread reads them, beside
     // the game, before its first tree.
     sessionRequest = disasm::treeRequest(rom, directory, found, sessionError, {}, disasm::TreeRecords::Checked);
+    records = recordFiles(directory);
+    opening.store(sessionRequest.has_value() && records != 0u, std::memory_order_release);
     const std::filesystem::path buffer =
         options.bufferDirectory.empty() ? directory / "buffer" : options.bufferDirectory;
     run = std::make_unique<disasm::BufferedRun>(machine, rom, buffer,
@@ -330,7 +366,7 @@ struct LiveDisassembly::Impl {
       const std::string held = sizeText(progress.held) + " of " + sizeText(ceiling);
       const std::string resumes = pause.settings().hold ? "the pause chord resumes it" : "the game resumes at " + level;
       if (now == Stopped::ByHand) {
-        say("stopped by hand: the buffer holds " + held);
+        say("disassembly paused: the buffer holds " + held);
       } else if (memoryStop) {
         say("stopped: the disassembly's buffer holds " + sizeText(progress.memoryUsed) + " of RAM, past its " +
             sizeText(progress.memoryBytes) + " ceiling, while its files are written; " + resumes);
@@ -349,12 +385,44 @@ struct LiveDisassembly::Impl {
     return now;
   }
 
+  // The game stops for the session's opening, at the first look while it lasts.
+  Stopped holdOpening(std::uint64_t nanos) {
+    if (!openingStopped) {
+      openingStopped = true;
+      stopped.store(Stopped::Opening, std::memory_order_release);
+      run->hostStopped(true);
+      stopBegan = nanos;
+      stopBeganAt.store(nanos, std::memory_order_release);
+      stops.fetch_add(1u, std::memory_order_release);
+      lastLook.store(nanos, std::memory_order_release);
+      nudgeTree();
+      say("preparing the disassembly from " + std::to_string(records) +
+          (records == 1u ? " earlier session" : " earlier sessions") +
+          "; the game starts when it is ready, and the pause chord runs it in the background");
+    }
+    lastLook.store(nanos, std::memory_order_release);
+    return Stopped::Opening;
+  }
+
+  // The opening's stop ends: the plan reached the run, or the person played on.
+  void endOpening(std::uint64_t nanos) {
+    openingStopped = false;
+    stopped.store(Stopped::No, std::memory_order_release);
+    run->hostStopped(false);
+    fill.clear();
+    hasFill.store(false, std::memory_order_release);
+    nudgeTree();
+    endedStopsNanos.fetch_add(nanos - stopBegan, std::memory_order_release);
+    say("resumed after " + durationText(static_cast<double>(nanos - stopBegan) / static_cast<double>(kNanosPerSecond)));
+  }
+
   Stopped afterRun(std::uint64_t nanos) {
     const bool wrapped = run->frame() != frame;
     if (wrapped) {
       frame = run->frame();
       run->keyframe();
     }
+    if (opening.load(std::memory_order_acquire)) return holdOpening(nanos);
     const disasm::BufferedRun::Progress progress = run->progress();
     if (wrapped && pause.state() == Stopped::No) {
       fill.sample(nanos, progress.held);
@@ -364,6 +432,10 @@ struct LiveDisassembly::Impl {
   }
 
   Stopped whileStopped(std::uint64_t nanos) {
+    if (openingStopped) {
+      if (opening.load(std::memory_order_acquire)) return holdOpening(nanos);
+      endOpening(nanos);
+    }
     const disasm::BufferedRun::Progress progress = run->progress();
     drain.sample(nanos, progress.held);
     publishDrain();
@@ -561,6 +633,14 @@ struct LiveDisassembly::Impl {
         publishDrain();
         std::this_thread::sleep_for(kCloseLook);
       }
+      // The run's end is the last tree's first step: the buffer ends, the
+      // threads play the rest and are joined, and what the run left open closes.
+      {
+        std::lock_guard lock(mutex);
+        lastTreeBegun = true;
+      }
+      setWork(Work::Tree);
+      setStep("ending the run");
       std::vector<std::string> notes;
       const disasm::RunObservation observation = run->finish(notes);
       noteFull();
@@ -599,6 +679,10 @@ struct LiveDisassembly::Impl {
     std::string error;
     std::optional<std::vector<disasm::RunRecord>> records =
         disasm::readRecords(directory, rom, error, [this](const disasm::Progress& progress) {
+          if (progress.stage.rfind("decompressing ", 0) == 0u) {
+            std::lock_guard lock(mutex);
+            ++recordsRead;
+          }
           setStep(progress.stage);
           say(std::string(progress.stage));
         });
@@ -624,13 +708,8 @@ struct LiveDisassembly::Impl {
     std::error_code ec;
     for (std::filesystem::directory_iterator it(directory / "runs", ec), end; !ec && it != end; it.increment(ec)) {
       const std::string name = it->path().filename().string();
-      const std::size_t dot = name.find('.');
-      if (dot == 0u || dot == std::string::npos || name.substr(dot) != ".snagrun.zst") continue;
-      if (!std::all_of(name.begin(), name.begin() + static_cast<std::ptrdiff_t>(dot),
-                       [](char c) { return c >= '0' && c <= '9'; })) {
-        continue;
-      }
-      const std::uint64_t number = std::stoull(name.substr(0, dot));
+      if (!isRecordName(name)) continue;
+      const std::uint64_t number = std::stoull(name.substr(0, name.find('.')));
       if (newest.empty() || number > highest) {
         highest = number;
         newest = it->path();
@@ -676,6 +755,7 @@ struct LiveDisassembly::Impl {
     }
     run->plan(plan);
     setWork(Work::Watching);
+    opening.store(false, std::memory_order_release);
   }
 
   void treeBody() {
@@ -719,6 +799,7 @@ struct LiveDisassembly::Impl {
 
   void beginClose() {
     if (closing.exchange(true, std::memory_order_acq_rel)) return;
+    opening.store(false, std::memory_order_release);
     start();
     machine.setObserver(nullptr);
     machine.setApuObserver(nullptr);
@@ -729,6 +810,80 @@ struct LiveDisassembly::Impl {
       closeRequested = true;
     }
     wake.notify_all();
+  }
+
+  // The preparation's three steps — the earlier sessions read, then the plan's
+  // trace and its proof — and the close's, into `s`, under `mutex`.
+  void countSteps(LiveStatus& s) const {
+    const bool closingNow = closing.load(std::memory_order_acquire);
+    if (!closingNow) {
+      const bool preparing = s.work == Work::Records || s.work == Work::Plan ||
+                             stopped.load(std::memory_order_acquire) == Stopped::Opening;
+      if (!preparing) return;
+      std::size_t done = 3;
+      if (s.work == Work::Records) {
+        done = 0;
+      } else if (s.work == Work::Plan && (s.step.empty() || s.step == "tracing")) {
+        done = 1;
+      } else if (s.work == Work::Plan && s.step == "proving what every path reaches") {
+        done = 2;
+      }
+      preparedDone = std::max(preparedDone, done);
+      s.stepsDone = preparedDone;
+      s.stepsTotal = 3;
+      return;
+    }
+    if (closeSteps.empty()) {
+      closeSteps = {"playing the buffer", "ending the run"};
+      std::vector<std::string> tree = treeSteps.lastSteps();
+      if (tree.empty()) {
+        tree = {"tracing", "proving what every path reaches", "booting the sound program", "lifting the files",
+                "drawing the previews", "writing the files"};
+      }
+      for (const std::string& name : tree) {
+        if (name != "ending the run" && name != "compressing the run's record") closeSteps.push_back(name);
+      }
+      closeSteps.emplace_back("compressing the run's record");
+      std::error_code ignored;
+      for (const char* const name : kCommands) {
+        if (!options.commands.empty() && std::filesystem::exists(commandFile(options.commands, name), ignored)) {
+          closeSteps.emplace_back(name);
+        }
+      }
+      closeSteps.emplace_back("closing the buffer");
+    }
+    const auto at = [&](std::string_view name) -> std::optional<std::size_t> {
+      const auto found = std::find(closeSteps.begin(), closeSteps.end(), name);
+      if (found == closeSteps.end()) return std::nullopt;
+      return static_cast<std::size_t>(found - closeSteps.begin());
+    };
+    std::optional<std::size_t> now;
+    if (!lastTreeBegun) {
+      now = 0;
+    } else {
+      switch (s.work) {
+        case Work::Watching: now = s.buffer.held != 0u ? std::optional<std::size_t>(0) : std::nullopt; break;
+        case Work::Tree:
+          if (!s.step.empty()) {
+            now = at(s.step);
+            if (!now) {
+              closeSteps.insert(closeSteps.begin() + static_cast<std::ptrdiff_t>(std::min(closeDone + 1u, closeSteps.size())),
+                                s.step);
+              now = at(s.step);
+            }
+          }
+          break;
+        case Work::Render: now = at("snes_render"); break;
+        case Work::Verify: now = at("snes_verify"); break;
+        case Work::Done: now = at("closing the buffer"); break;
+        case Work::Records:
+        case Work::Plan: break;
+      }
+    }
+    if (now && *now > closeDone) closeDone = *now;
+    if (closedFlag.load(std::memory_order_acquire)) closeDone = closeSteps.size();
+    s.stepsDone = closeDone;
+    s.stepsTotal = closeSteps.size();
   }
 
   [[nodiscard]] std::string whatIsLeft(const LiveStatus& status) const {
@@ -765,6 +920,13 @@ void TreeSteps::finished() {
 void TreeSteps::givenUp() {
   now_.clear();
   running_.clear();
+}
+
+std::vector<std::string> TreeSteps::lastSteps() const {
+  std::vector<std::string> names;
+  names.reserve(last_.size());
+  for (const Step& step : last_) names.push_back(step.name);
+  return names;
 }
 
 std::optional<double> TreeSteps::secondsLeft(std::uint64_t nanos) const {
@@ -873,7 +1035,7 @@ std::string LiveTitle::text(std::string_view lead, const LiveStatus& status, std
   unsigned saying = static_cast<unsigned>(status.stopped);
   if (status.closing) {
     closeMost_ = std::max(closeMost_, status.buffer.held);
-    saying = status.buffer.held != 0u ? 3u : 4u + static_cast<unsigned>(status.work);
+    saying = status.buffer.held != 0u ? 4u : 5u + static_cast<unsigned>(status.work);
   }
   if (!begun_ || saying != saying_) {
     first_ = 0;
@@ -963,6 +1125,8 @@ Stopped LiveDisassembly::afterRun(std::uint64_t nanos) { return impl_->afterRun(
 Stopped LiveDisassembly::whileStopped(std::uint64_t nanos) { return impl_->whileStopped(nanos); }
 
 void LiveDisassembly::togglePause() {
+  // During the opening the toggle plays on, and the pause control is not asked.
+  if (impl_->opening.exchange(false, std::memory_order_acq_rel)) return;
   impl_->pause.toggle();
   impl_->asked = !impl_->asked;
 }
@@ -997,6 +1161,9 @@ LiveStatus LiveDisassembly::status() const {
     s.step = i.step;
     s.treeSecondsLeft = i.treeSteps.secondsLeft(steadyNanos());
     s.trees = i.trees;
+    s.records = i.records;
+    s.recordsRead = i.recordsRead;
+    i.countSteps(s);
   }
   s.stopped = i.stopped.load(std::memory_order_acquire);
   s.memoryStop = s.stopped == Stopped::AtLimit && i.memoryStopped.load(std::memory_order_acquire);
@@ -1051,7 +1218,13 @@ std::string LiveDisassembly::statusText() const {
   const std::string held = sizeText(s.buffer.held) + " of " + sizeText(s.ceiling);
   switch (s.stopped) {
     case Stopped::No: return {};
-    case Stopped::ByHand: return "stopped by hand, " + held;
+    case Stopped::ByHand: return "paused, " + held;
+    case Stopped::Opening:
+      if (s.work == Work::Records && s.records != 0u) {
+        return "preparing disassembly: reading session " + std::to_string(s.recordsRead) + " of " +
+               std::to_string(s.records);
+      }
+      return "preparing disassembly: analyzing earlier sessions";
     case Stopped::AtLimit: break;
   }
   if (s.memoryStop) {

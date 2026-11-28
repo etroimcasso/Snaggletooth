@@ -38,11 +38,31 @@
 // level (`RAM 1.2 GB of 1.0 GB`, `Its files are being written: 300 MB of 10.0
 // GB.`, `The game resumes at 400 MB of RAM.`) and has no fill line, which is the
 // ceilings'. Under `hold` and by hand the game resumes when the person resumes
-// it. A stop before the session's first tree, while the run records are read or
-// the plan of the routines to run is made, names that stage in a line of its
-// own, since the buffer is played only once the plan is made: `Planning the
-// routines to run: proving what every path reaches. The buffer is played once
-// the plan is made.`
+// it.
+//
+// A session over a tree with run records opens stopped (`Stopped::Opening`)
+// under a loading sheet of its own, in violet, with no mark on the meter and
+// none of the pause's two sections. Its copy follows Apple's Human Interface
+// Guidelines:
+//
+//   Preparing Disassembly
+//   Snaggletooth reads the sessions you've already played, so the disassembly can
+//   build on them as you play. The game starts automatically when it's ready.
+//   [meter]  3 of 14
+//   Reading earlier sessions…                   (then: Analyzing earlier sessions…)
+//   If you play now, everything you play is saved to the buffer until preparation
+//   finishes. If the buffer fills, the game pauses until the disassembly catches up.
+//                                                          [Cmd+P] [Run in Background]
+//
+// While the sessions are read the meter fills with them; while they are
+// analyzed, which has no known end, it is a stripe that moves. `Run in
+// Background` plays on.
+//
+// A stop while the disassembly is still preparing — the person's, or at the
+// ceilings, after `Run in Background` — is the stop's own panel with its one
+// `Resume`, and above it, a gap apart and centered with it as one group, a
+// window holding the preparation's progress alone (`PanelModel::preparing`): the
+// title, the meter with its figure, and the stage.
 //
 // The close's meter is the close's own progress and carries no mark and no
 // control. While the buffer holds anything it is what the close has played of
@@ -76,12 +96,26 @@ enum class PanelKind : std::uint8_t {
   AtCeilings,      // stopped: the buffer is at its ceilings
   RamPastCeiling,  // stopped: the buffer's RAM is past its ceiling
   ByHand,          // stopped by the pause chord or the panel
+  Opening,         // stopped while the run records are read and the plan is made
   Closing,         // the disassembly is finishing
+};
+
+// The disassembly's preparation — the earlier sessions read, then analyzed —
+// as progress alone: a title, a meter with its figure beside it, and the stage
+// under it.
+struct PanelProgress {
+  std::string heading;  // "Preparing Disassembly"
+  std::string meter;    // beside the meter: "3 of 14", or empty
+  std::string stage;    // under it: "Reading earlier sessions…", "Analyzing earlier sessions…"
+  float fill = 0.0f;    // the sessions read over those there are, 0 to 1
+  bool indeterminate = false;  // the meter moves with no fill: the analysis has no known end
+  std::size_t stepsDone = 0;   // the step bar under the meter: the steps finished
+  std::size_t stepsTotal = 0;  // of those there are
 };
 
 struct PanelModel {
   PanelKind kind = PanelKind::None;
-  std::string heading;             // "Stopped: the buffer is at its ceilings", "Stopped by hand", "Finishing the disassembly"
+  std::string heading;             // "Stopped: the buffer is at its ceilings", "Disassembly paused", "Finishing the disassembly"
   std::string summary;             // when the game resumes, or what the close has left
   std::string meter;               // beside the meter: "6.0 GB of 11.0 GB"
   std::string parts;               // under the meter: "RAM 1.0 GB of 1.0 GB · files 5.0 GB of 10.0 GB"; may be empty
@@ -90,7 +124,17 @@ struct PanelModel {
   float resumeAt = 0.0f;           // the resume level over that ceiling, where the meter marks it
   bool mark = true;                // false while closing: the meter has no resume level
   bool indeterminate = false;      // the meter moves with no fill: a stage of the close with no known end
+  // The step bar under the meter: one track with a slot a step inside it and a
+  // margin between each two, the finished slots filled, and `<done>/<total>`
+  // beside it; the opening's or the close's steps; no bar at 0.
+  std::size_t stepsDone = 0;
+  std::size_t stepsTotal = 0;
   bool controls = true;            // false while closing: nothing is left to choose
+  bool settings = true;            // the pause's two sections; false at the opening, which offers its button alone
+  std::string resumeLabel = "Resume";  // the button's label: `Run in Background` at the opening
+  // A stop while the disassembly is still preparing: its progress, drawn as a
+  // window of its own above the panel; nothing otherwise.
+  std::optional<PanelProgress> preparing;
   bool canResume = false;          // the resume button answers
   PauseSettings pause;
   std::uint64_t memoryBytes = 0;
@@ -130,6 +174,7 @@ struct PanelEdits {
   std::string memory;   // GB, as `parseGigabytes` reads it
   std::string disk;
   bool seeded = false;  // false: the fields take the model's ceilings at the next drawing
+  float preparingHeight = 0.0f;  // the progress window's height at the last drawing, which the group is centered by
 };
 
 // A control's rectangle in Dear ImGui's display coordinates; all zero for one
@@ -144,7 +189,11 @@ struct PanelRect {
 
 // Where `drawPanel` drew each control, for a caller that places the mouse on one.
 struct PanelLayout {
+  PanelRect window;  // the panel's own window
   PanelRect bar;
+  PanelRect preparingBar;  // the progress window's meter, where it is drawn
+  PanelRect steps;           // the step bar, where it is drawn
+  PanelRect preparingSteps;  // the progress window's step bar
   PanelRect resumeAt;
   PanelRect hold;
   PanelRect memory;

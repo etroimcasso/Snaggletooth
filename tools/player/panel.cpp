@@ -59,6 +59,8 @@ void closeOf(const LiveStatus& status, std::uint64_t closeMost, PanelModel& mode
   model.controls = false;
   model.parts.clear();
   model.notes.emplace_back("The application will exit when done.");
+  model.stepsDone = status.stepsDone;
+  model.stepsTotal = status.stepsTotal;
   const std::uint64_t held = status.buffer.held;
   // The last tree begins once the buffer is played, so a tree or a command
   // running while the buffer still holds anything is one from the middle of the
@@ -94,12 +96,59 @@ void closeOf(const LiveStatus& status, std::uint64_t closeMost, PanelModel& mode
   }
 }
 
+// The disassembly's preparation as progress: how many of the earlier sessions'
+// records are read while they are, then the analysis, which has no known end.
+[[nodiscard]] PanelProgress progressOf(const LiveStatus& status) {
+  PanelProgress progress;
+  progress.heading = "Preparing Disassembly";
+  const bool reading = status.work == Work::Records;
+  if (reading && status.records != 0u) {
+    progress.fill = share(status.recordsRead, status.records);
+    progress.meter = std::to_string(status.recordsRead) + " of " + std::to_string(status.records);
+  } else {
+    progress.indeterminate = true;
+  }
+  // The ellipsis as its UTF-8 bytes, which every compiler keeps whatever its source code page.
+  progress.stage = reading ? "Reading earlier sessions\xE2\x80\xA6" : "Analyzing earlier sessions\xE2\x80\xA6";
+  progress.stepsDone = status.stepsDone;
+  progress.stepsTotal = status.stepsTotal;
+  return progress;
+}
+
+// The session's opening: the preparation's progress, why the game waits and
+// what playing now costs, and one button.
+void openingOf(const LiveStatus& status, PanelModel& model) {
+  model.kind = PanelKind::Opening;
+  // The copy follows Apple's Human Interface Guidelines: why the game waits,
+  // in the person's words, then what playing now costs.
+  model.heading = "Preparing Disassembly";
+  model.summary =
+      "Snaggletooth reads the sessions you've already played, so the disassembly can build on them as you play. The "
+      "game starts automatically when it's ready.";
+  model.mark = false;
+  model.settings = false;
+  model.resumeLabel = "Run in Background";
+  model.canResume = true;
+  model.notes = {
+      "If you play now, everything you play is saved to the buffer until preparation finishes. If the buffer fills, "
+      "the game pauses until the disassembly catches up.",
+  };
+  const PanelProgress progress = progressOf(status);
+  model.indeterminate = progress.indeterminate;
+  model.fill = progress.fill;
+  model.meter = progress.meter;
+  model.parts = progress.stage;
+  model.stepsDone = progress.stepsDone;
+  model.stepsTotal = progress.stepsTotal;
+}
+
 // The heading's color for each kind of panel.
 [[nodiscard]] ImVec4 accentOf(PanelKind kind) noexcept {
   switch (kind) {
     case PanelKind::AtCeilings: return ImVec4(0.96f, 0.73f, 0.29f, 1.0f);      // amber
     case PanelKind::RamPastCeiling: return ImVec4(0.98f, 0.55f, 0.31f, 1.0f);  // orange
     case PanelKind::ByHand: return ImVec4(0.45f, 0.68f, 1.0f, 1.0f);           // blue
+    case PanelKind::Opening: return ImVec4(0.70f, 0.58f, 1.0f, 1.0f);          // violet
     case PanelKind::Closing: return ImVec4(0.42f, 0.82f, 0.62f, 1.0f);         // green
     case PanelKind::None: break;
   }
@@ -157,6 +206,42 @@ void line(const std::string& text, const ImVec4* color = nullptr) {
                   std::max(2.0f, thickness / 4.0f));
   }
   return rect;
+}
+
+// The step bar: one rounded track `width` wide, thinner than the meter, with a
+// slot a step inside it and the track showing in the margin between each two,
+// so every split shows: the first `done` slots filled in `accent`, the rest a
+// shade lighter than the track; then `<done>/<total>` beside it.
+PanelRect steps(std::size_t done, std::size_t total, const ImVec4& accent, float width, const std::string& count) {
+  const float lineHeight = ImGui::GetTextLineHeight();
+  const float thickness = lineHeight * 0.36f;
+  const float inset = std::max(1.5f, thickness * 0.16f);
+  const float margin = std::max(2.0f, thickness * 0.32f);
+  const ImVec2 at = ImGui::GetCursorScreenPos();
+  ImGui::Dummy(ImVec2(width, lineHeight * 0.7f));
+  const PanelRect rect = lastItem();
+  ImDrawList* draw = ImGui::GetWindowDrawList();
+  const float top = at.y + (lineHeight * 0.7f - thickness) / 2.0f;
+  draw->AddRectFilled(ImVec2(at.x, top), ImVec2(at.x + width, top + thickness), ImGui::GetColorU32(ImGuiCol_FrameBg),
+                      thickness / 2.0f);
+  const float inner = width - inset * 2.0f;
+  const float slot = (inner - margin * static_cast<float>(total - 1u)) / static_cast<float>(total);
+  const float slotTop = top + inset;
+  const float slotBottom = top + thickness - inset;
+  const float rounding = (slotBottom - slotTop) / 2.0f;
+  for (std::size_t i = 0; i < total; ++i) {
+    const float left = at.x + inset + (slot + margin) * static_cast<float>(i);
+    const ImU32 color = i < done ? ImGui::GetColorU32(accent) : ImGui::GetColorU32(ImGuiCol_FrameBgActive);
+    draw->AddRectFilled(ImVec2(left, slotTop), ImVec2(left + slot, slotBottom), color, rounding);
+  }
+  ImGui::SameLine(0.0f, ImGui::GetStyle().ItemSpacing.x * 2.0f);
+  ImGui::TextDisabled("%s", count.c_str());
+  return rect;
+}
+
+// The step bar's count, `<done>/<total>`, or nothing without steps.
+[[nodiscard]] std::string stepsText(std::size_t done, std::size_t total) {
+  return total == 0u ? std::string() : std::to_string(done) + "/" + std::to_string(total);
 }
 
 // One size field: its name, the field `width` wide and "GB" after it, on the
@@ -228,10 +313,14 @@ PanelModel panelOf(const LiveStatus& status, std::string_view chord, std::uint64
     return model;
   }
 
+  if (status.stopped == Stopped::Opening) {
+    openingOf(status, model);
+    return model;
+  }
   const bool ramUnderCeiling = !status.atLimit && buffer.memoryUsed <= buffer.memoryBytes;
   if (status.stopped == Stopped::ByHand) {
     model.kind = PanelKind::ByHand;
-    model.heading = "Stopped by hand";
+    model.heading = "Disassembly paused";
     model.canResume = true;
   } else if (status.memoryStop) {
     model.kind = PanelKind::RamPastCeiling;
@@ -257,13 +346,8 @@ PanelModel panelOf(const LiveStatus& status, std::string_view chord, std::uint64
   } else {
     model.summary = "The game resumes at " + sizeText(status.resumeLevel) + ".";
   }
-  // Before the session's first tree the buffer is played only once the plan is
-  // made, so a stop then waits on the records and the plan.
-  if (status.work == Work::Records || status.work == Work::Plan) {
-    model.notes.push_back(
-        withStep(status.work == Work::Records ? "Reading the run records" : "Planning the routines to run", status.step) +
-        " The buffer is played once the plan is made.");
-  }
+  // A stop while the disassembly is still preparing shows that progress above the panel.
+  if (status.work == Work::Records || status.work == Work::Plan) model.preparing = progressOf(status);
   if (std::optional<std::string> drain = drainText(status)) model.notes.push_back(std::move(*drain));
   if (!status.memoryStop && status.fillBytesPerSecond && *status.fillBytesPerSecond > 0.0 &&
       status.secondsOfPlayAfter) {
@@ -354,7 +438,12 @@ PanelActions drawPanel(const PanelModel& model, PanelEdits& edits, PanelLayout* 
 
   const float em = ImGui::GetFontSize();
   const float width = std::min(viewport->Size.x * 0.92f, em * 36.0f);
-  ImGui::SetNextWindowPos(viewport->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+  // With the preparation's progress above it, the two windows are centered as
+  // one group, by the progress window's height at the last drawing.
+  const float gap = em * 1.2f;
+  const float lower = model.preparing ? (edits.preparingHeight + gap) * 0.5f : 0.0f;
+  const ImVec2 center = viewport->GetCenter();
+  ImGui::SetNextWindowPos(ImVec2(center.x, center.y + lower), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
   // The width is the sheet's; the height fits what it holds.
   ImGui::SetNextWindowSize(ImVec2(width, 0.0f), ImGuiCond_Always);
   constexpr ImGuiWindowFlags kFlags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoMove |
@@ -367,6 +456,7 @@ PanelActions drawPanel(const PanelModel& model, PanelEdits& edits, PanelLayout* 
   const ImGuiStyle& style = ImGui::GetStyle();
   const ImVec4 accent = accentOf(model.kind);
   const ImVec4 dim = style.Colors[ImGuiCol_TextDisabled];
+  const float panelTop = ImGui::GetWindowPos().y;
 
   // The heading, a size up, and when the game resumes.
   ImGui::PushFont(nullptr, style.FontSizeBase * 1.3f);
@@ -375,89 +465,98 @@ PanelActions drawPanel(const PanelModel& model, PanelEdits& edits, PanelLayout* 
   line(model.summary);
   ImGui::Dummy(ImVec2(0.0f, style.ItemSpacing.y));
 
-  // The meter, its figure beside it, its parts and the rates under it.
-  const float figure = ImGui::CalcTextSize(model.meter.c_str()).x;
+  // The meter, its figure beside it, its parts and the rates under it. The meter
+  // and the step bar end at one edge, their figures in one column as wide as
+  // the wider of the two.
+  const std::string count = stepsText(model.stepsDone, model.stepsTotal);
+  const float figure = std::max(ImGui::CalcTextSize(model.meter.c_str()).x, ImGui::CalcTextSize(count.c_str()).x);
   const float track = std::max(ImGui::GetContentRegionAvail().x - figure - style.ItemSpacing.x * 2.0f, em * 4.0f);
   const PanelRect bar = meter(model.fill, model.mark ? std::optional<float>(model.resumeAt) : std::nullopt,
                               model.indeterminate, accent, track);
   if (layout != nullptr) layout->bar = bar;
   ImGui::SameLine(0.0f, style.ItemSpacing.x * 2.0f);
   ImGui::TextUnformatted(model.meter.c_str());
+  if (model.stepsTotal != 0u) {
+    const PanelRect stepsRect = steps(model.stepsDone, model.stepsTotal, accent, track, count);
+    if (layout != nullptr) layout->steps = stepsRect;
+  }
   if (!model.parts.empty()) line(model.parts, &dim);
   for (const std::string& note : model.notes) line(note, &dim);
 
   if (model.controls) {
-    const float labels = em * 6.0f;
-    const ImVec4 red(1.0f, 0.47f, 0.47f, 1.0f);
+    if (model.settings) {
+      const float labels = em * 6.0f;
+      const ImVec4 red(1.0f, 0.47f, 0.47f, 1.0f);
 
-    ImGui::SeparatorText("When the buffer is full");
-    if (ImGui::BeginTable("##whenFull", 2, ImGuiTableFlags_SizingFixedFit)) {
-      ImGui::TableSetupColumn("##label", ImGuiTableColumnFlags_WidthFixed, labels);
-      ImGui::TableSetupColumn("##control", ImGuiTableColumnFlags_WidthStretch);
-      label("Resume at");
-      // A slim track with the level beside it, not under the grab.
-      int percent = static_cast<int>(std::min(model.pause.resumePercent, 100u));
-      const float figureWidth = ImGui::CalcTextSize("100 %").x;
-      const float row = ImGui::GetCursorPosY();
-      ImGui::SetCursorPosY(row + style.FramePadding.y * 0.7f);
-      ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(style.FramePadding.x, style.FramePadding.y * 0.3f));
-      ImGui::PushStyleVar(ImGuiStyleVar_GrabRounding, em);
-      ImGui::SetNextItemWidth(std::max(ImGui::GetContentRegionAvail().x - figureWidth - style.ItemSpacing.x, em * 4.0f));
-      const bool moved = ImGui::SliderInt("##resumeAt", &percent, 0, 100, "", ImGuiSliderFlags_AlwaysClamp);
-      ImGui::PopStyleVar(2);
-      if (moved) {
-        PauseSettings settings = model.pause;
-        settings.resumePercent = static_cast<unsigned>(percent);
-        did.pause = settings;
+      ImGui::SeparatorText("When the buffer is full");
+      if (ImGui::BeginTable("##whenFull", 2, ImGuiTableFlags_SizingFixedFit)) {
+        ImGui::TableSetupColumn("##label", ImGuiTableColumnFlags_WidthFixed, labels);
+        ImGui::TableSetupColumn("##control", ImGuiTableColumnFlags_WidthStretch);
+        label("Resume at");
+        // A slim track with the level beside it, not under the grab.
+        int percent = static_cast<int>(std::min(model.pause.resumePercent, 100u));
+        const float figureWidth = ImGui::CalcTextSize("100 %").x;
+        const float row = ImGui::GetCursorPosY();
+        ImGui::SetCursorPosY(row + style.FramePadding.y * 0.7f);
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(style.FramePadding.x, style.FramePadding.y * 0.3f));
+        ImGui::PushStyleVar(ImGuiStyleVar_GrabRounding, em);
+        ImGui::SetNextItemWidth(std::max(ImGui::GetContentRegionAvail().x - figureWidth - style.ItemSpacing.x, em * 4.0f));
+        const bool moved = ImGui::SliderInt("##resumeAt", &percent, 0, 100, "", ImGuiSliderFlags_AlwaysClamp);
+        ImGui::PopStyleVar(2);
+        if (moved) {
+          PauseSettings settings = model.pause;
+          settings.resumePercent = static_cast<unsigned>(percent);
+          did.pause = settings;
+        }
+        if (layout != nullptr) layout->resumeAt = lastItem();
+        ImGui::SameLine();
+        ImGui::SetCursorPosY(row);
+        ImGui::AlignTextToFramePadding();
+        ImGui::Text("%d %%", percent);
+        ImGui::TableNextRow();
+        ImGui::TableNextColumn();
+        ImGui::TableNextColumn();
+        bool hold = model.pause.hold;
+        if (ImGui::Checkbox("Stay stopped until I resume", &hold)) {
+          PauseSettings settings = did.pause.value_or(model.pause);
+          settings.hold = hold;
+          did.pause = settings;
+        }
+        if (layout != nullptr) layout->hold = lastItem();
+        ImGui::EndTable();
       }
-      if (layout != nullptr) layout->resumeAt = lastItem();
-      ImGui::SameLine();
-      ImGui::SetCursorPosY(row);
-      ImGui::AlignTextToFramePadding();
-      ImGui::Text("%d %%", percent);
-      ImGui::TableNextRow();
-      ImGui::TableNextColumn();
-      ImGui::TableNextColumn();
-      bool hold = model.pause.hold;
-      if (ImGui::Checkbox("Stay stopped until I resume", &hold)) {
-        PauseSettings settings = did.pause.value_or(model.pause);
-        settings.hold = hold;
-        did.pause = settings;
-      }
-      if (layout != nullptr) layout->hold = lastItem();
-      ImGui::EndTable();
-    }
 
-    // The two ceilings on one line, Apply at its end.
-    ImGui::SeparatorText("Buffer ceilings");
-    PanelRect memoryRect;
-    PanelRect diskRect;
-    const std::optional<std::uint64_t> memory = sizeField("RAM", "##memory", edits.memory, em * 4.5f, memoryRect);
-    ImGui::SameLine(0.0f, em * 1.5f);
-    const std::optional<std::uint64_t> disk = sizeField("Files", "##disk", edits.disk, em * 4.5f, diskRect);
-    const float applyWidth = ImGui::CalcTextSize("Apply").x + style.FramePadding.x * 2.0f;
-    ImGui::SameLine(0.0f, 0.0f);
-    ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX() + style.ItemSpacing.x,
-                                  ImGui::GetWindowContentRegionMax().x - applyWidth));
-    const bool ready = memory && disk && (*memory != model.memoryBytes || *disk != model.diskBytes);
-    ImGui::BeginDisabled(!ready);
-    if (ImGui::Button("Apply") && ready) {
-      did.limits = PanelLimits{.memoryBytes = *memory, .diskBytes = *disk};
+      // The two ceilings on one line, Apply at its end.
+      ImGui::SeparatorText("Buffer ceilings");
+      PanelRect memoryRect;
+      PanelRect diskRect;
+      const std::optional<std::uint64_t> memory = sizeField("RAM", "##memory", edits.memory, em * 4.5f, memoryRect);
+      ImGui::SameLine(0.0f, em * 1.5f);
+      const std::optional<std::uint64_t> disk = sizeField("Files", "##disk", edits.disk, em * 4.5f, diskRect);
+      const float applyWidth = ImGui::CalcTextSize("Apply").x + style.FramePadding.x * 2.0f;
+      ImGui::SameLine(0.0f, 0.0f);
+      ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX() + style.ItemSpacing.x,
+                                    ImGui::GetWindowContentRegionMax().x - applyWidth));
+      const bool ready = memory && disk && (*memory != model.memoryBytes || *disk != model.diskBytes);
+      ImGui::BeginDisabled(!ready);
+      if (ImGui::Button("Apply") && ready) {
+        did.limits = PanelLimits{.memoryBytes = *memory, .diskBytes = *disk};
+      }
+      ImGui::EndDisabled();
+      if (layout != nullptr) {
+        layout->memory = memoryRect;
+        layout->disk = diskRect;
+        layout->apply = lastItem();
+      }
+      if (!memory) line("RAM: a size in GB, such as 1 or 0.5", &red);
+      if (!disk) line("Files: a size in GB, such as 10 or 0.5", &red);
     }
-    ImGui::EndDisabled();
-    if (layout != nullptr) {
-      layout->memory = memoryRect;
-      layout->disk = diskRect;
-      layout->apply = lastItem();
-    }
-    if (!memory) line("RAM: a size in GB, such as 1 or 0.5", &red);
-    if (!disk) line("Files: a size in GB, such as 10 or 0.5", &red);
 
     // Resume, on the right, with the pause chord before it.
     ImGui::Dummy(ImVec2(0.0f, style.ItemSpacing.y * 0.5f));
     ImGui::Separator();
     ImGui::Dummy(ImVec2(0.0f, style.ItemSpacing.y * 0.5f));
-    const float button = ImGui::CalcTextSize("Resume").x + style.FramePadding.x * 2.0f + em * 2.0f;
+    const float button = ImGui::CalcTextSize(model.resumeLabel.c_str()).x + style.FramePadding.x * 2.0f + em * 2.0f;
     const float hint = model.chord.empty() ? 0.0f
                                            : ImGui::CalcTextSize(model.chord.c_str()).x + style.FramePadding.x * 1.2f +
                                                  style.ItemSpacing.x;
@@ -471,12 +570,46 @@ PanelActions drawPanel(const PanelModel& model, PanelEdits& edits, PanelLayout* 
     ImGui::PushStyleColor(ImGuiCol_ButtonActive, scaled(accent, 0.85f));
     ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.06f, 0.07f, 0.09f, 1.0f));
     ImGui::BeginDisabled(!model.canResume);
-    if (ImGui::Button("Resume", ImVec2(button, 0.0f))) did.toggle = true;
+    if (ImGui::Button(model.resumeLabel.c_str(), ImVec2(button, 0.0f))) did.toggle = true;
     ImGui::EndDisabled();
     ImGui::PopStyleColor(4);
     if (layout != nullptr) layout->resume = lastItem();
   }
+  if (layout != nullptr) {
+    const ImVec2 at = ImGui::GetWindowPos();
+    const ImVec2 size = ImGui::GetWindowSize();
+    layout->window = PanelRect{.left = at.x, .top = at.y, .right = at.x + size.x, .bottom = at.y + size.y};
+  }
   ImGui::End();
+
+  // The preparation's progress, a window of its own the gap above the panel.
+  if (model.preparing) {
+    const PanelProgress& progress = *model.preparing;
+    ImGui::SetNextWindowPos(ImVec2(center.x, panelTop - gap), ImGuiCond_Always, ImVec2(0.5f, 1.0f));
+    ImGui::SetNextWindowSize(ImVec2(width, 0.0f), ImGuiCond_Always);
+    if (ImGui::Begin("##preparing", nullptr, kFlags)) {
+      const ImVec4 violet = accentOf(PanelKind::Opening);
+      ImGui::PushFont(nullptr, style.FontSizeBase * 1.3f);
+      line(progress.heading, &violet);
+      ImGui::PopFont();
+      const std::string progressCount = stepsText(progress.stepsDone, progress.stepsTotal);
+      const float progressFigure =
+          std::max(ImGui::CalcTextSize(progress.meter.c_str()).x, ImGui::CalcTextSize(progressCount.c_str()).x);
+      const float progressTrack =
+          std::max(ImGui::GetContentRegionAvail().x - progressFigure - style.ItemSpacing.x * 2.0f, em * 4.0f);
+      const PanelRect progressBar = meter(progress.fill, std::nullopt, progress.indeterminate, violet, progressTrack);
+      if (layout != nullptr) layout->preparingBar = progressBar;
+      ImGui::SameLine(0.0f, style.ItemSpacing.x * 2.0f);
+      ImGui::TextUnformatted(progress.meter.c_str());
+      if (progress.stepsTotal != 0u) {
+        const PanelRect stepsRect = steps(progress.stepsDone, progress.stepsTotal, violet, progressTrack, progressCount);
+        if (layout != nullptr) layout->preparingSteps = stepsRect;
+      }
+      line(progress.stage, &dim);
+      edits.preparingHeight = ImGui::GetWindowSize().y;
+    }
+    ImGui::End();
+  }
   return did;
 }
 
