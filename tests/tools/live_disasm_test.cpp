@@ -2104,6 +2104,8 @@ TEST_F(PlayerLiveDisassembly, ASessionOverRecordsOpensPausedUntilThePlan) {
       << text;
   EXPECT_EQ(second.stopsByHand, 0u);
   EXPECT_EQ(second.stopsAtLimit, 0u);
+  EXPECT_EQ(second.last.stops, 1u) << "the opening is one of the session's stops";
+  EXPECT_GT(second.last.stoppedNanos, 0u);
   EXPECT_EQ(lines.count("preparing the disassembly from 1 earlier session; the game starts when it is ready, and the pause chord runs it "
                         "in the background"), 1u);
   EXPECT_EQ(lines.count("resumed after "), 1u);
@@ -2245,8 +2247,43 @@ TEST_F(PlayerLiveDisassembly, ThePreparationAndTheCloseCountTheirSteps) {
     EXPECT_GE(closing[i].first, closing[i - 1u].first) << "the close's count only rises";
     EXPECT_GE(closing[i].second, total) << "a step joins the list, none leaves it";
   }
+  EXPECT_TRUE(std::any_of(closing.begin(), closing.end(),
+                          [](const std::pair<std::size_t, std::size_t>& c) { return c.first > 1u && c.first < c.second; }))
+      << "the last tree's steps are counted as they begin";
   EXPECT_EQ(last.stepsDone, last.stepsTotal) << "the close ends whole";
   EXPECT_GE(last.stepsTotal, total);
+}
+
+// A session over a directory with no run record has nothing to prepare, so
+// the game is not held even before the tree's thread has started; one over a
+// directory with a record is held from the first look.
+TEST_F(PlayerLiveDisassembly, OnlyADirectoryWithARecordOpensStopped) {
+  const std::vector<std::uint8_t> rom = examples::movingImage();
+  Lines lines;
+  {
+    Snes machine{configFor(rom, false, false)};
+    LiveDisassembly live{machine, rom, root_ / "empty", quiet(), hooksInto(lines)};
+    machine.run(kFrame / 4u);
+    EXPECT_EQ(live.afterRun(nowNanos()), Stopped::No) << "before the tree's thread starts";
+    EXPECT_EQ(live.status().records, 0u);
+    live.start();
+    live.beginClose();
+    while (!live.closed()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  ASSERT_TRUE(play(rom, root_ / "live", quiet(), hooksInto(lines), Plan{}).closing.has_value());
+  {
+    Snes machine{configFor(rom, false, false)};
+    LiveDisassembly live{machine, rom, root_ / "live", quiet(), hooksInto(lines)};
+    machine.run(kFrame / 4u);
+    EXPECT_EQ(live.afterRun(nowNanos()), Stopped::Opening) << "before the tree's thread starts";
+    EXPECT_EQ(live.status().records, 1u);
+    EXPECT_EQ(live.status().stops, 1u);
+    live.start();
+    live.togglePause();
+    EXPECT_EQ(live.whileStopped(nowNanos()), Stopped::No) << "the toggle plays on";
+    live.beginClose();
+    while (!live.closed()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
 }
 
 }  // namespace snaggletooth::player
