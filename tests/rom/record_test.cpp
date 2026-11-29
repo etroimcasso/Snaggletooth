@@ -726,9 +726,10 @@ TEST(RomRecord, RecordsAreNumberedFilesUnderTheTreesRunsAndATextIsWrittenOnce) {
   const std::vector<std::uint8_t> rom = liftingImage();
   std::string error;
 
-  const std::optional<std::vector<RunRecord>> none = readRecords(dir, rom, error);
+  const std::optional<FoldedRecords> none = readRecords(dir, rom, error);
   ASSERT_TRUE(none.has_value()) << error;
-  EXPECT_TRUE(none->empty());
+  EXPECT_TRUE(none->heads.empty());
+  EXPECT_TRUE(none->folded == RunRecord{});
 
   const RunRecord first = everyKind();
   RunRecord second = first;
@@ -766,28 +767,36 @@ TEST(RomRecord, RecordsAreNumberedFilesUnderTheTreesRunsAndATextIsWrittenOnce) {
   third.observation.instructions = 3;
   ASSERT_TRUE(writeRecord(third, rom, dir, error)) << error;
   EXPECT_TRUE(std::filesystem::is_regular_file(dir / "runs" / "10000.snagrun.zst"));
-  const std::optional<std::vector<RunRecord>> read = readRecords(dir, rom, error);
+  const std::optional<FoldedRecords> read = readRecords(dir, rom, error);
   ASSERT_TRUE(read.has_value()) << error;
-  ASSERT_EQ(read->size(), 4u);
-  EXPECT_TRUE((*read)[0] == first);
-  EXPECT_TRUE((*read)[1] == second);
-  EXPECT_TRUE((*read)[2] == second);
-  EXPECT_TRUE((*read)[3] == third);
+  ASSERT_EQ(read->heads.size(), 4u);
+  const std::vector<std::string> names{"0001.snagrun.zst", "0002.snagrun.zst", "9999.snagrun.zst",
+                                       "10000.snagrun.zst"};
+  const std::vector<RunRecord> each{first, second, second, third};
+  for (std::size_t i = 0; i < each.size(); ++i) {
+    EXPECT_EQ(read->heads[i].file, dir / "runs" / names[i]);
+    const std::optional<RunRecord> one = readRecord(read->heads[i].file, rom, error);
+    ASSERT_TRUE(one.has_value()) << error;
+    EXPECT_TRUE(*one == each[i]) << names[i];
+  }
+  EXPECT_TRUE(read->folded == foldRecords(each));
 
   // Any zstd file of a record's text is the record: one another compressor
   // wrote is read, and the same text is not written again beside it.
   RunRecord fourth = first;
   fourth.observation.instructions = 4;
   putFile(dir / "runs" / "10001.snagrun.zst", rawZstd(renderRecord(fourth, rom)));
-  const std::optional<std::vector<RunRecord>> stored = readRecords(dir, rom, error);
+  const std::optional<FoldedRecords> stored = readRecords(dir, rom, error);
   ASSERT_TRUE(stored.has_value()) << error;
-  ASSERT_EQ(stored->size(), 5u);
-  EXPECT_TRUE(stored->back() == fourth);
+  ASSERT_EQ(stored->heads.size(), 5u);
+  const std::optional<RunRecord> foreign = readRecord(stored->heads.back().file, rom, error);
+  ASSERT_TRUE(foreign.has_value()) << error;
+  EXPECT_TRUE(*foreign == fourth);
   ASSERT_TRUE(writeRecord(fourth, rom, dir, error)) << error;
   EXPECT_FALSE(std::filesystem::exists(dir / "runs" / "10002.snagrun.zst"));
   // A file under `runs/` named otherwise is not a record, and is left alone.
   putFile(dir / "runs" / "0005.snagrun", renderRecord(fourth, rom));
-  ASSERT_EQ(readRecords(dir, rom, error)->size(), 5u) << error;
+  ASSERT_EQ(readRecords(dir, rom, error)->heads.size(), 5u) << error;
   EXPECT_TRUE(std::filesystem::exists(dir / "runs" / "0005.snagrun"));
 
   // A zstd file of text that is not a record is refused by its head.
@@ -831,6 +840,156 @@ TEST(RomRecord, RecordsAreNumberedFilesUnderTheTreesRunsAndATextIsWrittenOnce) {
   EXPECT_FALSE(checkRecords(dir, rom, error).has_value());
   EXPECT_EQ(error.rfind(path + ": the record was written for an image of", 0), 0u) << error;
 
+  std::filesystem::remove_all(dir, ec);
+}
+
+// Three records of the enumerating example under `<dir>/runs/`: a run of
+// twelve frames with one outcome, a run of twenty frames, and the first run
+// again with another outcome. Answers the three in the order written.
+std::vector<RunRecord> threeRecords(const std::filesystem::path& dir, const std::vector<std::uint8_t>& rom) {
+  constexpr std::uint64_t kFrame = 357'366u;
+  RunRecord first;
+  first.observation = observeRun(rom, 12u * kFrame, InputScript{}, first.notes);
+  first.observation.enumerated = {outcome({1}, 0x7E7000)};
+  first.observation.variantsRun = 1;
+  first.enumerationNotes = {"enumerate sub_0080C0: a note of the first run"};
+  RunRecord second;
+  second.observation = observeRun(rom, 20u * kFrame, InputScript{}, second.notes);
+  RunRecord third = first;
+  third.observation.enumerated = {outcome({7}, 0x7E7000), outcome({2}, 0x7E7100)};
+  third.observation.variantsRun = 3;
+  third.enumerationNotes = {"enumerate sub_0080C0: a note of the third run",
+                            "enumerate sub_0080C0: a note of the first run"};
+  std::string error;
+  for (const RunRecord* record : {&first, &second, &third}) EXPECT_TRUE(writeRecord(*record, rom, dir, error)) << error;
+  return {first, second, third};
+}
+
+TEST(RomRecord, TheFoldAtReadIsTheFoldOverTheRecordsRead) {
+  const std::filesystem::path dir = std::filesystem::temp_directory_path() / "snaggletooth_record_fold_test";
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+  const std::vector<std::uint8_t> rom = examples::enumeratingImage();
+  const std::vector<RunRecord> written = threeRecords(dir, rom);
+  ASSERT_NE(countsOf(written[0].observation), countsOf(written[1].observation)) << "two plays of the example";
+
+  std::string error;
+  const std::optional<FoldedRecords> read = readRecords(dir, rom, error);
+  ASSERT_TRUE(read.has_value()) << error;
+  std::vector<RunRecord> each;
+  for (const char* name : {"0001.snagrun.zst", "0002.snagrun.zst", "0003.snagrun.zst"}) {
+    std::optional<RunRecord> one = readRecord(dir / "runs" / name, rom, error);
+    ASSERT_TRUE(one.has_value()) << error;
+    each.push_back(std::move(*one));
+  }
+  EXPECT_TRUE(read->folded == foldRecords(each));
+  ASSERT_EQ(read->heads.size(), 3u);
+  const std::vector<bool> distinct{true, true, false};
+  for (std::size_t i = 0; i < 3u; ++i) {
+    EXPECT_EQ(read->heads[i].file, dir / "runs" / ("000" + std::to_string(i + 1u) + ".snagrun.zst"));
+    EXPECT_EQ(read->heads[i].distinct, distinct[i]) << i;
+    EXPECT_EQ(read->heads[i].counts, countsOf(each[i].observation)) << i;
+  }
+  // A head's counts are the record's `counts` line, field for field.
+  const RunObservation& o = each[1].observation;
+  EXPECT_EQ(read->heads[1].counts, (RunCounts{.instructions = o.instructions,
+                                              .interrupts = o.interrupts,
+                                              .nodes = o.nodes,
+                                              .divergences = o.divergences,
+                                              .spc700Instructions = o.spc700Instructions,
+                                              .spc700Nodes = o.spc700Nodes,
+                                              .spc700Divergences = o.spc700Divergences,
+                                              .originSets = o.originSets,
+                                              .originCap = o.originCap}));
+  // The third is the first run again: its sightings count once, its outcomes
+  // and its enumeration's counts join.
+  EXPECT_EQ(read->folded.observation.instructions,
+            written[0].observation.instructions + written[1].observation.instructions);
+  EXPECT_EQ(read->folded.observation.variantsRun, 4u);
+  ASSERT_EQ(read->folded.observation.enumerated.size(), 2u);
+  EXPECT_EQ(read->folded.observation.enumerated[0].values, (std::vector<std::uint32_t>{1, 7}));
+  EXPECT_EQ(read->folded.enumerationNotes, (std::vector<std::string>{"enumerate sub_0080C0: a note of the first run",
+                                                                     "enumerate sub_0080C0: a note of the third run"}));
+  std::filesystem::remove_all(dir, ec);
+}
+
+TEST(RomRecord, ARecordWithEqualCountsAndAnotherListIsADistinctRun) {
+  const std::filesystem::path dir = std::filesystem::temp_directory_path() / "snaggletooth_record_counts_test";
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+  const std::vector<std::uint8_t> rom = liftingImage();
+  const RunRecord first = everyKind();
+  RunRecord second = first;
+  second.observation.moved.push_back(moved(0x0080F0, 2));
+  ASSERT_EQ(countsOf(first.observation), countsOf(second.observation));
+  std::string error;
+  ASSERT_TRUE(writeRecord(first, rom, dir, error)) << error;
+  ASSERT_TRUE(writeRecord(second, rom, dir, error)) << error;
+
+  const std::optional<FoldedRecords> read = readRecords(dir, rom, error);
+  ASSERT_TRUE(read.has_value()) << error;
+  ASSERT_EQ(read->heads.size(), 2u);
+  EXPECT_TRUE(read->heads[0].distinct);
+  EXPECT_TRUE(read->heads[1].distinct);
+  RunObservation joined = first.observation;
+  joinObservation(joined, second.observation);
+  EXPECT_TRUE(read->folded.observation == joined);
+  EXPECT_EQ(read->folded.observation.moved[0].times, 2u * first.observation.moved[0].times);
+  EXPECT_EQ(read->folded.observation.instructions, 2u * first.observation.instructions);
+  std::filesystem::remove_all(dir, ec);
+}
+
+TEST(RomRecord, AReadRecordIsAParsedRecord) {
+  const std::filesystem::path dir = std::filesystem::temp_directory_path() / "snaggletooth_record_one_test";
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+  const std::vector<std::uint8_t> rom = liftingImage();
+  const RunRecord record = everyKind();
+  std::string error;
+  ASSERT_TRUE(writeRecord(record, rom, dir, error)) << error;
+  const std::filesystem::path file = dir / "runs" / "0001.snagrun.zst";
+  const std::optional<RunRecord> read = readRecord(file, rom, error);
+  ASSERT_TRUE(read.has_value()) << error;
+  const std::optional<RunRecord> parsed = parseRecord(renderRecord(record, rom), error);
+  ASSERT_TRUE(parsed.has_value()) << error;
+  EXPECT_TRUE(*read == *parsed);
+
+  // A file that is not there, one cut short, a text that does not parse, and a
+  // record of another image are refused by the file's path.
+  const std::filesystem::path missing = dir / "runs" / "0002.snagrun.zst";
+  EXPECT_FALSE(readRecord(missing, rom, error).has_value());
+  EXPECT_EQ(error, missing.string() + ": cannot be read");
+  const std::string whole = rawZstd(renderRecord(record, rom));
+  putFile(file, whole.substr(0, whole.size() / 2u));
+  EXPECT_FALSE(readRecord(file, rom, error).has_value());
+  EXPECT_EQ(error, file.string() + ": not a whole zstd file");
+  putFile(file, rawZstd(withLine(rom, "nothing a record holds")));
+  EXPECT_FALSE(readRecord(file, rom, error).has_value());
+  EXPECT_EQ(error.rfind(file.string() + ": ", 0), 0u) << error;
+  EXPECT_GT(error.size(), file.string().size() + 2u);
+  std::vector<std::uint8_t> longer = rom;
+  longer.resize(rom.size() * 2u, 0xFF);
+  putFile(file, rawZstd(renderRecord(record, longer)));
+  EXPECT_FALSE(readRecord(file, rom, error).has_value());
+  EXPECT_EQ(error.rfind(file.string() + ": the record was written for an image of", 0), 0u) << error;
+  std::filesystem::remove_all(dir, ec);
+}
+
+TEST(RomRecord, TheCompareIsToldAsItsOwnStage) {
+  const std::filesystem::path dir = std::filesystem::temp_directory_path() / "snaggletooth_record_stage_test";
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+  const std::vector<std::uint8_t> rom = examples::enumeratingImage();
+  threeRecords(dir, rom);
+  std::vector<std::string> told;
+  std::string error;
+  ASSERT_TRUE(readRecords(dir, rom, error, [&](const Progress& p) { told.emplace_back(p.stage); }).has_value())
+      << error;
+  ASSERT_EQ(told.size(), 4u);
+  EXPECT_EQ(told[0].rfind("decompressing runs/0001.snagrun.zst (", 0), 0u) << told[0];
+  EXPECT_EQ(told[1].rfind("decompressing runs/0002.snagrun.zst (", 0), 0u) << told[1];
+  EXPECT_EQ(told[2].rfind("decompressing runs/0003.snagrun.zst (", 0), 0u) << told[2];
+  EXPECT_EQ(told[3], "comparing runs/0001.snagrun.zst");
   std::filesystem::remove_all(dir, ec);
 }
 

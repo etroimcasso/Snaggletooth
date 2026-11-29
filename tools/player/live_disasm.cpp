@@ -669,7 +669,7 @@ struct LiveDisassembly::Impl {
     wake.notify_all();
   }
 
-  // The records under the tree's `runs/`, read into the session's request
+  // The records under the tree's `runs/`, folded into the session's request
   // before the first tree, each said as it is decompressed. A record that does
   // not read is the session's error, said, and no tree is made.
   void readRecords() {
@@ -677,7 +677,7 @@ struct LiveDisassembly::Impl {
     setWork(Work::Records);
     const std::uint64_t began = steadyNanos();
     std::string error;
-    std::optional<std::vector<disasm::RunRecord>> readBack =
+    std::optional<disasm::FoldedRecords> readBack =
         disasm::readRecords(directory, rom, error, [this](const disasm::Progress& progress) {
           if (progress.stage.rfind("decompressing ", 0) == 0u) {
             std::lock_guard lock(mutex);
@@ -692,9 +692,9 @@ struct LiveDisassembly::Impl {
       sessionError = error;
       sessionRequest.reset();
       always(error);
-    } else if (!readBack->empty()) {
-      const std::size_t count = readBack->size();
-      sessionRequest->records = std::make_shared<const std::vector<disasm::RunRecord>>(std::move(*readBack));
+    } else if (!readBack->heads.empty()) {
+      const std::size_t count = readBack->heads.size();
+      sessionRequest->records = std::make_shared<const disasm::FoldedRecords>(std::move(*readBack));
       say("read " + std::to_string(count) + (count == 1u ? " run record" : " run records") + " in " +
           durationText(static_cast<double>(steadyNanos() - began) / static_cast<double>(kNanosPerSecond)));
     }
@@ -733,7 +733,7 @@ struct LiveDisassembly::Impl {
   // made hands one too, its error said.
   void makePlan() {
     disasm::EnumerationPlan plan;
-    if (sessionRequest && sessionRequest->records && !sessionRequest->records->empty()) {
+    if (sessionRequest && sessionRequest->records && !sessionRequest->records->heads.empty()) {
       setWork(Work::Plan);
       try {
         disasm::CartridgeRequest request = *sessionRequest;

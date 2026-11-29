@@ -640,17 +640,6 @@ void addEnumerationCounts(RunObservation& into, const RunObservation& from) {
   into.enumerationCycles += from.enumerationCycles;
 }
 
-// Whether two observations agree in everything but their outcomes and the
-// enumeration's counts: two records of one run.
-bool sameRun(const RunObservation& a, const RunObservation& b) {
-  return a.reached == b.reached && a.moved == b.moved && a.landed == b.landed && a.walked == b.walked &&
-         a.palettes == b.palettes && a.ran == b.ran && a.seen == b.seen && a.staged == b.staged &&
-         a.streamed == b.streamed && a.samples == b.samples && a.instructions == b.instructions &&
-         a.interrupts == b.interrupts && a.nodes == b.nodes && a.divergences == b.divergences &&
-         a.spc700Instructions == b.spc700Instructions && a.spc700Nodes == b.spc700Nodes &&
-         a.spc700Divergences == b.spc700Divergences && a.originSets == b.originSets && a.originCap == b.originCap;
-}
-
 // The number a file under `runs/` carries, or nothing when its name is not
 // `<digits>.snagrun.zst`.
 std::optional<std::uint64_t> recordNumber(const std::filesystem::path& file) {
@@ -1400,47 +1389,125 @@ void joinObservation(RunObservation& into, const RunObservation& from) {
   addEnumerationCounts(into, from);
 }
 
-std::optional<std::vector<RunRecord>> readRecords(const std::filesystem::path& directory,
-                                                  std::span<const std::uint8_t> rom, std::string& error,
-                                                  const ProgressSink& progress) {
-  std::vector<RunRecord> records;
+RunCounts countsOf(const RunObservation& observation) noexcept {
+  return RunCounts{.instructions = observation.instructions,
+                   .interrupts = observation.interrupts,
+                   .nodes = observation.nodes,
+                   .divergences = observation.divergences,
+                   .spc700Instructions = observation.spc700Instructions,
+                   .spc700Nodes = observation.spc700Nodes,
+                   .spc700Divergences = observation.spc700Divergences,
+                   .originSets = observation.originSets,
+                   .originCap = observation.originCap};
+}
+
+bool sameRun(const RunObservation& a, const RunObservation& b) {
+  return a.reached == b.reached && a.moved == b.moved && a.landed == b.landed && a.walked == b.walked &&
+         a.palettes == b.palettes && a.ran == b.ran && a.seen == b.seen && a.staged == b.staged &&
+         a.streamed == b.streamed && a.samples == b.samples && a.instructions == b.instructions &&
+         a.interrupts == b.interrupts && a.nodes == b.nodes && a.divergences == b.divergences &&
+         a.spc700Instructions == b.spc700Instructions && a.spc700Nodes == b.spc700Nodes &&
+         a.spc700Divergences == b.spc700Divergences && a.originSets == b.originSets && a.originCap == b.originCap;
+}
+
+namespace {
+
+// A record's file decompressed, parsed and checked against `rom`, the file's
+// bytes already read.
+std::optional<RunRecord> recordOf(const std::filesystem::path& path, std::string_view bytes,
+                                  std::span<const std::uint8_t> rom, std::string& error) {
+  std::string problem;
+  const std::optional<std::string> text = unzstd(bytes, problem);
+  if (!text) {
+    error = path.string() + ": " + problem;
+    return std::nullopt;
+  }
+  std::optional<RunRecord> record = parseRecord(*text, problem);
+  if (!record) {
+    error = path.string() + ": " + problem;
+    return std::nullopt;
+  }
+  if (const std::string mismatch = recordMismatch(*text, rom); !mismatch.empty()) {
+    error = path.string() + ": " + mismatch;
+    return std::nullopt;
+  }
+  return record;
+}
+
+}  // namespace
+
+std::optional<RunRecord> readRecord(const std::filesystem::path& file, std::span<const std::uint8_t> rom,
+                                    std::string& error) {
+  const std::optional<std::string> bytes = readText(file);
+  if (!bytes) {
+    error = file.string() + ": cannot be read";
+    return std::nullopt;
+  }
+  return recordOf(file, *bytes, rom, error);
+}
+
+std::optional<FoldedRecords> readRecords(const std::filesystem::path& directory, std::span<const std::uint8_t> rom,
+                                         std::string& error, const ProgressSink& progress) {
+  FoldedRecords out;
   const std::filesystem::path runs = directory / "runs";
   std::error_code ec;
-  if (!std::filesystem::is_directory(runs, ec)) return records;
+  if (!std::filesystem::is_directory(runs, ec)) return out;
   const auto files = recordFiles(runs, ec);
   if (ec) {
     error = runs.string() + ": " + ec.message();
     return std::nullopt;
   }
+  std::set<std::string> notes;
+  std::set<std::string> enumerationNotes;
   for (const auto& file : files) {
     const std::filesystem::path& path = file.second;
-    const std::optional<std::string> bytes = readText(path);
-    if (!bytes) {
-      error = path.string() + ": cannot be read";
-      return std::nullopt;
+    std::optional<RunRecord> record;
+    {
+      const std::optional<std::string> bytes = readText(path);
+      if (!bytes) {
+        error = path.string() + ": cannot be read";
+        return std::nullopt;
+      }
+      if (progress) {
+        const std::string stage =
+            "decompressing runs/" + path.filename().string() + " (" + sizeText(bytes->size()) + ")";
+        progress(Progress{.stage = stage, .spent = 0, .budget = 0});
+      }
+      record = recordOf(path, *bytes, rom, error);
+      if (!record) return std::nullopt;
     }
-    if (progress) {
-      const std::string stage = "decompressing runs/" + path.filename().string() + " (" + sizeText(bytes->size()) + ")";
-      progress(Progress{.stage = stage, .spent = 0, .budget = 0});
+    const RunCounts counts = countsOf(record->observation);
+    // A distinct earlier record of the same counts is read again and compared
+    // whole; the first that is the same run makes this record a repeat of it.
+    bool again = false;
+    for (const RecordHead& head : out.heads) {
+      if (!head.distinct || head.counts != counts) continue;
+      if (progress) {
+        const std::string stage = "comparing runs/" + head.file.filename().string();
+        progress(Progress{.stage = stage, .spent = 0, .budget = 0});
+      }
+      const std::optional<RunRecord> earlier = readRecord(head.file, rom, error);
+      if (!earlier) return std::nullopt;
+      if (sameRun(earlier->observation, record->observation)) {
+        again = true;
+        break;
+      }
     }
-    std::string problem;
-    const std::optional<std::string> text = unzstd(*bytes, problem);
-    if (!text) {
-      error = path.string() + ": " + problem;
-      return std::nullopt;
+    if (again) {
+      joinEnumerated(out.folded.observation.enumerated, record->observation.enumerated);
+      addEnumerationCounts(out.folded.observation, record->observation);
+    } else {
+      joinObservation(out.folded.observation, record->observation);
     }
-    std::optional<RunRecord> record = parseRecord(*text, problem);
-    if (!record) {
-      error = path.string() + ": " + problem;
-      return std::nullopt;
+    for (const std::string& note : record->notes) {
+      if (notes.insert(note).second) out.folded.notes.push_back(note);
     }
-    if (const std::string mismatch = recordMismatch(*text, rom); !mismatch.empty()) {
-      error = path.string() + ": " + mismatch;
-      return std::nullopt;
+    for (const std::string& note : record->enumerationNotes) {
+      if (enumerationNotes.insert(note).second) out.folded.enumerationNotes.push_back(note);
     }
-    records.push_back(std::move(*record));
+    out.heads.push_back(RecordHead{.file = path, .counts = counts, .distinct = !again});
   }
-  return records;
+  return out;
 }
 
 std::optional<std::size_t> checkRecords(const std::filesystem::path& directory, std::span<const std::uint8_t> rom,

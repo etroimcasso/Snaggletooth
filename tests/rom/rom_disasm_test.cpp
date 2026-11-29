@@ -3717,14 +3717,15 @@ TEST(RomDisasm, TheTreesRequestIsReadFromItsDirectory) {
   const std::optional<CartridgeRequest> recorded = treeRequest(rom, dir, found, error);
   ASSERT_TRUE(recorded.has_value()) << error;
   ASSERT_TRUE(recorded->records != nullptr);
-  ASSERT_EQ(recorded->records->size(), 1u);
-  EXPECT_TRUE(recorded->records->front() == *d.record);
+  ASSERT_EQ(recorded->records->heads.size(), 1u);
+  EXPECT_TRUE(recorded->records->folded == foldRecords(std::vector<RunRecord>{*d.record}));
+  EXPECT_EQ(recorded->records->heads.front().file, dir / "runs" / "0001.snagrun.zst");
   std::filesystem::remove(dir / "project.snagifest", ec);
   const std::optional<CartridgeRequest> unnamed = treeRequest(rom, dir, found, error);
   ASSERT_TRUE(unnamed.has_value()) << error;
   EXPECT_FALSE(found);
   ASSERT_TRUE(unnamed->records != nullptr) << "read with no manifest";
-  EXPECT_EQ(unnamed->records->size(), 1u);
+  EXPECT_EQ(unnamed->records->heads.size(), 1u);
   // Only checked, the records are not read, and the request holds none.
   const std::optional<CartridgeRequest> checked = treeRequest(rom, dir, found, error, {}, TreeRecords::Checked);
   ASSERT_TRUE(checked.has_value()) << error;
@@ -4016,10 +4017,12 @@ TEST(RomRecords, ARecordsOutcomesAndTheEnumerationsNotesStandInTheTree) {
   // A record whose first outcome holds a value no run gives: the next tree's
   // outcome holds it beside the second run's own.
   std::string error;
-  std::optional<std::vector<RunRecord>> records = readRecords(dir, rom, error);
+  const std::optional<FoldedRecords> records = readRecords(dir, rom, error);
   ASSERT_TRUE(records.has_value()) << error;
-  ASSERT_EQ(records->size(), 1u);
-  RunRecord edited = records->front();
+  ASSERT_EQ(records->heads.size(), 1u);
+  std::optional<RunRecord> record = readRecord(records->heads.front().file, rom, error);
+  ASSERT_TRUE(record.has_value()) << error;
+  RunRecord edited = *record;
   EnumeratedRun& outcome = edited.observation.enumerated.front();
   const std::uint32_t extra = outcome.bits == 8u ? 0xFEu : 0xFFFEu;
   ASSERT_EQ(std::find(outcome.values.begin(), outcome.values.end(), extra), outcome.values.end());
@@ -4042,6 +4045,92 @@ TEST(RomRecords, ARecordsOutcomesAndTheEnumerationsNotesStandInTheTree) {
   const CartridgeDisassembly kept = intoTree(rom, dir, InputScript{}, 0u);
   EXPECT_TRUE(anyNote(kept, "enumerate sub_008100: a note only the record holds"));
   for (const std::string& note : first.record->enumerationNotes) EXPECT_TRUE(anyNote(kept, note)) << note;
+  std::filesystem::remove_all(dir, ec);
+}
+
+TEST(RomRecords, ATreeOverTheFoldAndItsOwnRunIsTheTreeOverEveryRecordAndTheRun) {
+  const std::filesystem::path dir = std::filesystem::temp_directory_path() / "snaggletooth-records-fold-test";
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+  const std::vector<std::uint8_t> rom = examples::enumeratingImage();
+  intoTree(rom, dir, InputScript{}, 3u);
+  intoTree(rom, dir, InputScript{});
+  ASSERT_EQ(recordsUnder(dir), 2u);
+
+  // The tree's request, its records folded as they were read, and the same
+  // request with the fold built by `foldRecords` over the records read one by one.
+  bool found = false;
+  std::string error;
+  std::optional<CartridgeRequest> folded = treeRequest(rom, dir, found, error);
+  ASSERT_TRUE(folded.has_value()) << error;
+  ASSERT_TRUE(folded->records != nullptr);
+  ASSERT_EQ(folded->records->heads.size(), 2u);
+  std::vector<RunRecord> each;
+  for (const RecordHead& head : folded->records->heads) {
+    std::optional<RunRecord> one = readRecord(head.file, rom, error);
+    ASSERT_TRUE(one.has_value()) << error;
+    each.push_back(std::move(*one));
+  }
+  CartridgeRequest byHand = *folded;
+  byHand.records = std::make_shared<const FoldedRecords>(
+      FoldedRecords{.folded = foldRecords(each), .heads = folded->records->heads});
+  for (CartridgeRequest* request : {&*folded, &byHand}) {
+    request->bootMasterCycles = 20u * kRunFrame;
+    request->observeRun = true;
+    request->runMasterCycles = 12u * kRunFrame;
+    request->input = InputScript{};
+  }
+  const CartridgeDisassembly atRead = disassembleCartridge(*folded);
+  const CartridgeDisassembly overEach = disassembleCartridge(byHand);
+  EXPECT_EQ(renderManifest(atRead), renderManifest(overEach));
+  EXPECT_EQ(renderProgramFile(atRead), renderProgramFile(overEach));
+  ASSERT_TRUE(atRead.record.has_value());
+  ASSERT_TRUE(overEach.record.has_value());
+  EXPECT_TRUE(*atRead.record == *overEach.record);
+  // The run is the second record's run, compared whole and counted once.
+  EXPECT_TRUE(sameRun(atRead.record->observation, each[1].observation));
+  std::filesystem::remove_all(dir, ec);
+}
+
+TEST(RomRecords, ARunARecordAlreadyHoldsIsCountedOnce) {
+  const std::filesystem::path dir = std::filesystem::temp_directory_path() / "snaggletooth-records-once-test";
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+  const std::vector<std::uint8_t> rom = examples::enumeratingImage();
+  const CartridgeDisassembly first = intoTree(rom, dir, InputScript{});
+  ASSERT_TRUE(first.record.has_value());
+  ASSERT_FALSE(first.moved.empty());
+  ASSERT_FALSE(first.enumerated.empty());
+
+  // The record of the same run with another outcome: a value no run gives.
+  std::string error;
+  std::optional<RunRecord> edited = readRecord(dir / "runs" / "0001.snagrun.zst", rom, error);
+  ASSERT_TRUE(edited.has_value()) << error;
+  EnumeratedRun& outcome = edited->observation.enumerated.front();
+  const std::uint32_t extra = outcome.bits == 8u ? 0xFEu : 0xFFFEu;
+  ASSERT_EQ(std::find(outcome.values.begin(), outcome.values.end(), extra), outcome.values.end());
+  outcome.values.push_back(extra);
+  std::filesystem::remove(dir / "runs" / "0001.snagrun.zst", ec);
+  ASSERT_TRUE(writeRecord(*edited, rom, dir, error)) << error;
+
+  const CartridgeDisassembly again = intoTree(rom, dir, InputScript{});
+  ASSERT_TRUE(again.record.has_value());
+  EXPECT_TRUE(sameRun(again.record->observation, edited->observation));
+  // The ranges count as the record counts them, not twice.
+  ASSERT_EQ(again.moved.size(), first.moved.size());
+  for (std::size_t i = 0; i < first.moved.size(); ++i) {
+    EXPECT_EQ(again.moved[i].site, first.moved[i].site) << i;
+    EXPECT_EQ(again.moved[i].times, first.moved[i].times) << i;
+  }
+  // The outcomes are the record's and the run's joined.
+  const auto held = std::find_if(again.enumerated.begin(), again.enumerated.end(), [&](const EnumeratedRun& run) {
+    return run.routine == outcome.routine && run.extents == outcome.extents;
+  });
+  ASSERT_NE(held, again.enumerated.end());
+  EXPECT_NE(std::find(held->values.begin(), held->values.end(), extra), held->values.end());
+  for (const std::uint32_t value : first.enumerated.front().values) {
+    EXPECT_NE(std::find(held->values.begin(), held->values.end(), value), held->values.end()) << value;
+  }
   std::filesystem::remove_all(dir, ec);
 }
 

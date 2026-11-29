@@ -722,8 +722,10 @@ TEST(RomValuesRequest, ThePlanWithTheSoundOffIsThePlanWithItOn) {
   CartridgeRequest request;
   request.rom = rom;
   request.bootMasterCycles = kSecond / 2u;
-  request.records = std::make_shared<const std::vector<RunRecord>>(
-      std::vector<RunRecord>{RunRecord{.observation = first, .notes = notes, .enumerationNotes = {}}});
+  request.records = std::make_shared<const FoldedRecords>(
+      FoldedRecords{.folded = foldRecords(std::vector<RunRecord>{
+                        RunRecord{.observation = first, .notes = notes, .enumerationNotes = {}}}),
+                    .heads = {RecordHead{.file = {}, .counts = countsOf(first), .distinct = true}}});
   request.captureSound = true;
   const CartridgeDisassembly on = disassembleCartridge(request);
   request.captureSound = false;

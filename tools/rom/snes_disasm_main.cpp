@@ -242,8 +242,9 @@ int main(int argc, char** argv) {
               << (directory / "project.snagifest").string() << "\n";
   }
   if (request.records) {
-    std::cout << "read " << request.records->size() << (request.records->size() == 1u ? " run record" : " run records")
-              << " from " << (directory / "runs").string() << "\n";
+    const std::size_t records = request.records->heads.size();
+    std::cout << "read " << records << (records == 1u ? " run record" : " run records") << " from "
+              << (directory / "runs").string() << "\n";
   }
   request.captureSound = sound;
   request.observeRun = run;
@@ -252,8 +253,16 @@ int main(int argc, char** argv) {
   request.bootMasterCycles = bootSeconds * kMasterPerSecond;
   request.progress = told;
 
-  const snaggletooth::disasm::CartridgeDisassembly disassembly =
-      snaggletooth::disasm::disassembleCartridge(request);
+  // A record that read when the tree was opened and does not read again when
+  // the run is compared with it is refused as any record that does not read.
+  std::optional<snaggletooth::disasm::CartridgeDisassembly> made;
+  try {
+    made = snaggletooth::disasm::disassembleCartridge(request);
+  } catch (const std::runtime_error& e) {
+    std::cerr << e.what() << "\n";
+    return 1;
+  }
+  const snaggletooth::disasm::CartridgeDisassembly& disassembly = *made;
   if (!quiet) printer.stage("writing " + directory.string());
   if (!snaggletooth::disasm::writeProject(disassembly, directory, error, told)) {
     std::cerr << error << "\n";
