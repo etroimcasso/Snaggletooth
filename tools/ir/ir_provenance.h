@@ -65,6 +65,7 @@
 #include <cstdint>
 #include <map>
 #include <optional>
+#include <span>
 #include <unordered_map>
 #include <vector>
 
@@ -128,8 +129,17 @@ class Origins {
   [[nodiscard]] std::size_t interned() const noexcept { return sets_.size(); }
   [[nodiscard]] std::size_t cap() const noexcept { return cap_; }
 
+  // The same cap and the same sets at the same indices.
+  friend bool operator==(const Origins& a, const Origins& b);
+
  private:
+  friend class Provenance;  // its byte form writes the sets and rebuilds the rest
+
   Origin intern(OriginSet set);
+  // Fills the index by set, the image and register origins and the save's
+  // origin from the sets, each as `intern`, `image`, `hardwareRegister` and
+  // `save` fill it, and empties the union memo.
+  void rebuildIndexes();
 
   std::size_t cap_;
   std::vector<OriginSet> sets_;
@@ -313,6 +323,23 @@ class Provenance final : public Shadow {
   [[nodiscard]] const std::vector<Stream>& streams() const noexcept { return streams_; }
   void finish();
 
+  // The shadow as bytes and back. The bytes begin `SNAGSHDW`, a 32-bit version
+  // of 1, the image's size and the origins' cap as 64 bits, then every field in
+  // the order declared below, each integer little-endian at its width, a bool one
+  // byte, a container its 64-bit count then its elements, a map in key order, an
+  // origin set its intervals, its registers, `save` and `approximate`. The
+  // interned sets are written from index 1; the index by set, the image and
+  // register origins and the union memo are not written and are rebuilt from
+  // the sets, and the sources memo is not written. `fromBytes` restores `into`
+  // whole from bytes `bytes()` wrote for a shadow of the same image size and cap;
+  // false, with `into` unchanged, for bytes that do not begin so, name another
+  // size or cap, or end early. A restored shadow answers every question as the
+  // one it was taken from does, and `carries` is not part of it.
+  [[nodiscard]] std::vector<std::uint8_t> bytes() const;
+  [[nodiscard]] static bool fromBytes(std::span<const std::uint8_t> bytes, Provenance& into);
+  // Field for field, `carries`, the union memo and the sources memo left out.
+  friend bool operator==(const Provenance& a, const Provenance& b);
+
   [[nodiscard]] Origins& origins() noexcept { return origins_; }
   [[nodiscard]] const Origins& origins() const noexcept { return origins_; }
 
@@ -351,6 +378,7 @@ class Provenance final : public Shadow {
   struct Run {
     std::size_t first = 0;
     std::size_t last = 0;
+    friend bool operator==(const Run&, const Run&) = default;
   };
   // The runs of one invocation, by first byte, no two overlapping or
   // touching.
@@ -360,6 +388,7 @@ class Provenance final : public Shadow {
     void join(const Run& run);
     [[nodiscard]] std::optional<OriginInterval> holding(std::size_t offset) const;
     void place(Run run);  // enters `run`, taking into it every run it touches or overlaps
+    friend bool operator==(const Runs&, const Runs&) = default;
   };
 
   // The invocations that ended and are still held — by a byte of work RAM
@@ -381,10 +410,12 @@ class Provenance final : public Shadow {
     std::uint16_t mark = 0;
     bool marked = false;
     bool interrupt = false;
+    friend bool operator==(const Invocation&, const Invocation&) = default;
   };
   struct Kept {
     Runs runs;
     std::uint32_t parent = 0;
+    friend bool operator==(const Kept&, const Kept&) = default;
   };
   std::vector<Invocation> frames_;
   std::vector<std::uint32_t> free_;

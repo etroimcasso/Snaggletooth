@@ -118,6 +118,34 @@ void Origins::accumulate(OriginSet& into, Origin origin) const {
 
 void Origins::merge(OriginSet& into, const OriginSet& from) { mergeSets(into, from); }
 
+bool operator==(const Origins& a, const Origins& b) { return a.cap_ == b.cap_ && a.sets_ == b.sets_; }
+
+// Interning puts every set in the index; `image` puts in the image origins the
+// set of one image byte alone, `hardwareRegister` the set of one register alone
+// and `save` the set of the save alone, and a union never makes one of those
+// sets that its operands did not already name, so each is found among the sets
+// by its shape.
+void Origins::rebuildIndexes() {
+  index_.clear();
+  images_.clear();
+  registers_.clear();
+  save_ = kNoOrigin;
+  unions_.clear();
+  for (std::size_t i = 0; i < sets_.size(); ++i) {
+    const OriginSet& set = sets_[i];
+    const Origin origin = static_cast<Origin>(i);
+    index_.emplace(set, origin);
+    if (i == kNoOrigin || set.approximate) continue;
+    if (set.image.size() == 1 && set.image[0].first == set.image[0].last && set.registers.empty() && !set.save) {
+      images_.emplace(set.image[0].first, origin);
+    } else if (set.image.empty() && set.registers.size() == 1 && !set.save) {
+      registers_.emplace(set.registers[0], origin);
+    } else if (set.image.empty() && set.registers.empty() && set.save) {
+      save_ = origin;
+    }
+  }
+}
+
 // ---- the runs an invocation reads ----------------------------------------------
 
 // Enters a run, taking into it the run it begins inside or just past, and
@@ -740,6 +768,367 @@ void Provenance::closeStream(std::uint32_t registerAddress) {
 
 void Provenance::finish() {
   while (!open_.empty()) closeStream(open_.begin()->first);
+}
+
+// ---- the shadow as bytes ----------------------------------------------------------
+
+namespace {
+
+constexpr std::string_view kShadowMagic = "SNAGSHDW";
+constexpr std::uint32_t kShadowVersion = 1;
+
+// Appends integers little-endian at their widths.
+struct ByteWriter {
+  std::vector<std::uint8_t>& out;
+
+  void u8(std::uint8_t value) { out.push_back(value); }
+  void flag(bool value) { u8(value ? 1u : 0u); }
+  void u16(std::uint16_t value) {
+    for (int i = 0; i < 2; ++i) u8(static_cast<std::uint8_t>(value >> (8 * i)));
+  }
+  void u32(std::uint32_t value) {
+    for (int i = 0; i < 4; ++i) u8(static_cast<std::uint8_t>(value >> (8 * i)));
+  }
+  void u64(std::uint64_t value) {
+    for (int i = 0; i < 8; ++i) u8(static_cast<std::uint8_t>(value >> (8 * i)));
+  }
+  void interval(const OriginInterval& value) {
+    u64(value.first);
+    u64(value.last);
+  }
+  void set(const OriginSet& value) {
+    u64(value.image.size());
+    for (const OriginInterval& piece : value.image) interval(piece);
+    u64(value.registers.size());
+    for (const std::uint32_t reg : value.registers) u32(reg);
+    flag(value.save);
+    flag(value.approximate);
+  }
+  void stream(const Stream& value) {
+    u32(value.site);
+    u32(value.registerAddress);
+    u64(value.first);
+    u64(value.bytes);
+    u32(value.times);
+    interval(value.source);
+    flag(value.memory.has_value());
+    if (value.memory) u32(*value.memory);
+    flag(value.landed);
+    u16(value.lowest);
+    u16(value.highest);
+  }
+};
+
+// Reads what `ByteWriter` wrote; once a read runs past the end, `ok` is false
+// and every later read answers zero.
+struct ByteReader {
+  std::span<const std::uint8_t> in;
+  std::size_t at = 0;
+  bool ok = true;
+
+  std::uint64_t take(int bytes) {
+    if (!ok || in.size() - at < static_cast<std::size_t>(bytes)) {
+      ok = false;
+      return 0;
+    }
+    std::uint64_t value = 0;
+    for (int i = 0; i < bytes; ++i) value |= static_cast<std::uint64_t>(in[at + static_cast<std::size_t>(i)]) << (8 * i);
+    at += static_cast<std::size_t>(bytes);
+    return value;
+  }
+  std::uint8_t u8() { return static_cast<std::uint8_t>(take(1)); }
+  bool flag() { return u8() != 0; }
+  std::uint16_t u16() { return static_cast<std::uint16_t>(take(2)); }
+  std::uint32_t u32() { return static_cast<std::uint32_t>(take(4)); }
+  std::uint64_t u64() { return take(8); }
+  std::size_t size() { return static_cast<std::size_t>(u64()); }
+  // A container's count, refused as running past the end when its elements,
+  // each at least `least` bytes, could not fit in what is left.
+  std::size_t count(std::size_t least) {
+    const std::uint64_t n = u64();
+    if (!ok || (least != 0 && n > (in.size() - at) / least)) {
+      ok = false;
+      return 0;
+    }
+    return static_cast<std::size_t>(n);
+  }
+  OriginInterval interval() {
+    OriginInterval value;
+    value.first = size();
+    value.last = size();
+    return value;
+  }
+  OriginSet set() {
+    OriginSet value;
+    value.image.resize(count(16));
+    for (OriginInterval& piece : value.image) piece = interval();
+    value.registers.resize(count(4));
+    for (std::uint32_t& reg : value.registers) reg = u32();
+    value.save = flag();
+    value.approximate = flag();
+    return value;
+  }
+  Stream stream() {
+    Stream value;
+    value.site = u32();
+    value.registerAddress = u32();
+    value.first = size();
+    value.bytes = size();
+    value.times = u32();
+    value.source = interval();
+    if (flag()) value.memory = u32();
+    value.landed = flag();
+    value.lowest = u16();
+    value.highest = u16();
+    return value;
+  }
+};
+
+bool sameStream(const Stream& a, const Stream& b) {
+  return a.site == b.site && a.registerAddress == b.registerAddress && a.first == b.first && a.bytes == b.bytes &&
+         a.times == b.times && a.source == b.source && a.memory == b.memory && a.landed == b.landed &&
+         a.lowest == b.lowest && a.highest == b.highest;
+}
+
+// An unordered map's keys, ascending.
+template <typename Map>
+std::vector<typename Map::key_type> sortedKeys(const Map& map) {
+  std::vector<typename Map::key_type> keys;
+  keys.reserve(map.size());
+  for (const auto& entry : map) keys.push_back(entry.first);
+  std::sort(keys.begin(), keys.end());
+  return keys;
+}
+
+}  // namespace
+
+std::vector<std::uint8_t> Provenance::bytes() const {
+  std::vector<std::uint8_t> out;
+  ByteWriter w{out};
+  for (const char c : kShadowMagic) w.u8(static_cast<std::uint8_t>(c));
+  w.u32(kShadowVersion);
+  w.u64(imageBytes_);
+  w.u64(origins_.cap_);
+
+  const auto runs = [&](const Runs& value) {
+    w.u64(value.byFirst.size());
+    for (const auto& [first, run] : value.byFirst) {
+      w.u64(first);
+      w.u64(run.first);
+      w.u64(run.last);
+    }
+  };
+
+  w.u32(site);
+  w.u64(portReads.size());
+  for (const Address address : portReads) w.u32(address);
+  w.u64(portWrites.size());
+  for (const Address address : portWrites) w.u32(address);
+
+  w.u64(frames_.size());
+  for (const Invocation& frame : frames_) {
+    w.u32(frame.id);
+    runs(frame.runs);
+    w.u32(frame.parent);
+    w.u32(frame.children);
+    w.u16(frame.mark);
+    w.flag(frame.marked);
+    w.flag(frame.interrupt);
+  }
+  w.u64(free_.size());
+  for (const std::uint32_t slot : free_) w.u32(slot);
+  w.u64(markAt_.size());
+  for (const std::uint32_t slot : markAt_) w.u32(slot);
+  w.u32(running_);
+  w.u64(live_);
+  w.u64(frameIndex_.size());
+  for (const std::uint32_t id : sortedKeys(frameIndex_)) {
+    w.u32(id);
+    w.u64(frameIndex_.at(id));
+  }
+  w.u32(nextInvocation_);
+  w.u64(kept_.size());
+  for (const std::uint32_t id : sortedKeys(kept_)) {
+    const Kept& kept = kept_.at(id);
+    w.u32(id);
+    runs(kept.runs);
+    w.u32(kept.parent);
+  }
+  w.u64(refs_.size());
+  for (const std::uint32_t id : sortedKeys(refs_)) {
+    w.u32(id);
+    w.u32(refs_.at(id));
+  }
+  w.u64(invocation_.size());
+  for (const std::uint32_t id : invocation_) w.u32(id);
+  w.u64(changed_);
+
+  w.u8(static_cast<std::uint8_t>(board_.map));
+  w.u8(static_cast<std::uint8_t>(board_.coprocessor));
+  w.u64(board_.saveRamBytes);
+
+  w.u64(origins_.sets_.size() - 1u);
+  for (std::size_t i = 1; i < origins_.sets_.size(); ++i) w.set(origins_.sets_[i]);
+  for (const auto& place : places_) {
+    for (const Origin origin : place) w.u32(origin);
+  }
+  for (const auto& place : loaded_) {
+    for (const std::uint32_t index : place) w.u32(index);
+  }
+  w.flag(reached_.has_value());
+  if (reached_) w.u64(*reached_);
+  w.u64(workRam_.size());
+  for (const Origin origin : workRam_) w.u32(origin);
+  w.u64(writers_.size());
+  for (const Writer& writer : writers_) {
+    w.u32(writer.site);
+    w.flag(writer.engine);
+  }
+  w.u64(written_.size());
+  for (const bool byte : written_) w.flag(byte);
+
+  w.u64(open_.size());
+  for (const auto& [reg, open] : open_) {
+    w.u32(reg);
+    w.stream(open.stream);
+    w.u32(open.lastSite);
+    w.u32(open.carrier);
+  }
+  w.u64(streams_.size());
+  for (const Stream& stream : streams_) w.stream(stream);
+  w.flag(broken_);
+  return out;
+}
+
+bool Provenance::fromBytes(std::span<const std::uint8_t> in, Provenance& into) {
+  ByteReader r{in};
+  for (const char c : kShadowMagic) {
+    if (r.u8() != static_cast<std::uint8_t>(c)) return false;
+  }
+  if (r.u32() != kShadowVersion) return false;
+  if (r.size() != into.imageBytes_ || r.size() != into.origins_.cap_ || !r.ok) return false;
+
+  Provenance s{into.board_, into.imageBytes_, into.origins_.cap_};
+  const auto runs = [&](Runs& value) {
+    const std::size_t n = r.count(24);
+    for (std::size_t i = 0; i < n && r.ok; ++i) {
+      const std::size_t first = r.size();
+      Run run;
+      run.first = r.size();
+      run.last = r.size();
+      value.byFirst.emplace_hint(value.byFirst.end(), first, run);
+    }
+  };
+
+  s.site = r.u32();
+  s.portReads.resize(r.count(4));
+  for (Address& address : s.portReads) address = r.u32();
+  s.portWrites.resize(r.count(4));
+  for (Address& address : s.portWrites) address = r.u32();
+
+  s.frames_.resize(r.count(8 + 4 + 4 + 4 + 2 + 1 + 1));
+  for (Invocation& frame : s.frames_) {
+    frame.id = r.u32();
+    runs(frame.runs);
+    frame.parent = r.u32();
+    frame.children = r.u32();
+    frame.mark = r.u16();
+    frame.marked = r.flag();
+    frame.interrupt = r.flag();
+  }
+  s.free_.resize(r.count(4));
+  for (std::uint32_t& slot : s.free_) slot = r.u32();
+  s.markAt_.resize(r.count(4));
+  for (std::uint32_t& slot : s.markAt_) slot = r.u32();
+  s.running_ = r.u32();
+  s.live_ = r.size();
+  s.frameIndex_.clear();
+  for (std::size_t i = 0, n = r.count(12); i < n && r.ok; ++i) {
+    const std::uint32_t id = r.u32();
+    s.frameIndex_[id] = r.size();
+  }
+  s.nextInvocation_ = r.u32();
+  for (std::size_t i = 0, n = r.count(16); i < n && r.ok; ++i) {
+    const std::uint32_t id = r.u32();
+    Kept& kept = s.kept_[id];
+    runs(kept.runs);
+    kept.parent = r.u32();
+  }
+  for (std::size_t i = 0, n = r.count(8); i < n && r.ok; ++i) {
+    const std::uint32_t id = r.u32();
+    s.refs_[id] = r.u32();
+  }
+  s.invocation_.resize(r.count(4));
+  for (std::uint32_t& id : s.invocation_) id = r.u32();
+  s.changed_ = r.u64();
+
+  s.board_.map = static_cast<CartridgeMap>(r.u8());
+  s.board_.coprocessor = static_cast<Coprocessor>(r.u8());
+  s.board_.saveRamBytes = r.size();
+
+  for (std::size_t i = 0, n = r.count(18); i < n && r.ok; ++i) s.origins_.sets_.push_back(r.set());
+  for (auto& place : s.places_) {
+    for (Origin& origin : place) origin = r.u32();
+  }
+  for (auto& place : s.loaded_) {
+    for (std::uint32_t& index : place) index = r.u32();
+  }
+  s.reached_.reset();
+  if (r.flag()) s.reached_ = r.size();
+  s.workRam_.resize(r.count(4));
+  for (Origin& origin : s.workRam_) origin = r.u32();
+  s.writers_.resize(r.count(5));
+  for (Writer& writer : s.writers_) {
+    writer.site = r.u32();
+    writer.engine = r.flag();
+  }
+  s.written_.resize(r.count(1));
+  for (std::size_t i = 0; i < s.written_.size(); ++i) s.written_[i] = r.flag();
+
+  for (std::size_t i = 0, n = r.count(4 + 43 + 8); i < n && r.ok; ++i) {
+    const std::uint32_t reg = r.u32();
+    OpenStream open;
+    open.stream = r.stream();
+    open.lastSite = r.u32();
+    open.carrier = r.u32();
+    s.open_.emplace_hint(s.open_.end(), reg, open);
+  }
+  s.streams_.resize(r.count(43));
+  for (Stream& stream : s.streams_) stream = r.stream();
+  s.broken_ = r.flag();
+  if (!r.ok) return false;
+
+  s.origins_.rebuildIndexes();
+  s.carries = into.carries;
+  into = std::move(s);
+  return true;
+}
+
+bool operator==(const Provenance& a, const Provenance& b) {
+  const auto sameOpen = [](const std::map<std::uint32_t, Provenance::OpenStream>& x,
+                           const std::map<std::uint32_t, Provenance::OpenStream>& y) {
+    return std::equal(x.begin(), x.end(), y.begin(), y.end(), [](const auto& p, const auto& q) {
+      return p.first == q.first && sameStream(p.second.stream, q.second.stream) &&
+             p.second.lastSite == q.second.lastSite && p.second.carrier == q.second.carrier;
+    });
+  };
+  const auto samePlaces = [](const auto& x, const auto& y) {
+    for (std::size_t p = 0; p < Provenance::kPlaces; ++p) {
+      if (!std::equal(std::begin(x[p]), std::end(x[p]), std::begin(y[p]))) return false;
+    }
+    return true;
+  };
+  return a.site == b.site && a.portReads == b.portReads && a.portWrites == b.portWrites && a.frames_ == b.frames_ &&
+         a.free_ == b.free_ && a.markAt_ == b.markAt_ && a.running_ == b.running_ && a.live_ == b.live_ &&
+         a.frameIndex_ == b.frameIndex_ && a.nextInvocation_ == b.nextInvocation_ && a.kept_ == b.kept_ &&
+         a.refs_ == b.refs_ && a.invocation_ == b.invocation_ && a.changed_ == b.changed_ &&
+         a.board_.map == b.board_.map && a.board_.coprocessor == b.board_.coprocessor &&
+         a.board_.saveRamBytes == b.board_.saveRamBytes && a.imageBytes_ == b.imageBytes_ &&
+         a.origins_ == b.origins_ && samePlaces(a.places_, b.places_) && samePlaces(a.loaded_, b.loaded_) &&
+         a.reached_ == b.reached_ && a.workRam_ == b.workRam_ && a.writers_ == b.writers_ &&
+         a.written_ == b.written_ && sameOpen(a.open_, b.open_) &&
+         std::equal(a.streams_.begin(), a.streams_.end(), b.streams_.begin(), b.streams_.end(), sameStream) &&
+         a.broken_ == b.broken_;
 }
 
 }  // namespace snaggletooth::ir
