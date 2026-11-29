@@ -74,12 +74,15 @@
 // samples, each once with how many key-ons named it, are what a listening
 // copy is written from.
 //
-// A run sees what it exercised. Left alone, a cartridge reaches its title and
-// its attract mode; with a recorded run replayed into its controller ports it
+// A run sees what it exercised. A host that must not wait for any of this binds a
+// `BufferedRun` (`rom/rom_buffered_run.h`), whose observers copy and whose
+// watching runs on threads of its own. Left alone, a cartridge reaches its title
+// and its attract mode; with a recorded run replayed into its controller ports it
 // reaches what a player does, and the trace follows.
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -92,22 +95,29 @@
 #include "rom/input_script.h"
 #include "rom/progress.h"
 
+namespace snaggletooth {
+class Snes;
+}  // namespace snaggletooth
+
 namespace snaggletooth::disasm {
 
 // One destination a run saw an indirect jump or call take: where it landed, in
 // the bank the CPU arrived in — the disassembler places it to trace from it and
 // to name it — the mode it arrived in, and the instruction that took it, as the
 // tree places it. `call` says which of the four forms it was — a call's target
-// is a routine, a jump's a location — which is what names the label.
+// is a routine, a jump's a location.
 struct ReachedTarget {
   Address target = 0;
   Cpu65816Mode mode;
   Address site = 0;
   bool call = false;
-  // The label the target carries in the tree: `sub_`/`loc_` and its address unless
-  // a person's entry names the same target under the same mode, whose name wins.
-  // Empty as the run reports it; the disassembler fills it in.
+  // The label the target carries in the tree: a vector's or a person's entry's
+  // name for the address; otherwise `sub_` and its address when anything that
+  // reaches it calls it — a sighting of a call, a derived call or a call the
+  // trace decoded — and `loc_` and its address when nothing does. Empty as the
+  // run reports it; the disassembler fills it in.
   std::string name;
+  friend bool operator==(const ReachedTarget&, const ReachedTarget&) = default;
 };
 
 // Two sightings are the same when the same site reached the same target under
@@ -160,6 +170,7 @@ struct MovedRange {
   std::uint32_t bytes = 0;
   MovedKind kind = MovedKind::Dma;
   std::uint32_t times = 1;
+  friend bool operator==(const MovedRange&, const MovedRange&) = default;
 };
 
 // Two sightings are the same range when every field but the count agrees.
@@ -181,14 +192,15 @@ struct MovedRange {
 // arrived in — the disassembler places it to trace from it — and `site` the
 // instruction that took it, as the tree places it; `mode` is the mode the CPU
 // arrived in. A landing outside the image is a note, not a landing. The
-// name is what a reached target's is: `loc_` and the address, unless a person's
-// entry names the same target under the same mode. Empty as the run reports it;
-// the disassembler fills it in.
+// name is given as a reached target's is; a landing itself calls nothing, so it
+// is `loc_` and the address unless something else calls the address or an entry
+// names it. Empty as the run reports it; the disassembler fills it in.
 struct Landing {
   Address target = 0;
   Cpu65816Mode mode;
   Address site = 0;
   std::string name;
+  friend bool operator==(const Landing&, const Landing&) = default;
 };
 
 // Two landings are the same when the same site arrived at the same target under
@@ -202,6 +214,7 @@ struct SeenState {
   Address address = 0;
   std::vector<std::uint16_t> d;
   std::vector<std::uint8_t> dbr;
+  friend bool operator==(const SeenState&, const SeenState&) = default;
 };
 
 // One writer of a staged range's bytes — an instruction, as the tree places it,
@@ -216,6 +229,7 @@ struct StagedWriter {
   std::uint64_t bytes = 0;
   ir::OriginSet origin;
   std::vector<ir::OriginInterval> sources;
+  friend bool operator==(const StagedWriter&, const StagedWriter&) = default;
 };
 
 // The video memory a data port reaches: `VMDATAL`/`VMDATAH` VRAM, `CGDATA`
@@ -275,6 +289,7 @@ struct PortLanding {
   std::uint16_t areas = 0;
   std::uint8_t depths = 0;
   std::optional<std::size_t> palette;
+  friend bool operator==(const PortLanding&, const PortLanding&) = default;
 };
 
 // The areas as a manifest writes them: the names joined by `+`, `none` for a
@@ -306,6 +321,7 @@ struct PortLanding {
 struct ContentOrigin {
   std::uint32_t bytes = 0;
   ir::OriginSet origin;  // empty for bytes with no image origin: cleared, computed, read from a register
+  friend bool operator==(const ContentOrigin&, const ContentOrigin&) = default;
 };
 
 struct CarriedContent {
@@ -318,6 +334,7 @@ struct CarriedContent {
   bool indirect = false;
   std::vector<ContentOrigin> byteOrigins;
   std::uint32_t order = 0;
+  friend bool operator==(const CarriedContent&, const CarriedContent&) = default;
 };
 
 // Two contents are the same when the same bytes went to the same class the
@@ -337,6 +354,7 @@ struct StagedRange {
   ir::OriginSet origin;
   std::vector<StagedWriter> writers;
   std::vector<CarriedContent> contents;
+  friend bool operator==(const StagedRange&, const StagedRange&) = default;
 };
 
 // Two staged ranges are the same extent when they begin at the same address
@@ -359,6 +377,7 @@ struct LandedRange {
   MovedKind kind = MovedKind::Dma;
   PortLanding landing;
   std::uint32_t times = 1;
+  friend bool operator==(const LandedRange&, const LandedRange&) = default;
 };
 
 // The order landings are reported and written in: their ranges' order, then
@@ -383,6 +402,7 @@ struct WalkedRange {
   unsigned unit = 1;
   bool indirect = false;
   std::uint32_t times = 1;
+  friend bool operator==(const WalkedRange&, const WalkedRange&) = default;
 };
 
 // The bytes one line of an HDMA table transfers under a `DMAP` transfer
@@ -421,6 +441,7 @@ struct StreamedRange {
   ir::OriginInterval source;
   std::optional<Address> memory;
   std::optional<PortLanding> landing;
+  friend bool operator==(const StreamedRange&, const StreamedRange&) = default;
 };
 
 // Two streams are the same when every field but the count and the source agrees.
@@ -507,6 +528,7 @@ struct EnumeratedRun {
   std::vector<std::uint32_t> values;
   Address enteredFrom = 0;
   std::vector<EnumeratedExtent> extents;
+  friend bool operator==(const EnumeratedRun&, const EnumeratedRun&) = default;
 };
 
 // One sample a key-on named: the address in the audio memory its first block
@@ -521,6 +543,7 @@ struct KeyedSample {
   std::uint16_t loop = 0;
   std::vector<std::uint8_t> bytes;
   std::uint32_t times = 1;
+  friend bool operator==(const KeyedSample&, const KeyedSample&) = default;
 };
 
 // Two samples are the same when they begin at the same address and hold the
@@ -580,6 +603,73 @@ struct RunObservation {
   std::uint64_t variantsReturned = 0;
   std::uint64_t variantsConfined = 0;
   std::uint64_t enumerationCycles = 0;
+  friend bool operator==(const RunObservation&, const RunObservation&) = default;
+};
+
+// The run on a machine the host runs. Built over a machine at power-on, it sets
+// the machine's bus, audio and instruction observers (`snes/snes.h`) and records,
+// from the boundaries the machine reports, everything `observeRun` records; the
+// host runs the machine as it likes in the meantime, with `step()` or `run()`,
+// presents its own pads, and draws its own frames. The run is the same however
+// the machine is driven: it rides the boundaries `step()` returns at, which the
+// machine reports from `run()` as from `step()`, and a machine built with either
+// thread keeps its batches.
+//
+//   Snes machine{SnesConfig{.rom = rom}};
+//   disasm::ObservedRun run{machine, rom};
+//   for (int second = 0; second < 60; ++second) machine.run(21'477'272u);  // the host's own loop
+//   std::vector<std::string> notes;
+//   const disasm::RunObservation seen = run.finish(notes);
+//
+// The constructor throws `std::logic_error` when the machine has run a master
+// cycle, when it already has a bus, audio or instruction observer, or when the
+// image holds no cartridge header. `rom` is the image the machine was built
+// from, without a copier's header, and outlives the run; the machine is built
+// with no `map` and no `saveRamBytes` of its own, so its board is the header's.
+// From construction to `finish()` the host makes no call into the guest, sets
+// none of the three observers, and resets the machine only through `reset()`.
+class ObservedRun {
+ public:
+  ObservedRun(Snes& machine, std::span<const std::uint8_t> rom);
+  // Clears the three observers when `finish()` was not called.
+  ~ObservedRun();
+  ObservedRun(const ObservedRun&) = delete;
+  ObservedRun& operator=(const ObservedRun&) = delete;
+
+  // Pulls the console's reset line (`Snes::reset()`) and takes the run through
+  // it: every range open at the reset closes and is counted, the call stack the
+  // shadow held ends there, and both interpreters take the registers the reset
+  // left, so the run goes on checking every step after it.
+  void reset();
+
+  // How many times the beam has wrapped to line 0 since power-on: the frame a
+  // host presents an input script's pads for, as `observeRun` does.
+  [[nodiscard]] std::uint32_t frame() const noexcept;
+
+  // What the run has closed so far, with the run left going: the ranges,
+  // streams and contents that have closed and the landings a drawn frame has
+  // read; a range, a stream or a landing still open is not in it. `notes` gains
+  // the run's notes so far, the main CPU's in the order made and then the sound
+  // CPU's in the order made.
+  [[nodiscard]] RunObservation observation(std::vector<std::string>& notes) const;
+
+  // Ends the run as `observeRun` ends one — every stream and range closes, what
+  // the end cut short is counted, a landing no frame drew is unshown — clears
+  // the three observers and answers the whole observation; `notes` gains the
+  // notes as `observation` gives them. Called once.
+  [[nodiscard]] RunObservation finish(std::vector<std::string>& notes);
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+
+  // `observeRun` runs the same `Impl` over a machine of its own, and a
+  // `BufferedRun` over a state its threads keep current from its buffer.
+  friend class BufferedRun;
+  friend RunObservation observeRun(std::span<const std::uint8_t> rom, std::uint64_t masterCycles,
+                                   const InputScript& input, std::vector<std::string>& notes,
+                                   const ProgressSink& progress, const EnumerationPlan& plan,
+                                   std::uint64_t firstInstructions, std::uint64_t firstDivergences);
 };
 
 // Boots `rom` on the machine and steps it for `masterCycles` of the master clock,
@@ -629,7 +719,9 @@ struct RunObservation {
 // write while the routine's frames were live included — every register
 // `$2100`-`$43FF` its frames wrote, and the cycles of its longest invocation.
 // A routine an interrupt handler calls is followed the same way, inside the
-// handler.
+// handler. A run a host plays (`BufferedRun::plan`) keeps the same for each
+// planned routine and takes the copy at the routine's first entry after the
+// plan reaches it.
 //
 // When the run is over, each value runs on a second machine restored from
 // that copy with the register set to it, the rest of the machine as the run

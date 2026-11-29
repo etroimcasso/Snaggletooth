@@ -17,23 +17,29 @@
 // from the bytes at its program counter and held to the audio machine.
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <map>
 #include <optional>
 #include <set>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 #include "examples/example_cartridges.h"
 #include "gtest/gtest.h"
+#include "run_test_support.h"
 #include "ir/cpu65816_lift.h"
 #include "ir/ir_differential.h"
 #include "rom/rom_disasm.h"
 #include "rom/rom_observe.h"
 #include "rom/rom_observe_internal.h"
 #include "rom/rom_verify.h"
+#include "snaggletooth/snes/video_frame.h"
 
 namespace snaggletooth::disasm {
 namespace {
@@ -2225,7 +2231,7 @@ TEST(RomObserve, TheRecorderNamesEveryEngineWrite) {
     const CartridgeBoard board = cartridgeBoard(rom);
     Snes machine{SnesConfig{.rom = rom}};
     ir::Provenance shadow{board, rom.size(), 64};
-    detail::Recorder recorder{machine, shadow};
+    detail::Recorder recorder{detail::MachineView{machine}, shadow};
     shadow.carries = &recorder;
     machine.setObserver(&recorder);
     std::set<Address> named;
@@ -2246,6 +2252,1529 @@ TEST(RomObserve, TheRecorderNamesEveryEngineWrite) {
       EXPECT_TRUE(found) << formatAddress(at, 24);
     }
   }
+}
+
+// ---- the run on a machine a host runs -------------------------------------------
+//
+// An ObservedRun rides the boundaries the machine reports, so a host that steps
+// the machine the way `observeRun` does gets `observeRun`'s observation field for
+// field, and a host that runs it a quarter frame at a time, with either thread or
+// both, gets the same again. The cases pin that, the refusals, an observation
+// taken mid-run, the order of the notes, and the reset line.
+
+namespace {
+
+// The host `observeRun` is, over an ObservedRun: the machine stepped to the
+// budget, each frame's pads presented after the step that wrapped the beam.
+RunObservation steppedHost(std::span<const std::uint8_t> rom, std::uint64_t cycles, const InputScript& input,
+                           std::vector<std::string>& notes) {
+  Snes machine{SnesConfig{.rom = rom}};
+  ObservedRun run{machine, rom};
+  std::uint32_t frame = 0;
+  detail::presentPads(machine, input, frame);
+  std::uint64_t spent = 0;
+  while (spent < cycles) {
+    spent += machine.step();
+    if (run.frame() != frame) {
+      frame = run.frame();
+      detail::presentPads(machine, input, frame);
+    }
+  }
+  return run.finish(notes);
+}
+
+// A player's pads: the next frame's presented at every frame the PPU finishes.
+struct FramePads final : FrameObserver {
+  Snes& machine;
+  const InputScript& input;
+  std::uint32_t count = 0;
+  FramePads(Snes& m, const InputScript& i) : machine(m), input(i) { detail::presentPads(machine, input, 0); }
+  void frame(const VideoFrame&) override { detail::presentPads(machine, input, ++count); }
+};
+
+struct Hosted {
+  RunObservation observation;
+  std::vector<std::string> notes;
+  std::uint64_t master = 0;
+};
+
+SnesConfig threadedConfig(std::span<const std::uint8_t> rom, bool audioThread, bool pictureThread) {
+  SnesConfig config;
+  config.rom = rom;
+  config.apuThread = audioThread;
+  config.ppuThread = pictureThread;
+  return config;
+}
+
+// A host that runs the machine a quarter frame at a time past `cycles`, then
+// finishes the instruction the last call stopped inside with one step().
+Hosted runHost(std::span<const std::uint8_t> rom, std::uint64_t cycles, const InputScript& input, bool audioThread,
+               bool pictureThread) {
+  Snes machine{threadedConfig(rom, audioThread, pictureThread)};
+  ObservedRun run{machine, rom};
+  FramePads pads{machine, input};
+  machine.setFrameObserver(&pads);
+  while (machine.state().master < cycles) machine.run(kFrame / 4u);
+  machine.step();
+  Hosted out;
+  out.master = machine.state().master;
+  out.observation = run.finish(out.notes);
+  machine.setFrameObserver(nullptr);
+  return out;
+}
+
+// A host that steps the machine to the master count `master`.
+Hosted stepHost(std::span<const std::uint8_t> rom, std::uint64_t master, const InputScript& input, bool audioThread,
+                bool pictureThread) {
+  Snes machine{threadedConfig(rom, audioThread, pictureThread)};
+  ObservedRun run{machine, rom};
+  FramePads pads{machine, input};
+  machine.setFrameObserver(&pads);
+  while (machine.state().master < master) machine.step();
+  Hosted out;
+  out.master = machine.state().master;
+  out.observation = run.finish(out.notes);
+  machine.setFrameObserver(nullptr);
+  return out;
+}
+
+struct QuietBus final : BusObserver {
+  void access(const BusAccess&) override {}
+  void internal(std::uint32_t, std::optional<CycleKind>) override {}
+};
+struct QuietAudio final : ApuObserver {
+  void access(std::uint16_t, std::uint8_t, bool) override {}
+  void instruction(const Spc700State&, const Spc700State&, std::uint32_t) override {}
+};
+struct QuietBoundaries final : InstructionObserver {
+  void instruction(const Cpu65816State&, const Cpu65816State&, std::uint32_t) override {}
+};
+
+bool hasNote(const std::vector<std::string>& notes, std::string_view text) {
+  return std::any_of(notes.begin(), notes.end(), [&](const std::string& n) { return n.find(text) != std::string::npos; });
+}
+
+// The first note holding `text`, or nothing: an assertion that it is empty
+// names the note when one is there.
+std::string noteWith(const std::vector<std::string>& notes, std::string_view text) {
+  const auto found =
+      std::find_if(notes.begin(), notes.end(), [&](const std::string& n) { return n.find(text) != std::string::npos; });
+  return found == notes.end() ? std::string() : *found;
+}
+
+}  // namespace
+
+TEST(RomObservedRun, AHostsRunIsObserveRunsObservationOnEveryExample) {
+  const InputScript script = exampleScript();
+  for (const examples::Example& example : examples::examples()) {
+    const std::vector<std::uint8_t> rom = example.build();
+    std::vector<std::string> ownNotes;
+    const RunObservation own = observeRun(rom, 12u * kFrame, script, ownNotes);
+    std::vector<std::string> hostNotes;
+    const RunObservation hosted = steppedHost(rom, 12u * kFrame, script, hostNotes);
+    expectSameObservation(own, hosted, std::string(example.name));
+    EXPECT_EQ(ownNotes, hostNotes) << example.name;
+  }
+}
+
+TEST(RomObservedRun, TheRunIsTheSameHoweverTheHostRunsTheMachine) {
+  const std::vector<std::uint8_t> rom = uploadingImage();
+  const InputScript script = exampleScript();
+  const Hosted reference = runHost(rom, 5u * kFrame, script, false, false);
+  ASSERT_GT(reference.observation.spc700Instructions, 0u);
+  for (const bool audioThread : {false, true}) {
+    for (const bool pictureThread : {false, true}) {
+      const std::string what = std::string("audio thread ") + (audioThread ? "on" : "off") + ", picture thread " +
+                               (pictureThread ? "on" : "off");
+      const Hosted byRun = runHost(rom, 5u * kFrame, script, audioThread, pictureThread);
+      const Hosted byStep = stepHost(rom, byRun.master, script, audioThread, pictureThread);
+      ASSERT_EQ(byRun.master, reference.master) << what;
+      ASSERT_EQ(byStep.master, byRun.master) << what << ": the two hosts stand at one boundary";
+      expectSameObservation(reference.observation, byRun.observation, what + ", run()");
+      expectSameObservation(reference.observation, byStep.observation, what + ", step()");
+      EXPECT_EQ(byRun.notes, reference.notes) << what;
+      EXPECT_EQ(byStep.notes, reference.notes) << what;
+    }
+  }
+}
+
+TEST(RomObservedRun, AMachinePastPowerOnOrWithAnObserverIsRefused) {
+  const std::vector<std::uint8_t> rom = threeBankImage();
+  {
+    Snes machine{SnesConfig{.rom = rom}};
+    static_cast<void>(machine.step());
+    EXPECT_THROW(static_cast<void>(ObservedRun(machine, rom)), std::logic_error) << "the machine has run";
+    EXPECT_EQ(machine.observer(), nullptr);
+    EXPECT_EQ(machine.apuObserver(), nullptr);
+    EXPECT_EQ(machine.instructionObserver(), nullptr);
+  }
+  {
+    Snes machine{SnesConfig{.rom = rom}};
+    QuietBus bus;
+    machine.setObserver(&bus);
+    EXPECT_THROW(static_cast<void>(ObservedRun(machine, rom)), std::logic_error) << "a bus observer";
+    EXPECT_EQ(machine.observer(), &bus);
+    EXPECT_EQ(machine.apuObserver(), nullptr);
+    EXPECT_EQ(machine.instructionObserver(), nullptr);
+  }
+  {
+    Snes machine{SnesConfig{.rom = rom}};
+    QuietAudio audio;
+    machine.setApuObserver(&audio);
+    EXPECT_THROW(static_cast<void>(ObservedRun(machine, rom)), std::logic_error) << "an audio observer";
+    EXPECT_EQ(machine.observer(), nullptr);
+    EXPECT_EQ(machine.apuObserver(), &audio);
+  }
+  {
+    Snes machine{SnesConfig{.rom = rom}};
+    QuietBoundaries boundaries;
+    machine.setInstructionObserver(&boundaries);
+    EXPECT_THROW(static_cast<void>(ObservedRun(machine, rom)), std::logic_error) << "an instruction observer";
+    EXPECT_EQ(machine.observer(), nullptr);
+    EXPECT_EQ(machine.instructionObserver(), &boundaries);
+    machine.setInstructionObserver(nullptr);
+  }
+  {
+    Snes machine{SnesConfig{.rom = rom}};
+    const std::vector<std::uint8_t> tooSmall(16, 0u);
+    EXPECT_THROW(static_cast<void>(ObservedRun(machine, tooSmall)), std::logic_error) << "no cartridge header";
+    EXPECT_EQ(machine.observer(), nullptr);
+  }
+  {
+    // Bound and let go without finish(): the observers are cleared, and a
+    // second run binds to the same machine at power-on.
+    Snes machine{SnesConfig{.rom = rom}};
+    {
+      ObservedRun run{machine, rom};
+      EXPECT_NE(machine.observer(), nullptr);
+      EXPECT_NE(machine.apuObserver(), nullptr);
+      EXPECT_NE(machine.instructionObserver(), nullptr);
+    }
+    EXPECT_EQ(machine.observer(), nullptr);
+    EXPECT_EQ(machine.apuObserver(), nullptr);
+    EXPECT_EQ(machine.instructionObserver(), nullptr);
+    EXPECT_NO_THROW(static_cast<void>(ObservedRun(machine, rom)));
+  }
+  {
+    // Finished: the observers are cleared, and the host's own set afterwards
+    // stay when the run goes.
+    Snes machine{SnesConfig{.rom = rom}};
+    QuietBoundaries boundaries;
+    {
+      ObservedRun run{machine, rom};
+      static_cast<void>(machine.step());
+      std::vector<std::string> notes;
+      static_cast<void>(run.finish(notes));
+      EXPECT_EQ(machine.observer(), nullptr);
+      EXPECT_EQ(machine.apuObserver(), nullptr);
+      EXPECT_EQ(machine.instructionObserver(), nullptr);
+      machine.setInstructionObserver(&boundaries);
+    }
+    EXPECT_EQ(machine.instructionObserver(), &boundaries);
+    machine.setInstructionObserver(nullptr);
+  }
+}
+
+TEST(RomObservedRun, AnObservationMidRunLeavesTheRunAsItWasAndHoldsNothingOpen) {
+  // The moving cartridge walks two HDMA tables and sends a sprite table every
+  // frame, so halfway down a frame a walk is open.
+  const std::vector<std::uint8_t> rom = movingImage();
+  const std::uint64_t middle = 2u * kFrame + kFrame / 2u;
+  std::vector<std::string> plainNotes;
+  const RunObservation plain = steppedHost(rom, 4u * kFrame, InputScript{}, plainNotes);
+
+  Snes machine{SnesConfig{.rom = rom}};
+  ObservedRun run{machine, rom};
+  std::uint64_t spent = 0;
+  while (spent < middle) spent += machine.step();
+  std::vector<std::string> midNotes;
+  const RunObservation mid = run.observation(midNotes);
+  while (spent < 4u * kFrame) spent += machine.step();
+  std::vector<std::string> notes;
+  const RunObservation whole = run.finish(notes);
+  expectSameObservation(plain, whole, "with an observation midway");
+  EXPECT_EQ(notes, plainNotes);
+
+  // A run finished at the same midpoint closes what was open there; the
+  // observation taken at it holds none of that.
+  Snes cut{SnesConfig{.rom = rom}};
+  ObservedRun cutRun{cut, rom};
+  std::uint64_t cutSpent = 0;
+  while (cutSpent < middle) cutSpent += cut.step();
+  std::vector<std::string> cutNotes;
+  const RunObservation finished = cutRun.finish(cutNotes);
+  std::uint64_t midWalks = 0;
+  std::uint64_t finishedWalks = 0;
+  for (const MovedRange& range : mid.moved) {
+    if (range.kind == MovedKind::Table) midWalks += range.times;
+    const auto same = std::find_if(finished.moved.begin(), finished.moved.end(),
+                                   [&](const MovedRange& r) { return sameRange(r, range); });
+    ASSERT_NE(same, finished.moved.end()) << "a range the observation holds closed by the midpoint";
+    EXPECT_LE(range.times, same->times);
+  }
+  for (const MovedRange& range : finished.moved) {
+    if (range.kind == MovedKind::Table) finishedWalks += range.times;
+  }
+  EXPECT_GT(midWalks, 0u);
+  EXPECT_LT(midWalks, finishedWalks) << "the walks open at the midpoint are counted only once they close";
+}
+
+TEST(RomObservedRun, TheMainCpusNotesComeBeforeTheSoundCpus) {
+  // The drawing cartridge with its directory's entry 0 pointed at $FF01, so
+  // the key-on makes a note on the sound CPU, and its idle loop replaced by a
+  // count of about seven frames, then a return to a stretch of work RAM the
+  // tree does not hold, which makes a note on the main CPU after it.
+  std::vector<std::uint8_t> rom = examples::drawingImage();
+  rom[0x2780u] = 0x01u;  // entry 0: start $FF01
+  rom[0x2781u] = 0xFFu;
+  put(rom, 0x02AAu, {
+      0xA2u, 0x00u,                    // $82AA LDX #$00
+      0xA0u, 0x00u,                    // $82AC LDY #$00
+      0x88u,                           // $82AE DEY
+      0xD0u, 0xFDu,                    // $82AF BNE $82AE
+      0xCAu,                           // $82B1 DEX
+      0xD0u, 0xFAu,                    // $82B2 BNE $82AE
+      0xA9u, 0x80u,                    // $82B4 LDA #$80
+      0x8Fu, 0x00u, 0x10u, 0x7Eu,      // $82B6 STA $7E:1000
+      0xA9u, 0xFEu,                    // $82BA LDA #$FE
+      0x8Fu, 0x01u, 0x10u, 0x7Eu,      // $82BC STA $7E:1001: BRA $1000 in work RAM
+      0xF4u, 0xFFu, 0x0Fu,             // $82C0 PEA $0FFF
+      0x60u,                           // $82C3 RTS: to $00:1000
+  });
+  constexpr std::string_view kSound = "without an end flag";
+  constexpr std::string_view kMain = "which the tree does not hold";
+
+  Snes machine{SnesConfig{.rom = rom}};
+  ObservedRun run{machine, rom};
+  std::uint64_t spent = 0;
+  std::vector<std::string> early;
+  while (spent < 12u * kFrame && !hasNote(early, kSound)) {
+    const std::uint64_t until = spent + kFrame / 4u;
+    while (spent < until) spent += machine.step();
+    early.clear();
+    static_cast<void>(run.observation(early));
+  }
+  ASSERT_TRUE(hasNote(early, kSound)) << "the key-on is noted";
+  ASSERT_FALSE(hasNote(early, kMain)) << "before the main CPU's note is made";
+  while (spent < 12u * kFrame) spent += machine.step();
+  std::vector<std::string> notes;
+  const RunObservation o = run.finish(notes);
+  EXPECT_EQ(o.divergences, 0u);
+  const auto at = [&](std::string_view text) {
+    return std::find_if(notes.begin(), notes.end(), [&](const std::string& n) { return n.find(text) != std::string::npos; });
+  };
+  ASSERT_NE(at(kMain), notes.end());
+  ASSERT_NE(at(kSound), notes.end());
+  EXPECT_LT(at(kMain), at(kSound)) << "the main CPU's first, though the sound CPU's was made first";
+}
+
+TEST(RomObservedRun, TheResetLineIsTakenThroughTheRun) {
+  const std::vector<std::uint8_t> rom = resettingImage();
+  Snes machine{SnesConfig{.rom = rom}};
+  ObservedRun run{machine, rom};
+  // Into the helper's spin, and a frame on, so the table is walked.
+  std::uint64_t spent = 0;
+  while (machine.state().cpu.pc != 0x808Du && spent < 2u * kFrame) spent += machine.step();
+  ASSERT_EQ(machine.state().cpu.pc, 0x808Du) << "the helper spins";
+  spent = 0;
+  while (spent < kFrame + kFrame / 2u) spent += machine.step();
+  const std::uint32_t framesBefore = run.frame();
+  run.reset();
+  EXPECT_EQ(run.frame(), framesBefore) << "a reset is not a wrap of the beam";
+
+  // The fill was still open at the reset: closed there, it is counted.
+  std::vector<std::string> atResetNotes;
+  const RunObservation atReset = run.observation(atResetNotes);
+  const std::vector<const MovedRange*> fillAtReset = rangesAt(atReset.moved, 0x008025u, 0);
+  ASSERT_EQ(fillAtReset.size(), 1u) << "the range open at the reset is closed and counted";
+  EXPECT_EQ(fillAtReset.front()->times, 1u);
+
+  // The first step after the reset begins no frame: the beam stands at line 0.
+  spent = machine.step();
+  EXPECT_EQ(run.frame(), framesBefore) << "the step after the reset starts from the reset's own boundary";
+  while (spent < 3u * kFrame) spent += machine.step();
+  std::vector<std::string> notes;
+  const RunObservation o = run.finish(notes);
+  EXPECT_EQ(o.divergences, 0u);
+  EXPECT_EQ(o.spc700Divergences, 0u);
+  EXPECT_GT(o.spc700Instructions, 0u);
+  EXPECT_EQ(noteWith(notes, "disagreed"), "");
+  EXPECT_EQ(noteWith(notes, "not checked"), "");
+  const std::vector<const MovedRange*> fill = rangesAt(o.moved, 0x008025u, 0);
+  ASSERT_EQ(fill.size(), 1u);
+  EXPECT_EQ(fill.front()->bytes, 64u);
+  EXPECT_EQ(fill.front()->times, 2u) << "once before the reset and once after";
+  // The table enabled after the reset is walked under that pass's write.
+  EXPECT_FALSE(rangesAt(o.moved, 0x008049u, 1).empty());
+  EXPECT_FALSE(rangesAt(o.moved, 0x008057u, 1).empty()) << "the table the second pass enabled is that pass's";
+
+  // The helper never returned: the reset ended its invocation, so the stream
+  // the second pass carried is lifted from the bytes the root read, not from
+  // the helper's sixteen; and Y's value, loaded from $9007 before the reset,
+  // carries no origin past it, so its store opens no stream there.
+  ASSERT_EQ(o.streamed.size(), 1u);
+  EXPECT_EQ(o.streamed.front().romOffset, 0x1008u);
+  EXPECT_EQ(o.streamed.front().bytes, 3u);
+  EXPECT_EQ(o.streamed.front().source, (ir::OriginInterval{0x1008u, 0x100Au}));
+}
+
+namespace {
+
+// A cartridge whose reset vector names $8040, the address after the store that
+// ends the first pass's stream, so the first pass flows on into it with no jump
+// between. The first pass sets a flag in work RAM and stores $9000 and $9001
+// to VMDATAL; the pass after the reset falls through the flag's test and
+// stores $9002, the next byte, from another site.
+std::vector<std::uint8_t> fallThroughResetImage() {
+  std::vector<std::uint8_t> rom = loRomImage(1);
+  rom[0x7FC0u + 0x3Cu] = 0x40u;  // reset -> $8040
+  put(rom, 0x0034u, {
+      0xADu, 0x00u, 0x90u,        // $8034 LDA $9000
+      0x8Du, 0x18u, 0x21u,        // $8037 STA $2118
+      0xADu, 0x01u, 0x90u,        // $803A LDA $9001
+      0x8Du, 0x18u, 0x21u,        // $803D STA $2118
+      0xAFu, 0x00u, 0x00u, 0x7Eu, // $8040 LDA $7E:0000: the flag
+      0xF0u, 0x0Au,               // $8044 BEQ $8050
+      0xADu, 0x02u, 0x90u,        // $8046 LDA $9002
+      0x8Du, 0x18u, 0x21u,        // $8049 STA $2118
+      0x80u, 0xFEu,               // $804C BRA $804C
+      0x00u, 0x00u,               // $804E
+      0xA9u, 0x01u,               // $8050 LDA #$01
+      0x8Fu, 0x00u, 0x00u, 0x7Eu, // $8052 STA $7E:0000
+      0x4Cu, 0x34u, 0x80u,        // $8056 JMP $8034
+  });
+  for (std::size_t i = 0; i < 4; ++i) rom[0x1000u + i] = static_cast<std::uint8_t>(0x60u + i);
+  return rom;
+}
+
+}  // namespace
+
+TEST(RomObservedRun, AStreamOpenAtTheResetEndsThere) {
+  // The reset comes with the program counter where falling through the last
+  // store leads, so only the reset itself breaks the straight run: the
+  // stream the first pass carried is two bytes, and the store after the reset
+  // starts nothing of it.
+  const std::vector<std::uint8_t> rom = fallThroughResetImage();
+  Snes machine{SnesConfig{.rom = rom}};
+  ObservedRun run{machine, rom};
+  std::uint64_t spent = 0;
+  while (!(machine.state().cpu.pc == 0x8040u && machine.state().wram[0] == 1u) && spent < kFrame) {
+    spent += machine.step();
+  }
+  ASSERT_EQ(machine.state().cpu.pc, 0x8040u);
+  run.reset();
+  spent = 0;
+  while (spent < kFrame) spent += machine.step();
+  std::vector<std::string> notes;
+  const RunObservation o = run.finish(notes);
+  EXPECT_EQ(o.divergences, 0u);
+  ASSERT_EQ(o.streamed.size(), 1u);
+  EXPECT_EQ(o.streamed.front().romOffset, 0x1000u);
+  EXPECT_EQ(o.streamed.front().bytes, 2u) << "the store after the reset continues nothing";
+}
+
+TEST(RomObservedRun, AResetTakenWhileTheCpuWaitsLeavesItRunning) {
+  // A program that waits for an interrupt it never enables: the reset ends the
+  // wait, and the CPU runs from its reset vector into the same wait, checked.
+  std::vector<std::uint8_t> rom = loRomImage(1);
+  put(rom, 0x0000u, {0xCBu, 0x80u, 0xFDu});  // $8000 WAI / $8001 BRA $8000
+  Snes machine{SnesConfig{.rom = rom}};
+  ObservedRun run{machine, rom};
+  std::uint64_t spent = 0;
+  while (spent < kFrame) spent += machine.step();
+  ASSERT_EQ(machine.state().cpu.run, CpuRunState::Waiting);
+  run.reset();
+  EXPECT_EQ(machine.state().cpu.run, CpuRunState::Running);
+  spent = 0;
+  while (spent < 2u * kFrame) spent += machine.step();
+  std::vector<std::string> notes;
+  const RunObservation o = run.finish(notes);
+  EXPECT_EQ(o.divergences, 0u);
+  EXPECT_EQ(o.instructions, 2u) << "the WAI before the reset, and the one after it";
+  EXPECT_EQ(noteWith(notes, "not checked"), "");
+}
+
+TEST(RomObservedRun, TheResetLineGoesThroughTheSoundCpu) {
+  // At sixteen points a CPU step apart, the reset finds the sound CPU in its
+  // spin in RAM with X at $55 and the DSP's address at DIR. After it, every
+  // sound instruction is checked from the registers the reset left, the
+  // instruction at $FFC0 is the window's again, and the key-on reads the
+  // directory the DSP reads, at $0000, not the $0400 the program set before.
+  std::vector<std::uint8_t> rom = loRomImage(1);
+  put(rom, 0x0000u, {0x80u, 0xFEu});  // $8000 BRA $8000
+  SnesConfig config;
+  config.rom = rom;
+  config.bootRom = resettingBootImage();
+  for (unsigned offset = 0; offset < 16u; ++offset) {
+    const std::string what = "reset after " + std::to_string(offset) + " more steps";
+    Snes machine{config};
+    ObservedRun run{machine, rom};
+    std::uint64_t spent = 0;
+    while (spent < kFrame) spent += machine.step();
+    for (unsigned k = 0; k < offset; ++k) static_cast<void>(machine.step());
+    ASSERT_EQ(machine.state().apu.cpu.x, 0x55u) << what;
+    ASSERT_TRUE(machine.state().apu.cpu.pc >= 0xFFC0u && machine.state().apu.cpu.pc <= 0xFFC2u) << what << ": the spin in RAM";
+    ASSERT_EQ(machine.state().apu.dspAddr, 0x5Du) << what;
+    run.reset();
+    spent = 0;
+    while (spent < kFrame) spent += machine.step();
+    std::vector<std::string> notes;
+    const RunObservation o = run.finish(notes);
+    EXPECT_EQ(o.spc700Divergences, 0u) << what;
+    EXPECT_EQ(o.divergences, 0u) << what;
+    EXPECT_EQ(noteWith(notes, "not checked"), "") << what;
+    EXPECT_EQ(noteWith(notes, "disagreed"), "") << what;
+    for (const KeyedSample& sample : o.samples) EXPECT_NE(sample.start, 0x0500u) << what << ": the directory before the reset";
+    const bool keyed = std::any_of(o.samples.begin(), o.samples.end(), [](const KeyedSample& k) { return k.start == 0u; }) ||
+                       hasNote(notes, "the sample at $0000 voice 0");
+    EXPECT_TRUE(keyed) << what << ": the key-on after the reset names entry 0 of the directory at $0000";
+  }
+}
+
+TEST(RomObservedRun, AnInterruptAtAJumpInEmulationModeIsNoWrongPointer) {
+  // In emulation mode an interrupt pushes three bytes. The loop takes a jump
+  // through a pointer in work RAM to a branch back to it, under a
+  // vertical-blank interrupt every frame, so some interrupts are taken at the jump.
+  std::vector<std::uint8_t> rom = examples::imageWithNmi();
+  put(rom, 0x0000u, {
+      0xA9u, 0x0Eu, 0x85u, 0x10u,  // $8000 LDA #$0E / STA $10
+      0xA9u, 0x80u, 0x85u, 0x11u,  // $8004 LDA #$80 / STA $11: the pointer at $0010 names $800E
+      0x8Du, 0x00u, 0x42u,         // $8008 STA $4200: NMITIMEN = $80
+      0x6Cu, 0x10u, 0x00u,         // $800B JMP (!$0010)
+      0x80u, 0xFBu,                // $800E BRA $800B
+  });
+  std::vector<std::string> notes;
+  const RunObservation o = observe(rom, 10u * kFrame, &notes);
+  EXPECT_GT(o.interrupts, 5u);
+  ASSERT_NE(reachedFrom(o.reached, 0x00800Bu), nullptr);
+  EXPECT_EQ(reachedFrom(o.reached, 0x00800Bu)->target, 0x00800Eu);
+  EXPECT_EQ(noteWith(notes, "but the CPU went to"), "");
+}
+
+TEST(RomObservedRun, AnHdmaEventAtAJumpIsNoWrongPointer) {
+  // An HDMA table transferring on every line, and a loop through a jump: the
+  // machine reports an HDMA event with the CPU standing at the jump, the
+  // program counter where it was, and the jump is still ahead of it.
+  std::vector<std::uint8_t> rom = loRomImage(1);
+  put(rom, 0x0000u, {
+      0xA9u, 0x00u, 0x8Du, 0x00u, 0x43u,  // $8000 DMAP0 = $00: direct, pattern 0
+      0xA9u, 0x32u, 0x8Du, 0x01u, 0x43u,  // $8005 BBAD0 = $32: COLDATA
+      0xA9u, 0x00u, 0x8Du, 0x02u, 0x43u,  // $800A A1T0 low
+      0xA9u, 0x90u, 0x8Du, 0x03u, 0x43u,  // $800F A1T0 high: $9000
+      0xA9u, 0x00u, 0x8Du, 0x04u, 0x43u,  // $8014 A1B0 = $00
+      0xA9u, 0x01u, 0x8Du, 0x0Cu, 0x42u,  // $8019 HDMAEN = $01
+      0xA9u, 0x29u, 0x85u, 0x10u,         // $801E LDA #$29 / STA $10
+      0xA9u, 0x80u, 0x85u, 0x11u,         // $8022 LDA #$80 / STA $11: the pointer names $8029
+      0x6Cu, 0x10u, 0x00u,                // $8026 JMP (!$0010)
+      0x80u, 0xFBu,                       // $8029 BRA $8026
+  });
+  rom[0x1000u] = 0xFFu;  // repeat, 127 lines
+  rom[0x1080u] = 0xFFu;  // and 127 more; the bytes between are the values, then the end
+  std::vector<std::string> notes;
+  const RunObservation o = observe(rom, 3u * kFrame, &notes);
+  ASSERT_NE(reachedFrom(o.reached, 0x008026u), nullptr);
+  EXPECT_EQ(reachedFrom(o.reached, 0x008026u)->target, 0x008029u);
+  EXPECT_EQ(noteWith(notes, "but the CPU went to"), "");
+}
+
+TEST(RomObservedRun, AStreamSeenAgainCarriesTheWidestSourceItsCarrierRead) {
+  // The program carries $9000-$9001 to VMDATAL, ends the stream with a
+  // constant, reads $9002-$9003, and carries the same two bytes again from the
+  // same sites: the second closing finds the run grown to four bytes, and every
+  // sighting of the stream is lifted as the four.
+  std::vector<std::uint8_t> rom = loRomImage(1);
+  put(rom, 0x0000u, {
+      0xA0u, 0x02u,          // $8000 LDY #$02: two passes
+      0xADu, 0x00u, 0x90u,   // $8002 LDA $9000
+      0x8Du, 0x18u, 0x21u,   // $8005 STA $2118
+      0xADu, 0x01u, 0x90u,   // $8008 LDA $9001
+      0x8Du, 0x18u, 0x21u,   // $800B STA $2118
+      0xA9u, 0x00u,          // $800E LDA #$00
+      0x8Du, 0x18u, 0x21u,   // $8010 STA $2118: the stream ends
+      0xADu, 0x02u, 0x90u,   // $8013 LDA $9002
+      0xADu, 0x03u, 0x90u,   // $8016 LDA $9003: the run grows
+      0x88u,                 // $8019 DEY
+      0xD0u, 0xE6u,          // $801A BNE $8002
+      0x80u, 0xFEu,          // $801C BRA $801C
+  });
+  for (std::size_t i = 0; i < 4; ++i) rom[0x1000u + i] = static_cast<std::uint8_t>(0x70u + i);
+  const RunObservation o = observe(rom, kFrame);
+  ASSERT_FALSE(o.streamed.empty());
+  std::uint32_t sightings = 0;
+  for (const StreamedRange& stream : o.streamed) {
+    EXPECT_EQ(stream.romOffset, 0x1000u);
+    EXPECT_EQ(stream.source, (ir::OriginInterval{0x1000u, 0x1003u}));
+    sightings += stream.times;
+  }
+  EXPECT_EQ(sightings, 2u);
+}
+
+TEST(RomObservedRun, AStagedRangesWritersAreMostBytesFirst) {
+  const InputScript script = exampleScript();
+  std::size_t mixed = 0;
+  for (const examples::Example& example : examples::examples()) {
+    std::vector<std::string> notes;
+    const RunObservation o = observeRun(example.build(), 12u * kFrame, script, notes);
+    for (const StagedRange& range : o.staged) {
+      for (std::size_t w = 1; w < range.writers.size(); ++w) {
+        const StagedWriter& a = range.writers[w - 1];
+        const StagedWriter& b = range.writers[w];
+        EXPECT_GE(a.bytes, b.bytes) << example.name;
+        if (a.bytes != b.bytes) ++mixed;
+      }
+    }
+  }
+  EXPECT_GT(mixed, 0u) << "an extent two writers wrote unequal shares of";
+}
+
+// The recorder holds the port's own access only until the access that caused
+// it, in the same cycle; at every boundary step() returns at it holds none.
+TEST(RomObservedRun, AtEveryBoundaryTheRecorderHoldsNoPortAccess) {
+  for (const examples::Example& example : examples::examples()) {
+    const std::vector<std::uint8_t> rom = example.build();
+    const CartridgeBoard board = cartridgeBoard(rom);
+    Snes machine{SnesConfig{.rom = rom}};
+    ir::Provenance shadow{board, rom.size(), 64};
+    detail::Recorder recorder{detail::MachineView{machine}, shadow};
+    shadow.carries = &recorder;
+    machine.setObserver(&recorder);
+    std::uint64_t spent = 0;
+    std::uint64_t held = 0;
+    while (spent < 6u * kFrame) {
+      const Cpu65816State& cpu = machine.state().cpu;
+      recorder.stepBegan((static_cast<Address>(cpu.pbr) << 16) | cpu.pc);
+      spent += machine.step();
+      if (recorder.port) ++held;
+    }
+    machine.setObserver(nullptr);
+    shadow.carries = nullptr;
+    EXPECT_EQ(held, 0u) << example.name;
+  }
+}
+
+// The origin an engine carries between its read and its write is set by the
+// read of the byte it then writes, so one left over at a boundary — a table's
+// header read last — reaches no byte: the engines' writes land the same
+// origins with it overwritten at every boundary as without.
+TEST(RomObservedRun, AnOriginLeftCarriedAtABoundaryReachesNothing) {
+  for (const examples::Example& example : examples::examples()) {
+    const std::vector<std::uint8_t> rom = example.build();
+    const CartridgeBoard board = cartridgeBoard(rom);
+    const auto runOnce = [&](bool stale) {
+      Snes machine{SnesConfig{.rom = rom}};
+      ir::Provenance shadow{board, rom.size(), 64};
+      const ir::Origin bogus = shadow.origins().hardwareRegister(0x21FFu);
+      detail::Recorder recorder{detail::MachineView{machine}, shadow};
+      shadow.carries = &recorder;
+      machine.setObserver(&recorder);
+      std::uint64_t spent = 0;
+      while (spent < 6u * kFrame) {
+        const Cpu65816State& cpu = machine.state().cpu;
+        recorder.stepBegan((static_cast<Address>(cpu.pbr) << 16) | cpu.pc);
+        if (stale) recorder.carried = bogus;
+        spent += machine.step();
+      }
+      machine.setObserver(nullptr);
+      shadow.carries = nullptr;
+      std::vector<ir::OriginSet> origins;
+      for (std::size_t i = 0; i < 0x20000u; ++i) {
+        origins.push_back(shadow.origins().of(shadow.originOf(ir::Provenance::workRamAddress(i)).value_or(ir::kNoOrigin)));
+      }
+      return origins;
+    };
+    EXPECT_TRUE(runOnce(false) == runOnce(true)) << example.name;
+  }
+}
+
+
+// ---- the invocations the stack pointer marks ------------------------------------
+//
+// A cartridge that moves its stack every way a program does: a call wrapping
+// inside page one, a routine that pulls its own return address, a return to an
+// address the code pushed, an interrupt handler that takes the stack back and
+// never returns, one that runs on a stack of its own and returns, and two tasks
+// each on its own stack. The cases stop the machine at the boundaries where the
+// shadow's invocations change, with the lockstep bound by hand as `observeRun`
+// binds it, and read what is live and what is running there.
+
+namespace {
+
+// The image: the replay cartridges' header and vectors, the program from
+// reset at $8000, the native NMI handler at $8320, task B at $8500, and the
+// data each routine reads at $9020 onward.
+std::vector<std::uint8_t> stackPlayImage() {
+  std::vector<std::uint8_t> rom = examples::imageWithNmi();
+  put(rom, 0x0000u, {
+      0xA2u, 0x00u,                 // $8000 LDX #$00            reset
+      0x9Au,                        // $8002 TXS                 S = $0100: the next push wraps inside page one
+      0x20u, 0x00u, 0x81u,          // $8003 JSR !$8100          pushed at $0100 and at $01FF
+      0xA2u, 0xFFu,                 // $8006 LDX #$FF            after_wrapped
+      0x9Au,                        // $8008 TXS                 S = $01FF
+      0x18u,                        // $8009 CLC
+      0xFBu,                        // $800A XCE                 native
+      0xE2u, 0x30u,                 // $800B SEP #$30            A8, X8
+      0x64u, 0x10u,                 // $800D STZ $10             the phase the interrupt handler reads
+      0xA9u, 0x80u,                 // $800F LDA #$80
+      0x8Du, 0x15u, 0x21u,          // $8011 STA !$2115          VMAIN: a word address, stepped after the high byte
+      0x20u, 0x10u, 0x81u,          // $8014 JSR !$8110          reads $9028-$902F
+      0x20u, 0x20u, 0x81u,          // $8017 JSR !$8120          its callee pulls the address back to it and jumps on
+      0x20u, 0x38u, 0x81u,          // $801A JSR !$8138          after_caller: $9020-$9027 -> $7E:2000
+      0xA9u, 0x08u,                 // $801D LDA #$08
+      0xA2u, 0x00u,                 // $801F LDX #$00
+      0xA0u, 0x20u,                 // $8021 LDY #$20
+      0x20u, 0x00u, 0x82u,          // $8023 JSR !$8200          $7E:2000, 8 -> VRAM
+      0x20u, 0x50u, 0x81u,          // $8026 JSR !$8150          reads $9108-$910F and $9118-$911F
+      0x20u, 0x70u, 0x81u,          // $8029 JSR !$8170          $9110-$9117 -> $7E:2100, after a PEA / RTS
+      0xA9u, 0x08u,                 // $802C LDA #$08
+      0xA2u, 0x00u,                 // $802E LDX #$00
+      0xA0u, 0x21u,                 // $8030 LDY #$21
+      0x20u, 0x00u, 0x82u,          // $8032 JSR !$8200          $7E:2100, 8 -> VRAM
+      0x20u, 0x90u, 0x81u,          // $8035 JSR !$8190          reads $9228-$922F
+      0xA9u, 0x80u,                 // $8038 LDA #$80
+      0x8Du, 0x00u, 0x42u,          // $803A STA !$4200          NMITIMEN: the vertical-blank interrupt on
+      0x20u, 0xA0u, 0x81u,          // $803D JSR !$81A0          the handler takes the stack back; nothing returns here
+  });
+  put(rom, 0x0080u, {
+      0x20u, 0xA8u, 0x81u,          // $8080 JSR !$81A8          main_b: $9220-$9227 -> $7E:2200
+      0x20u, 0xA0u, 0x81u,          // $8083 JSR !$81A0          its push overwrites the first wait's return address
+  });
+  put(rom, 0x00A0u, {
+      0xA9u, 0x08u,                 // $80A0 LDA #$08            main_c
+      0xA2u, 0x00u,                 // $80A2 LDX #$00
+      0xA0u, 0x22u,                 // $80A4 LDY #$22
+      0x20u, 0x00u, 0x82u,          // $80A6 JSR !$8200          $7E:2200, 8 -> VRAM
+      0x20u, 0xC0u, 0x81u,          // $80A9 JSR !$81C0          $9300-$930F -> $7E:2300, the third interrupt in the middle
+      0xA9u, 0x00u,                 // $80AC LDA #$00            after_splitter
+      0x8Du, 0x00u, 0x42u,          // $80AE STA !$4200          the interrupt off
+      0xA9u, 0x10u,                 // $80B1 LDA #$10
+      0xA2u, 0x00u,                 // $80B3 LDX #$00
+      0xA0u, 0x23u,                 // $80B5 LDY #$23
+      0x20u, 0x00u, 0x82u,          // $80B7 JSR !$8200          $7E:2300, 16 -> VRAM
+      0xA9u, 0x84u,                 // $80BA LDA #$84
+      0x8Du, 0xFFu, 0x03u,          // $80BC STA !$03FF
+      0xA9u, 0xFFu,                 // $80BF LDA #$FF
+      0x8Du, 0xFEu, 0x03u,          // $80C1 STA !$03FE          task B's stack holds the address before its first instruction
+      0xA9u, 0xFDu,                 // $80C4 LDA #$FD
+      0x85u, 0x14u,                 // $80C6 STA $14
+      0xA9u, 0x03u,                 // $80C8 LDA #$03
+      0x85u, 0x15u,                 // $80CA STA $15             and its stack pointer is kept at $14: $03FD
+      0x20u, 0x40u, 0x82u,          // $80CC JSR !$8240
+      0x80u, 0xFEu,                 // $80CF BRA $80CF           idle
+  });
+  put(rom, 0x0100u, {
+      0x60u,                        // $8100 RTS                 wrapped
+  });
+  put(rom, 0x0110u, {
+      0xA2u, 0x00u,                 // $8110 LDX #$00            reader1
+      0xBDu, 0x28u, 0x90u,          // $8112 LDA !$9028,X        r1
+      0xE8u,                        // $8115 INX
+      0xE0u, 0x08u,                 // $8116 CPX #$08
+      0xD0u, 0xF8u,                 // $8118 BNE $8112
+      0x60u,                        // $811A RTS
+  });
+  put(rom, 0x0120u, {
+      0x20u, 0x28u, 0x81u,          // $8120 JSR !$8128          caller
+      0x60u,                        // $8123 RTS                 never reached: the dispatcher's target returns for it
+  });
+  put(rom, 0x0128u, {
+      0x68u,                        // $8128 PLA                 dispatch
+      0x68u,                        // $8129 PLA                 the return address, pulled
+      0x4Cu, 0x30u, 0x81u,          // $812A JMP !$8130
+  });
+  put(rom, 0x0130u, {
+      0x60u,                        // $8130 RTS                 target: returns through the caller's address
+  });
+  put(rom, 0x0138u, {
+      0xA2u, 0x00u,                 // $8138 LDX #$00            writer1
+      0xBDu, 0x20u, 0x90u,          // $813A LDA !$9020,X        w1
+      0x9Fu, 0x00u, 0x20u, 0x7Eu,   // $813D STA $7E:2000,X
+      0xE8u,                        // $8141 INX
+      0xE0u, 0x08u,                 // $8142 CPX #$08
+      0xD0u, 0xF4u,                 // $8144 BNE $813A
+      0x60u,                        // $8146 RTS
+  });
+  put(rom, 0x0150u, {
+      0xA2u, 0x00u,                 // $8150 LDX #$00            reader2
+      0xBDu, 0x08u, 0x91u,          // $8152 LDA !$9108,X        r2
+      0xE8u,                        // $8155 INX
+      0xE0u, 0x08u,                 // $8156 CPX #$08
+      0xD0u, 0xF8u,                 // $8158 BNE $8152
+      0xA2u, 0x00u,                 // $815A LDX #$00
+      0xBDu, 0x18u, 0x91u,          // $815C LDA !$9118,X        r2b
+      0xE8u,                        // $815F INX
+      0xE0u, 0x08u,                 // $8160 CPX #$08
+      0xD0u, 0xF8u,                 // $8162 BNE $815C
+      0x60u,                        // $8164 RTS
+  });
+  put(rom, 0x0170u, {
+      0xF4u, 0x73u, 0x81u,          // $8170 PEA $8173           jumper: the address before `mid`
+      0x60u,                        // $8173 RTS                 a jump: nothing called pushed that address
+      0xA2u, 0x00u,                 // $8174 LDX #$00            mid
+      0xBDu, 0x10u, 0x91u,          // $8176 LDA !$9110,X        m1
+      0x9Fu, 0x00u, 0x21u, 0x7Eu,   // $8179 STA $7E:2100,X
+      0xE8u,                        // $817D INX
+      0xE0u, 0x08u,                 // $817E CPX #$08
+      0xD0u, 0xF4u,                 // $8180 BNE $8176
+      0x60u,                        // $8182 RTS
+  });
+  put(rom, 0x0190u, {
+      0xA2u, 0x00u,                 // $8190 LDX #$00            reader3
+      0xBDu, 0x28u, 0x92u,          // $8192 LDA !$9228,X        r3
+      0xE8u,                        // $8195 INX
+      0xE0u, 0x08u,                 // $8196 CPX #$08
+      0xD0u, 0xF8u,                 // $8198 BNE $8192
+      0x60u,                        // $819A RTS
+  });
+  put(rom, 0x01A0u, {
+      0xCBu,                        // $81A0 WAI                 waiter
+      0x80u, 0xFDu,                 // $81A1 BRA $81A0
+  });
+  put(rom, 0x01A8u, {
+      0xA2u, 0x00u,                 // $81A8 LDX #$00            writer3
+      0xBDu, 0x20u, 0x92u,          // $81AA LDA !$9220,X        w3
+      0x9Fu, 0x00u, 0x22u, 0x7Eu,   // $81AD STA $7E:2200,X
+      0xE8u,                        // $81B1 INX
+      0xE0u, 0x08u,                 // $81B2 CPX #$08
+      0xD0u, 0xF4u,                 // $81B4 BNE $81AA
+      0x60u,                        // $81B6 RTS
+  });
+  put(rom, 0x01C0u, {
+      0xA2u, 0x00u,                 // $81C0 LDX #$00            splitter
+      0xBDu, 0x00u, 0x93u,          // $81C2 LDA !$9300,X        sp1
+      0x9Fu, 0x00u, 0x23u, 0x7Eu,   // $81C5 STA $7E:2300,X
+      0xE8u,                        // $81C9 INX
+      0xE0u, 0x08u,                 // $81CA CPX #$08
+      0xD0u, 0xF4u,                 // $81CC BNE $81C2
+      0xCBu,                        // $81CE WAI                 the third interrupt arrives here
+      0xBDu, 0x00u, 0x93u,          // $81CF LDA !$9300,X        after_wai, sp2
+      0x9Fu, 0x00u, 0x23u, 0x7Eu,   // $81D2 STA $7E:2300,X
+      0xE8u,                        // $81D6 INX
+      0xE0u, 0x10u,                 // $81D7 CPX #$10
+      0xD0u, 0xF4u,                 // $81D9 BNE $81CF
+      0x60u,                        // $81DB RTS
+  });
+  put(rom, 0x01E8u, {
+      0xA2u, 0x00u,                 // $81E8 LDX #$00            helper
+      0xBDu, 0x80u, 0x93u,          // $81EA LDA !$9380,X        h1
+      0xE8u,                        // $81ED INX
+      0xE0u, 0x08u,                 // $81EE CPX #$08
+      0xD0u, 0xF8u,                 // $81F0 BNE $81EA
+      0x60u,                        // $81F2 RTS
+  });
+  put(rom, 0x0200u, {
+      0x8Du, 0x05u, 0x43u,          // $8200 STA !$4305          send: A: the count
+      0x8Eu, 0x02u, 0x43u,          // $8203 STX !$4302          X: the source's low byte
+      0x8Cu, 0x03u, 0x43u,          // $8206 STY !$4303          Y: its high byte
+      0xA9u, 0x01u,                 // $8209 LDA #$01
+      0x8Du, 0x00u, 0x43u,          // $820B STA !$4300          DMAP0: two registers, low then high
+      0xA9u, 0x18u,                 // $820E LDA #$18
+      0x8Du, 0x01u, 0x43u,          // $8210 STA !$4301          BBAD0: VMDATAL
+      0xA9u, 0x7Eu,                 // $8213 LDA #$7E
+      0x8Du, 0x04u, 0x43u,          // $8215 STA !$4304          A1B0
+      0xA9u, 0x00u,                 // $8218 LDA #$00
+      0x8Du, 0x06u, 0x43u,          // $821A STA !$4306          DAS0 high
+      0xA9u, 0x01u,                 // $821D LDA #$01
+      0x8Du, 0x0Bu, 0x42u,          // $821F STA !$420B          MDMAEN
+      0x60u,                        // $8222 RTS
+  });
+  put(rom, 0x0230u, {
+      0xC2u, 0x30u,                 // $8230 REP #$30            yield: A16, X16
+      0x3Bu,                        // $8232 TSC
+      0xAAu,                        // $8233 TAX                 this task's stack pointer
+      0xA5u, 0x14u,                 // $8234 LDA $14
+      0x1Bu,                        // $8236 TCS                 the other task's
+      0x86u, 0x14u,                 // $8237 STX $14
+      0xE2u, 0x30u,                 // $8239 SEP #$30
+      0x60u,                        // $823B RTS                 through the other task's return address
+  });
+  put(rom, 0x0240u, {
+      0x20u, 0x30u, 0x82u,          // $8240 JSR !$8230          work_a: task B runs until it yields
+      0x20u, 0x68u, 0x82u,          // $8243 JSR !$8268          in_a: $9410-$9417 -> $7E:2410
+      0x20u, 0x30u, 0x82u,          // $8246 JSR !$8230          task B finishes its stream and yields
+      0xA9u, 0x10u,                 // $8249 LDA #$10
+      0xA2u, 0x00u,                 // $824B LDX #$00
+      0xA0u, 0x24u,                 // $824D LDY #$24
+      0x20u, 0x00u, 0x82u,          // $824F JSR !$8200          $7E:2400, 16 -> VRAM
+      0xA9u, 0x08u,                 // $8252 LDA #$08
+      0xA2u, 0x10u,                 // $8254 LDX #$10
+      0xA0u, 0x24u,                 // $8256 LDY #$24
+      0x20u, 0x00u, 0x82u,          // $8258 JSR !$8200          $7E:2410, 8 -> VRAM
+      0x60u,                        // $825B RTS
+  });
+  put(rom, 0x0268u, {
+      0xA2u, 0x00u,                 // $8268 LDX #$00            reader_a
+      0xBDu, 0x10u, 0x94u,          // $826A LDA !$9410,X        ra1
+      0x9Fu, 0x10u, 0x24u, 0x7Eu,   // $826D STA $7E:2410,X
+      0xE8u,                        // $8271 INX
+      0xE0u, 0x08u,                 // $8272 CPX #$08
+      0xD0u, 0xF4u,                 // $8274 BNE $826A
+      0x60u,                        // $8276 RTS
+  });
+  put(rom, 0x0280u, {
+      0xA2u, 0x00u,                 // $8280 LDX #$00            decoder_b
+      0xBDu, 0x00u, 0x94u,          // $8282 LDA !$9400,X        db1
+      0x9Fu, 0x00u, 0x24u, 0x7Eu,   // $8285 STA $7E:2400,X
+      0xE8u,                        // $8289 INX
+      0xE0u, 0x08u,                 // $828A CPX #$08
+      0xD0u, 0xF4u,                 // $828C BNE $8282
+      0xDAu,                        // $828E PHX
+      0x20u, 0x30u, 0x82u,          // $828F JSR !$8230          task A runs; this invocation waits on its own stack
+      0xFAu,                        // $8292 PLX
+      0xBDu, 0x00u, 0x94u,          // $8293 LDA !$9400,X        resumed, db2
+      0x9Fu, 0x00u, 0x24u, 0x7Eu,   // $8296 STA $7E:2400,X
+      0xE8u,                        // $829A INX
+      0xE0u, 0x10u,                 // $829B CPX #$10
+      0xD0u, 0xF4u,                 // $829D BNE $8293
+      0x60u,                        // $829F RTS
+  });
+  put(rom, 0x0300u, {
+      0x4Cu, 0x20u, 0x83u,          // $8300 JMP !$8320          the native NMI vector
+  });
+  put(rom, 0x0320u, {
+      0xE2u, 0x30u,                 // $8320 SEP #$30            handler: A8, X8
+      0xA5u, 0x10u,                 // $8322 LDA $10
+      0xC9u, 0x02u,                 // $8324 CMP #$02
+      0xF0u, 0x16u,                 // $8326 BEQ $833E
+      0xC2u, 0x10u,                 // $8328 REP #$10
+      0xA2u, 0xFFu, 0x01u,          // $832A LDX #$01FF
+      0x9Au,                        // $832D TXS
+      0xE2u, 0x10u,                 // $832E SEP #$10            after_txs
+      0xE6u, 0x10u,                 // $8330 INC $10
+      0xA5u, 0x10u,                 // $8332 LDA $10
+      0xC9u, 0x01u,                 // $8334 CMP #$01
+      0xF0u, 0x03u,                 // $8336 BEQ $833B
+      0x4Cu, 0xA0u, 0x80u,          // $8338 JMP !$80A0
+      0x4Cu, 0x80u, 0x80u,          // $833B JMP !$8080          first
+      0xC2u, 0x20u,                 // $833E REP #$20            second
+      0x3Bu,                        // $8340 TSC
+      0x85u, 0x12u,                 // $8341 STA $12             the stack the interrupt was taken on
+      0xA9u, 0xFFu, 0x02u,          // $8343 LDA #$02FF
+      0x1Bu,                        // $8346 TCS
+      0xE2u, 0x20u,                 // $8347 SEP #$20
+      0xDAu,                        // $8349 PHX
+      0x20u, 0xE8u, 0x81u,          // $834A JSR !$81E8          reads $9380-$9387
+      0xFAu,                        // $834D PLX
+      0xE6u, 0x10u,                 // $834E INC $10
+      0xC2u, 0x20u,                 // $8350 REP #$20
+      0xA5u, 0x12u,                 // $8352 LDA $12
+      0x1Bu,                        // $8354 TCS                 back
+      0x40u,                        // $8355 RTI
+  });
+  put(rom, 0x0500u, {
+      0x20u, 0x80u, 0x82u,          // $8500 JSR !$8280          task_b: $9400-$940F -> $7E:2400, a yield in the middle
+      0x20u, 0x30u, 0x82u,          // $8503 JSR !$8230          task A runs on
+      0x80u, 0xFEu,                 // $8506 BRA $8506           tb_idle
+  });
+  put(rom, 0x1020u, {
+      0x20u, 0x21u, 0x22u, 0x23u, 0x24u, 0x25u, 0x26u, 0x27u,// $9020 data
+      0x28u, 0x29u, 0x2Au, 0x2Bu, 0x2Cu, 0x2Du, 0x2Eu, 0x2Fu,// $9028 data
+  });
+  put(rom, 0x1108u, {
+      0x08u, 0x09u, 0x0Au, 0x0Bu, 0x0Cu, 0x0Du, 0x0Eu, 0x0Fu,// $9108 data
+      0x10u, 0x11u, 0x12u, 0x13u, 0x14u, 0x15u, 0x16u, 0x17u,// $9110 data
+      0x18u, 0x19u, 0x1Au, 0x1Bu, 0x1Cu, 0x1Du, 0x1Eu, 0x1Fu,// $9118 data
+  });
+  put(rom, 0x1220u, {
+      0xA0u, 0xA1u, 0xA2u, 0xA3u, 0xA4u, 0xA5u, 0xA6u, 0xA7u,// $9220 data
+      0xA8u, 0xA9u, 0xAAu, 0xABu, 0xACu, 0xADu, 0xAEu, 0xAFu,// $9228 data
+  });
+  put(rom, 0x1300u, {
+      0x30u, 0x31u, 0x32u, 0x33u, 0x34u, 0x35u, 0x36u, 0x37u,// $9300 data
+      0x38u, 0x39u, 0x3Au, 0x3Bu, 0x3Cu, 0x3Du, 0x3Eu, 0x3Fu,// $9308 data
+  });
+  put(rom, 0x1380u, {
+      0x80u, 0x81u, 0x82u, 0x83u, 0x84u, 0x85u, 0x86u, 0x87u,// $9380 data
+  });
+  put(rom, 0x1400u, {
+      0x40u, 0x41u, 0x42u, 0x43u, 0x44u, 0x45u, 0x46u, 0x47u,// $9400 data
+      0x48u, 0x49u, 0x4Au, 0x4Bu, 0x4Cu, 0x4Du, 0x4Eu, 0x4Fu,// $9408 data
+      0x50u, 0x51u, 0x52u, 0x53u, 0x54u, 0x55u, 0x56u, 0x57u,// $9410 data
+  });
+  return rom;
+}
+
+// The machine stepped as `observeRun` steps it, beside a lockstep and a shadow
+// of the test's own, and stopped at a boundary to read the shadow there.
+struct Following {
+  std::vector<std::uint8_t> rom;
+  CartridgeBoard board;
+  Snes machine;
+  ir::Provenance shadow;
+  detail::Recorder recorder;
+  detail::Lockstep lockstep;
+  std::vector<std::string> notes;
+  std::uint64_t spent = 0;
+
+  explicit Following(std::vector<std::uint8_t> image)
+      : rom(std::move(image)),
+        board(cartridgeBoard(rom)),
+        machine{SnesConfig{.rom = rom}},
+        shadow{board, rom.size(), 64},
+        recorder{detail::MachineView{machine}, shadow},
+        lockstep{board, rom.size(), machine.state().cpu, shadow} {
+    shadow.carries = &recorder;
+    machine.setObserver(&recorder);
+  }
+  Following(const Following&) = delete;
+  Following& operator=(const Following&) = delete;
+  ~Following() {
+    machine.setObserver(nullptr);
+    shadow.carries = nullptr;
+  }
+
+  // Steps until the CPU arrives at `pc` in bank zero for the `nth` time, within
+  // twelve frames; says whether it did.
+  bool to(std::uint16_t pc, unsigned nth = 1) {
+    unsigned arrivals = 0;
+    while (spent < 12u * kFrame) {
+      const SnesState& before = machine.state();
+      const Cpu65816State cpuBefore = before.cpu;
+      const std::uint16_t lineBefore = before.vpos;
+      recorder.stepBegan((static_cast<Address>(cpuBefore.pbr) << 16) | cpuBefore.pc);
+      spent += machine.step();
+      if (machine.state().vpos < lineBefore) recorder.frameBegan();
+      const Cpu65816State& after = machine.state().cpu;
+      lockstep.step(cpuBefore, after, recorder.cpu, notes);
+      const bool arrived = after.pbr == 0 && after.pc == pc && (cpuBefore.pbr != 0 || cpuBefore.pc != pc);
+      if (arrived && ++arrivals == nth) return true;
+    }
+    return false;
+  }
+
+  [[nodiscard]] std::uint16_t stack() const { return machine.state().cpu.s; }
+};
+
+// One step through a lockstep built by hand: the shadow holds one invocation,
+// marked by a call told from `markBefore` to `markAfter`; the CPU fetched
+// `fetches` at $00:8000 and went from `before` to `after`. Answers the
+// shadow's depth after the step and the notes the step made.
+std::pair<std::size_t, std::vector<std::string>> stepAt(const std::vector<std::uint8_t>& fetches, Cpu65816State before,
+                                                        Cpu65816State after, std::uint16_t markBefore,
+                                                        std::uint16_t markAfter, bool markPage) {
+  const std::vector<std::uint8_t> rom = loRomImage(1);
+  const CartridgeBoard board = cartridgeBoard(rom);
+  ir::Provenance shadow{board, rom.size(), 64};
+  shadow.called(markBefore, markAfter, markPage);
+  before.pc = 0x8000u;
+  after.pc = static_cast<std::uint16_t>(0x8000u + fetches.size());
+  detail::Lockstep lockstep{board, rom.size(), before, shadow};
+  ir::StepObserver observed;
+  observed.cpuRan = true;
+  for (std::size_t i = 0; i < fetches.size(); ++i) {
+    BusAccess fetch;
+    fetch.address = 0x008000u + static_cast<std::uint32_t>(i);
+    fetch.value = fetches[i];
+    fetch.kind = i == 0 ? CycleKind::OpcodeFetch : CycleKind::OperandFetch;
+    observed.fetches.push_back(fetch);
+  }
+  std::vector<std::string> notes;
+  lockstep.step(before, after, observed, notes);
+  return {shadow.depth(), notes};
+}
+
+// The same in native mode, A8, X8, with X = $01FF: from S = $01FD to
+// `stackAfter`, the invocation marked at $01FD.
+std::pair<std::size_t, std::vector<std::string>> oneStep(const std::vector<std::uint8_t>& fetches,
+                                                         std::uint16_t stackAfter) {
+  Cpu65816State before;
+  before.s = 0x01FDu;
+  before.x = 0x01FFu;
+  before.p = 0x30u;
+  Cpu65816State after = before;
+  after.s = stackAfter;
+  return stepAt(fetches, before, after, 0x01FFu, 0x01FDu, false);
+}
+
+// The one staged extent at `memory`, or nothing.
+const StagedRange* stagedAt(const std::vector<StagedRange>& staged, Address memory) {
+  for (const StagedRange& s : staged) {
+    if (s.memory == memory) return &s;
+  }
+  return nullptr;
+}
+
+}  // namespace
+
+TEST(RomInvocations, ACallInsidePageOneWrapsAndItsReturnEndsIt) {
+  Following f(stackPlayImage());
+  const std::uint32_t root = f.shadow.running();
+  ASSERT_TRUE(f.to(0x8100u));  // wrapped, called at S = $0100
+  EXPECT_EQ(f.stack(), 0x01FEu);
+  EXPECT_EQ(f.shadow.depth(), 2u);
+  EXPECT_NE(f.shadow.running(), root);
+  ASSERT_TRUE(f.to(0x8006u));  // after its RTS, which pulled $01FF and $0100
+  EXPECT_EQ(f.stack(), 0x0100u);
+  EXPECT_EQ(f.shadow.depth(), 1u);
+  EXPECT_EQ(f.shadow.running(), root);
+}
+
+TEST(RomInvocations, APulledReturnAddressEndsTheRoutineThatPulledIt) {
+  Following f(stackPlayImage());
+  const std::uint32_t root = f.shadow.running();
+  ASSERT_TRUE(f.to(0x8120u));  // caller
+  const std::uint32_t caller = f.shadow.running();
+  ASSERT_TRUE(f.to(0x8128u));  // dispatch
+  EXPECT_EQ(f.stack(), 0x01FBu);
+  EXPECT_EQ(f.shadow.depth(), 3u);
+  const std::uint32_t dispatch = f.shadow.running();
+  ASSERT_TRUE(f.to(0x8129u));  // one byte of its return address pulled
+  EXPECT_EQ(f.stack(), 0x01FCu);
+  EXPECT_EQ(f.shadow.depth(), 2u);
+  EXPECT_FALSE(f.shadow.live(dispatch));
+  EXPECT_EQ(f.shadow.running(), caller);
+  ASSERT_TRUE(f.to(0x8130u));  // target, reached by a jump
+  EXPECT_EQ(f.stack(), 0x01FDu);
+  EXPECT_EQ(f.shadow.depth(), 2u);
+  EXPECT_EQ(f.shadow.running(), caller);
+  ASSERT_TRUE(f.to(0x801Au));  // target's RTS returned through caller's address
+  EXPECT_EQ(f.stack(), 0x01FFu);
+  EXPECT_EQ(f.shadow.depth(), 1u);
+  EXPECT_EQ(f.shadow.running(), root);
+}
+
+TEST(RomInvocations, AReturnToAPushedAddressIsAJumpInsideTheRoutine) {
+  Following f(stackPlayImage());
+  ASSERT_TRUE(f.to(0x8170u));  // jumper
+  const std::uint32_t jumper = f.shadow.running();
+  ASSERT_TRUE(f.to(0x8174u));  // mid, after PEA / RTS
+  EXPECT_EQ(f.stack(), 0x01FDu);
+  EXPECT_EQ(f.shadow.depth(), 2u);
+  EXPECT_EQ(f.shadow.running(), jumper);
+}
+
+TEST(RomInvocations, AHandlerThatTakesTheStackBackRunsOnAsItsOwnInvocation) {
+  Following f(stackPlayImage());
+  ASSERT_TRUE(f.to(0x8300u));  // the first interrupt taken
+  const std::uint32_t first = f.shadow.running();
+  ASSERT_TRUE(f.to(0x832Eu));  // after its TXS to $01FF
+  EXPECT_EQ(f.stack(), 0x01FFu);
+  EXPECT_EQ(f.shadow.depth(), 3u);
+  EXPECT_EQ(f.shadow.running(), first);
+  ASSERT_TRUE(f.to(0x8080u));  // main_b, jumped to
+  EXPECT_EQ(f.stack(), 0x01FFu);
+  EXPECT_EQ(f.shadow.depth(), 3u);
+  EXPECT_EQ(f.shadow.running(), first);
+}
+
+TEST(RomInvocations, TheSecondInterruptsPushesEndTheFirst) {
+  Following f(stackPlayImage());
+  ASSERT_TRUE(f.to(0x8300u));
+  const std::uint32_t first = f.shadow.running();
+  ASSERT_TRUE(f.to(0x8300u));  // the second interrupt taken
+  const std::uint32_t second = f.shadow.running();
+  EXPECT_FALSE(f.shadow.live(first));
+  ASSERT_TRUE(f.to(0x832Eu));
+  EXPECT_EQ(f.stack(), 0x01FFu);
+  EXPECT_EQ(f.shadow.depth(), 3u);
+  EXPECT_EQ(f.shadow.running(), second);
+  ASSERT_TRUE(f.to(0x80A0u));  // main_c
+  EXPECT_EQ(f.stack(), 0x01FFu);
+  EXPECT_EQ(f.shadow.depth(), 3u);
+  EXPECT_EQ(f.shadow.running(), second);
+}
+
+TEST(RomInvocations, AHelperOnTheHandlersStackIsNotWithinTheRoutineInterrupted) {
+  Following f(stackPlayImage());
+  ASSERT_TRUE(f.to(0x81C0u));  // splitter
+  const std::uint32_t splitter = f.shadow.running();
+  ASSERT_TRUE(f.to(0x81E8u));  // helper, on the handler's stack
+  EXPECT_EQ(f.stack(), 0x02FCu);
+  EXPECT_EQ(f.shadow.depth(), 4u);
+  EXPECT_TRUE(f.shadow.live(splitter));
+  EXPECT_NE(f.shadow.running(), splitter);
+  EXPECT_FALSE(f.shadow.within(splitter));
+}
+
+TEST(RomInvocations, AHandlersReturnLeavesTheSameInvocationRunning) {
+  Following f(stackPlayImage());
+  const std::uint32_t root = f.shadow.running();
+  ASSERT_TRUE(f.to(0x81C0u));
+  const std::uint32_t splitter = f.shadow.running();
+  ASSERT_TRUE(f.to(0x8300u));  // the third interrupt, taken once the WAI ends
+  ASSERT_TRUE(f.to(0x81CFu));  // the handler's RTI
+  EXPECT_EQ(f.stack(), 0x01FDu);
+  EXPECT_EQ(f.shadow.depth(), 2u);
+  EXPECT_EQ(f.shadow.running(), splitter);
+  ASSERT_TRUE(f.to(0x80ACu));  // after splitter
+  EXPECT_EQ(f.stack(), 0x01FFu);
+  EXPECT_EQ(f.shadow.depth(), 1u);
+  EXPECT_EQ(f.shadow.running(), root);
+}
+
+TEST(RomInvocations, ATasksFirstRunIsTheYieldThatSwitchedToIt) {
+  Following f(stackPlayImage());
+  ASSERT_TRUE(f.to(0x8230u));  // work_a's first yield
+  const std::uint32_t yield = f.shadow.running();
+  ASSERT_TRUE(f.to(0x8500u));  // task B, entered by that yield's RTS on task B's stack
+  EXPECT_EQ(f.stack(), 0x03FFu);
+  EXPECT_EQ(f.shadow.depth(), 3u);
+  EXPECT_EQ(f.shadow.running(), yield);
+  ASSERT_TRUE(f.to(0x8282u));  // decoder_b
+  EXPECT_EQ(f.stack(), 0x03FDu);
+  EXPECT_EQ(f.shadow.depth(), 4u);
+  EXPECT_NE(f.shadow.running(), yield);
+}
+
+TEST(RomInvocations, ATaskResumedIsTheSameInvocationItLeft) {
+  Following f(stackPlayImage());
+  ASSERT_TRUE(f.to(0x8240u));  // work_a
+  const std::uint32_t workA = f.shadow.running();
+  ASSERT_TRUE(f.to(0x8280u));  // decoder_b
+  const std::uint32_t decoderB = f.shadow.running();
+  ASSERT_TRUE(f.to(0x8243u));  // work_a after its first yield
+  EXPECT_EQ(f.stack(), 0x01FDu);
+  EXPECT_EQ(f.shadow.depth(), 4u);
+  EXPECT_EQ(f.shadow.running(), workA);
+  EXPECT_TRUE(f.shadow.live(decoderB));
+  ASSERT_TRUE(f.to(0x8268u));  // reader_a
+  EXPECT_EQ(f.stack(), 0x01FBu);
+  EXPECT_EQ(f.shadow.depth(), 5u);
+  ASSERT_TRUE(f.to(0x8293u));  // decoder_b resumed
+  EXPECT_EQ(f.stack(), 0x03FDu);
+  EXPECT_EQ(f.shadow.depth(), 4u);
+  EXPECT_EQ(f.shadow.running(), decoderB);
+}
+
+TEST(RomInvocations, ATasksChainIsTheRootsOnceItsFirstYieldIsReturnedThrough) {
+  Following f(stackPlayImage());
+  const std::uint32_t root = f.shadow.running();
+  ASSERT_TRUE(f.to(0x8240u));
+  const std::uint32_t workA = f.shadow.running();
+  ASSERT_TRUE(f.to(0x8503u));  // task_b after decoder_b
+  EXPECT_EQ(f.stack(), 0x03FFu);
+  EXPECT_EQ(f.shadow.depth(), 3u);
+  EXPECT_EQ(f.shadow.running(), root);
+  ASSERT_TRUE(f.to(0x8249u));  // work_a after its second yield
+  EXPECT_EQ(f.stack(), 0x01FDu);
+  EXPECT_EQ(f.shadow.depth(), 3u);
+  EXPECT_EQ(f.shadow.running(), workA);
+}
+
+TEST(RomInvocations, AYieldSetAsideStaysLiveAtTheEnd) {
+  Following f(stackPlayImage());
+  const std::uint32_t root = f.shadow.running();
+  ASSERT_TRUE(f.to(0x80CFu));  // idle
+  EXPECT_EQ(f.stack(), 0x01FFu);
+  EXPECT_EQ(f.shadow.depth(), 2u);
+  EXPECT_EQ(f.shadow.running(), root);
+}
+
+// A `TXS` that takes the pointer two bytes up, past the mark, is a transfer and
+// is not told; a `PLA` and `PLX` that do the same are pulls, and end it.
+TEST(RomInvocations, TheLockstepTellsAPullAndNotATransfer) {
+  EXPECT_EQ(oneStep({0x9Au}, 0x01FFu).first, 2u);  // TXS
+  EXPECT_EQ(oneStep({0x68u}, 0x01FEu).first, 1u);  // PLA
+  EXPECT_EQ(oneStep({0xFAu}, 0x01FEu).first, 1u);  // PLX
+}
+
+// A step whose fetched bytes do not decode as one instruction of that length
+// is not checked, and how it moved the pointer is told all the same.
+TEST(RomInvocations, AStepThatDoesNotDecodeStillTellsThePointersMotion) {
+  const auto [depth, notes] = oneStep({0xEAu, 0xEAu}, 0x01FFu);  // a NOP fetched as two bytes
+  ASSERT_EQ(notes.size(), 1u);
+  EXPECT_NE(notes.front().find("do not decode as one instruction"), std::string::npos) << notes.front();
+  EXPECT_EQ(depth, 1u);
+  EXPECT_EQ(oneStep({0xEAu, 0xEAu}, 0x01FDu).first, 2u) << "a step that left the pointer alone";
+}
+
+// The pointer wraps inside page one only for a step in emulation mode before
+// and after it: a step that leaves emulation mode moves it around the bank,
+// where $0100 to $01FF is no push.
+TEST(RomInvocations, AStepThatLeavesEmulationModeMovesThePointerAroundTheBank) {
+  Cpu65816State before;
+  before.e = true;
+  before.s = 0x0100u;
+  before.p = 0x30u;
+  Cpu65816State after = before;
+  after.e = false;
+  after.s = 0x01FFu;
+  // Undecoded bytes, so the motion is told whatever the instruction.
+  EXPECT_EQ(stepAt({0xEAu, 0xEAu}, before, after, 0x0101u, 0x01FFu, true).first, 2u);
+  after.e = true;
+  EXPECT_EQ(stepAt({0xEAu, 0xEAu}, before, after, 0x0101u, 0x01FFu, true).first, 1u) << "inside page one, a push";
+}
+
+TEST(RomInvocations, TheStackPlayCartridgeRecordsNoDivergence) {
+  const RunObservation run = observe(stackPlayImage(), 12u * kFrame);
+  EXPECT_EQ(run.divergences, 0u);
+  EXPECT_EQ(run.interrupts, 3u);
+}
+
+TEST(RomInvocations, TheStackPlayCartridgesSourcesAreTheRules) {
+  const RunObservation run = observe(stackPlayImage(), 12u * kFrame);
+  const std::vector<std::tuple<Address, std::uint32_t, ir::OriginInterval>> expected = {
+      // writer1's run and reader1's, one run in the root once both returned
+      {0x7E2000u, 8u, {0x1020u, 0x102Fu}},
+      // jumper's own run: its `PEA`/`RTS` ended nothing, so reader2's runs on
+      // either side stay the root's
+      {0x7E2100u, 8u, {0x1110u, 0x1117u}},
+      // writer3's run and reader3's, one run in the root once the first
+      // handler's invocation was pushed past
+      {0x7E2200u, 8u, {0x1220u, 0x122Fu}},
+      // splitter, one invocation across the third interrupt
+      {0x7E2300u, 16u, {0x1300u, 0x130Fu}},
+      // decoder_b, one invocation across its yield
+      {0x7E2400u, 16u, {0x1400u, 0x140Fu}},
+      // reader_a's own run
+      {0x7E2410u, 8u, {0x1410u, 0x1417u}},
+  };
+  for (const auto& [memory, bytes, source] : expected) {
+    const StagedRange* staged = stagedAt(run.staged, memory);
+    ASSERT_NE(staged, nullptr) << formatAddress(memory, 24);
+    EXPECT_EQ(staged->bytes, bytes) << formatAddress(memory, 24);
+    EXPECT_EQ(staged->origin.imageBytes(), bytes) << formatAddress(memory, 24);
+    ASSERT_FALSE(staged->writers.empty()) << formatAddress(memory, 24);
+    for (const StagedWriter& writer : staged->writers) {
+      EXPECT_EQ(writer.sources, (std::vector<ir::OriginInterval>{source})) << formatAddress(memory, 24);
+    }
+  }
+}
+
+
+namespace {
+
+// A shadow that writes down every call it is told, in order.
+struct CallLog final : ir::Shadow {
+  std::vector<std::string> calls;
+  static std::string place(ir::Place p) { return std::to_string(static_cast<int>(p)); }
+  void copy(ir::Place dst, unsigned bits, ir::Place a) override {
+    calls.push_back("copy " + place(dst) + " " + std::to_string(bits) + " " + place(a));
+  }
+  void combine(ir::Place dst, unsigned bits, ir::Place a, ir::Place b, ir::Place c) override {
+    calls.push_back("combine " + place(dst) + " " + std::to_string(bits) + " " + place(a) + " " + place(b) + " " +
+                    place(c));
+  }
+  void load(ir::Place dst, unsigned bits, unsigned byte, Address address) override {
+    calls.push_back("load " + place(dst) + " " + std::to_string(bits) + " " + std::to_string(byte) + " " +
+                    std::to_string(address));
+  }
+  void store(Address address, ir::Place source, unsigned byte) override {
+    calls.push_back("store " + std::to_string(address) + " " + place(source) + " " + std::to_string(byte));
+  }
+  void exchange() override { calls.push_back("exchange"); }
+};
+
+// The five calls, made on `shadow`.
+void fiveCalls(ir::Shadow& shadow) {
+  shadow.copy(ir::Place::A, 16, ir::Place::X);
+  shadow.combine(ir::Place::Y, 8, ir::Place::A, ir::Place::D, ir::Place::DBR);
+  shadow.load(ir::Place::X, 16, 1, 0x7E1234u);
+  shadow.store(0x002118u, ir::Place::A, 0);
+  shadow.exchange();
+}
+
+// Every step of a run: the file before and after it and what the CPU did.
+struct StepLog final : BusObserver, InstructionObserver {
+  struct Step {
+    Cpu65816State before;
+    Cpu65816State after;
+    ir::StepObserver observed;
+  };
+  ir::StepObserver current;
+  std::vector<Step> steps;
+  void access(const BusAccess& a) override { current.access(a); }
+  void internal(std::uint32_t address, std::optional<CycleKind> kind) override { current.internal(address, kind); }
+  void instruction(const Cpu65816State& before, const Cpu65816State& after, std::uint32_t) override {
+    steps.push_back(Step{.before = before, .after = after, .observed = current});
+    current.clear();
+  }
+};
+
+void expectSameCheck(const detail::Checked& a, const detail::Checked& b, const std::string& what) {
+  EXPECT_EQ(a.kind, b.kind) << what;
+  EXPECT_EQ(a.nmi, b.nmi) << what;
+  EXPECT_EQ(a.site, b.site) << what;
+  EXPECT_EQ(a.rawSite, b.rawSite) << what;
+  EXPECT_EQ(a.modeBits, b.modeBits) << what;
+  EXPECT_EQ(a.bytes, b.bytes) << what;
+  EXPECT_EQ(a.length, b.length) << what;
+  EXPECT_EQ(a.flow, b.flow) << what;
+  EXPECT_EQ(a.addressing, b.addressing) << what;
+  EXPECT_EQ(a.target, b.target) << what;
+  EXPECT_EQ(a.loadsStackPointer, b.loadsStackPointer) << what;
+  EXPECT_EQ(a.brkOrCop, b.brkOrCop) << what;
+  EXPECT_EQ(a.mnemonic, b.mnemonic) << what;
+  EXPECT_EQ(a.divergence.has_value(), b.divergence.has_value()) << what;
+}
+
+}  // namespace
+
+TEST(RomObservedRun, TheTapePlaysEveryCallInOrder) {
+  CallLog direct;
+  fiveCalls(direct);
+  ir::Tape tape;
+  fiveCalls(tape);
+  ASSERT_EQ(tape.entries.size(), 5u);
+
+  CallLog some;
+  tape.play(some, 1, 3);
+  EXPECT_EQ(some.calls, std::vector<std::string>(direct.calls.begin() + 1, direct.calls.begin() + 4));
+  EXPECT_EQ(tape.entries.size(), 5u) << "a range played is kept";
+
+  CallLog all;
+  tape.play(all);
+  EXPECT_EQ(all.calls, direct.calls);
+  EXPECT_TRUE(tape.entries.empty()) << "the whole tape played is cleared";
+}
+
+TEST(RomObservedRun, ACheckBegunAtAnyBoundaryIsTheCheckFromPowerOn) {
+  // The mixed cartridge runs a spread of the effect layer's constructs and
+  // takes three vertical-blank interrupts, so the boundaries below fall on
+  // instructions and interrupts alike.
+  const std::vector<std::uint8_t> rom = mixedImage();
+  const CartridgeBoard board = cartridgeBoard(rom);
+  Snes machine{SnesConfig{.rom = rom}};
+  StepLog log;
+  machine.setObserver(&log);
+  machine.setInstructionObserver(&log);
+  std::uint64_t spent = 0;
+  while (spent < 5u * kFrame) spent += machine.step();
+  machine.setObserver(nullptr);
+  machine.setInstructionObserver(nullptr);
+  const std::vector<StepLog::Step>& steps = log.steps;
+  ASSERT_GT(steps.size(), 1000u);
+
+  detail::StepCheck whole{board, rom.size(), steps.front().before, nullptr};
+  std::vector<detail::Checked> fromPowerOn;
+  std::vector<ir::Registers> registers;
+  std::set<detail::Checked::Kind> kinds;
+  for (std::size_t i = 0; i < steps.size(); ++i) {
+    fromPowerOn.push_back(whole.step(i, steps[i].before, steps[i].after, steps[i].observed));
+    registers.push_back(whole.interpreter.registers);
+    kinds.insert(fromPowerOn.back().kind);
+    EXPECT_FALSE(fromPowerOn.back().divergence.has_value()) << "step " << i;
+  }
+  EXPECT_TRUE(kinds.count(detail::Checked::Kind::Instruction) != 0);
+  EXPECT_TRUE(kinds.count(detail::Checked::Kind::Interrupt) != 0) << "an NMI is among the steps";
+
+  for (std::size_t n = 1; n <= 10; ++n) {
+    const std::size_t at = steps.size() * n / 11u;
+    detail::StepCheck begun{board, rom.size(), steps[at].before, nullptr};
+    for (std::size_t i = at; i < steps.size(); ++i) {
+      const detail::Checked c = begun.step(i, steps[i].before, steps[i].after, steps[i].observed);
+      const std::string what = "begun at " + std::to_string(at) + ", step " + std::to_string(i);
+      expectSameCheck(c, fromPowerOn[i], what);
+      ASSERT_EQ(begun.interpreter.registers, registers[i]) << what;
+    }
+  }
+}
+
+
+namespace {
+
+// Every sound-CPU step of a run, checked as it comes by a check of the test's own.
+struct SoundSteps final : ApuObserver {
+  detail::Spc700Check check;
+  explicit SoundSteps(const Snes& machine) : check(detail::MachineView{machine}, machine.state().apu.cpu) {}
+  void access(std::uint16_t address, std::uint8_t value, bool write) override { check.access(address, value, write); }
+  void instruction(const Spc700State& before, const Spc700State& after, std::uint32_t cycles) override {
+    static_cast<void>(check.step(before, after, cycles));
+  }
+};
+
+}  // namespace
+
+TEST(RomObservedRun, TheNodeCountsAreEveryNodeEitherCheckLifted) {
+  // The drawing cartridge uploads a sound program and runs it, so both CPUs
+  // lift nodes. The same play as observeRun's with no script, every step
+  // checked here by checks of the test's own, counts the distinct nodes the
+  // run reports.
+  const std::vector<std::uint8_t> rom = examples::drawingImage();
+  constexpr std::uint64_t kBudget = 6u * kFrame;
+  std::vector<std::string> notes;
+  const RunObservation o = observeRun(rom, kBudget, InputScript{}, notes);
+
+  const CartridgeBoard board = cartridgeBoard(rom);
+  Snes machine{SnesConfig{.rom = rom}};
+  StepLog log;
+  SoundSteps sound{machine};
+  machine.setObserver(&log);
+  machine.setInstructionObserver(&log);
+  machine.setApuObserver(&sound);
+  std::uint64_t spent = 0;
+  while (spent < kBudget) spent += machine.step();
+  machine.setObserver(nullptr);
+  machine.setInstructionObserver(nullptr);
+  machine.setApuObserver(nullptr);
+  ASSERT_FALSE(log.steps.empty());
+  detail::StepCheck cpu{board, rom.size(), log.steps.front().before, nullptr};
+  for (std::size_t i = 0; i < log.steps.size(); ++i) {
+    static_cast<void>(cpu.step(i, log.steps[i].before, log.steps[i].after, log.steps[i].observed));
+  }
+  ASSERT_GT(cpu.nodes.size(), 0u);
+  ASSERT_GT(sound.check.nodes.size(), 0u);
+  EXPECT_EQ(o.nodes, cpu.nodes.size());
+  EXPECT_EQ(o.spc700Nodes, sound.check.nodes.size());
+}
+
+TEST(RomObservedRun, AStepThatDoesNotDecodeLeavesTheCheckOnTheMachinesFile) {
+  // `LDA #imm` under an eight-bit accumulator is two bytes; three fetched are no
+  // one instruction of that length, so nothing is checked and the check takes
+  // the file the machine reported after the step.
+  const std::vector<std::uint8_t> rom = examples::threeBankImage();
+  const CartridgeBoard board = cartridgeBoard(rom);
+  Cpu65816State before;
+  before.pc = 0x8000u;
+  before.e = true;
+  before.p = 0x34u;
+  before.run = CpuRunState::Running;
+  Cpu65816State after = before;
+  after.pc = 0x8003u;
+  after.a = 0x1234u;
+  after.x = 0x0056u;
+  ir::StepObserver observed;
+  observed.access(BusAccess{.address = 0x008000u,
+                            .value = 0xA9u,
+                            .write = false,
+                            .kind = CycleKind::OpcodeFetch,
+                            .source = AccessSource::Cpu,
+                            .channel = 0,
+                            .table = false,
+                            .pastTableEnd = false,
+                            .landed = std::nullopt});
+  for (const std::uint32_t at : {0x008001u, 0x008002u}) {
+    observed.access(BusAccess{.address = at,
+                              .value = 0x12u,
+                              .write = false,
+                              .kind = CycleKind::OperandFetch,
+                              .source = AccessSource::Cpu,
+                              .channel = 0,
+                              .table = false,
+                              .pastTableEnd = false,
+                              .landed = std::nullopt});
+  }
+  detail::StepCheck check{board, rom.size(), before, nullptr};
+  const detail::Checked c = check.step(0, before, after, observed);
+  EXPECT_EQ(c.kind, detail::Checked::Kind::Undecoded);
+  EXPECT_FALSE(c.divergence.has_value());
+  EXPECT_TRUE(check.nodes.empty()) << "nothing lifted";
+  EXPECT_EQ(check.interpreter.registers, ir::registersOf(after));
+}
+
+TEST(RomObservedRun, ASoundStepThatDidNotFetchItsDecodedBytesIsNotedOnceAndNotChecked) {
+  // The bytes at $0300 decode as `NOP` at the boundary; the step's fetch there
+  // reads $BC. The step is not checked, the interpreter takes the file after,
+  // and the note is made once however often the site does it.
+  const auto state = std::make_unique<SnesState>();
+  state->apu.cpu.pc = 0x0300u;
+  state->apu.cpu.run = RunState::Running;
+  detail::ApuWindow window;
+  window.pc[0] = 0x0300u;
+  window.pc[1] = 0x0301u;
+  detail::AudioLockstep audio{detail::MachineView{*state, window}};
+  Spc700State before = state->apu.cpu;
+  Spc700State after = before;
+  after.pc = 0x0301u;
+  after.a = 0x77u;
+  for (int twice = 0; twice < 2; ++twice) {
+    audio.access(0x0300u, 0xBCu, false);
+    audio.instruction(before, after, 2u);
+    EXPECT_EQ(audio.check.interpreter.registers, ir::registersOf(after));
+  }
+  EXPECT_EQ(audio.instructions, 0u);
+  EXPECT_EQ(audio.notes, (std::vector<std::string>{
+                             "run: the sound CPU's step at $0300 did not fetch the instruction decoded there; the "
+                             "step is not checked"}));
 }
 
 }  // namespace snaggletooth::disasm

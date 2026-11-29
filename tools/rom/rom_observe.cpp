@@ -4,6 +4,7 @@
 #include <array>
 #include <cstdio>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -18,288 +19,6 @@ namespace snaggletooth::disasm {
 namespace {
 
 using namespace detail;
-
-std::optional<std::uint16_t> readWord(const CartridgeBoard& board, std::span<const std::uint8_t> rom,
-                                      const SnesState& state, Address address) {
-  const std::optional<std::uint8_t> low = readByte(board, rom, state, address);
-  const std::optional<std::uint8_t> high = readByte(board, rom, state, address + 1u);
-  if (!low || !high) return std::nullopt;
-  return static_cast<std::uint16_t>(*low | (*high << 8));
-}
-
-// Where the instruction at the CPU's position is about to go, when it is one of
-// the four forms whose pointer the bytes do not name — read the way the CPU is
-// about to read it. Nothing for any other instruction; nothing, with `unreadable`
-// set, when the pointer lies where the run cannot see.
-struct Pending {
-  Address target = 0;
-  bool call = false;
-};
-
-std::optional<Pending> pendingTarget(const CartridgeBoard& board, std::span<const std::uint8_t> rom,
-                                     const SnesState& state, bool& unreadable) {
-  const Cpu65816State& cpu = state.cpu;
-  const Address site = (static_cast<Address>(cpu.pbr) << 16) | cpu.pc;
-  const std::optional<std::uint8_t> opcode = readByte(board, rom, state, site);
-  if (!opcode) return std::nullopt;
-  const Cpu65816Opcode& info = cpu65816Opcodes()[*opcode];
-  const bool indirect = info.mode == Cpu65816Addressing::AbsoluteIndirect ||
-                        info.mode == Cpu65816Addressing::AbsoluteIndirectLong ||
-                        info.mode == Cpu65816Addressing::AbsoluteIndexedIndirect;
-  if (!indirect || (info.flow != Flow::Jump && info.flow != Flow::Call)) return std::nullopt;
-
-  // The operand follows the opcode within the program bank.
-  const Address operandAt = (site & 0xFF0000u) | ((cpu.pc + 1u) & 0xFFFFu);
-  const std::optional<std::uint16_t> operand = readWord(board, rom, state, operandAt);
-  if (!operand) {
-    unreadable = true;
-    return std::nullopt;
-  }
-
-  const Address programBank = site & 0xFF0000u;
-  std::optional<Address> target;
-  switch (info.mode) {
-    // `(!abs)`: a two-byte pointer in bank zero; the program bank is unchanged.
-    case Cpu65816Addressing::AbsoluteIndirect:
-      if (const std::optional<std::uint16_t> ptr = readWord(board, rom, state, *operand)) {
-        target = programBank | *ptr;
-      }
-      break;
-    // `[!abs]`: a three-byte pointer in bank zero; the third byte is the bank.
-    case Cpu65816Addressing::AbsoluteIndirectLong: {
-      const std::optional<std::uint16_t> low = readWord(board, rom, state, *operand);
-      const std::optional<std::uint8_t> bank = readByte(board, rom, state, *operand + 2u);
-      if (low && bank) target = (static_cast<Address>(*bank) << 16) | *low;
-      break;
-    }
-    // `(!abs,X)`: the operand plus X addresses a two-byte pointer in the program
-    // bank, wrapping within it; the program bank is unchanged.
-    case Cpu65816Addressing::AbsoluteIndexedIndirect: {
-      const Address pointerAt = programBank | ((*operand + cpu.x) & 0xFFFFu);
-      if (const std::optional<std::uint16_t> ptr = readWord(board, rom, state, pointerAt)) {
-        target = programBank | *ptr;
-      }
-      break;
-    }
-    default:
-      break;
-  }
-  if (!target) {
-    unreadable = true;
-    return std::nullopt;
-  }
-  return Pending{.target = *target, .call = info.flow == Flow::Call};
-}
-
-// The cap on an origin's intervals, above which it is widened to its hull:
-// set by exactness — raised until no staged range on a real cartridge is
-// approximate — and never by cost.
-constexpr std::size_t kOriginCap = 64;
-
-// The sound interpreter run beside the audio machine over the whole run. At
-// every boundary the machine reports, the instruction about to run is decoded
-// from the bytes at the program counter as the machine holds them then — the
-// image mapped over the boot-ROM window included — lifted, and held until the
-// boundary after says what the machine did: the accesses between, with the
-// instruction's own fetches set apart, the registers after and the cycles.
-// The fetched bytes are held to the decoded ones too, so an instruction whose
-// bytes changed between the boundary and its fetch is noted rather than
-// checked against the wrong node.
-//
-// The same accesses keep a copy of the DSP's register file: a write to `$F2`
-// selects a register and a write to `$F3` sets it, and a write to `KON` with a
-// bit set is a key-on of each voice named. At each key-on the sample the DSP is
-// about to play is read from the audio memory as the machine holds it then —
-// the directory entry `DIR` and the voice's `SRCN` select, through the
-// machine's own reading of it, and the blocks from its start to the first
-// carrying the end flag, stopping at the memory's end — and kept once per
-// distinct sample with a count.
-struct AudioLockstep final : ApuObserver {
-  // The DSP's address register and its register file as the CPU last wrote
-  // them; a write to `$F3` while the address is $80 or above sets nothing,
-  // since those are the file's read-only mirrors.
-  static constexpr std::uint8_t kDspRegisters = 0x80u;
-  static constexpr std::uint16_t kDspAddressPort = 0x00F2u;
-  static constexpr std::uint16_t kDspDataPort = 0x00F3u;
-  static constexpr std::uint8_t kDspKon = 0x4Cu;
-  static constexpr std::uint8_t kDspDir = 0x5Du;
-  static constexpr std::uint8_t kDspSrcn = 0x04u;  // voice v's source number is at v * $10 + 4
-  static constexpr std::size_t kAudioMemory = 65536;
-  static constexpr std::size_t kBrrBlock = 9;
-
-  const Snes& machine;
-  std::vector<std::string>& notes;
-  ir::Spc700Interpreter interpreter;
-  std::vector<ir::Spc700Access> accesses;  // since the last boundary, in order
-  std::uint8_t dspAddress = 0;
-  std::array<std::uint8_t, kDspRegisters> dsp{};
-  std::vector<KeyedSample> samples;
-  std::set<std::uint16_t> unendedStarts;  // a start already noted as having no end flag
-
-  // The nodes lifted so far, one per address and bytes — so bytes the program
-  // rewrote at an address are a second node there.
-  using NodeKey = std::pair<std::uint16_t, std::vector<std::uint8_t>>;
-  std::map<NodeKey, ir::Node> nodes;
-
-  // The instruction about to run, decoded at the last boundary; nothing when
-  // the core is halted or the bytes there do not decode.
-  struct Pending {
-    std::uint16_t pc = 0;
-    std::vector<std::uint8_t> bytes;
-    const ir::Node* node = nullptr;
-  };
-  std::optional<Pending> pending;
-
-  std::set<std::uint16_t> notedSites;  // a site already named in the notes
-  std::vector<ir::Divergence> divergences;
-  std::uint64_t instructions = 0;
-  std::uint64_t diverged = 0;
-  std::uint64_t steps = 0;
-
-  AudioLockstep(const Snes& m, std::vector<std::string>& n) : machine(m), notes(n) {
-    interpreter.registers = ir::registersOf(m.state().apu.cpu);
-    prepare(m.state().apu.cpu);
-  }
-
-  void access(std::uint16_t address, std::uint8_t value, bool write) override {
-    accesses.push_back(ir::Spc700Access{.address = address, .value = value, .write = write});
-    if (!write) return;
-    if (address == kDspAddressPort) {
-      dspAddress = value;
-    } else if (address == kDspDataPort && dspAddress < kDspRegisters) {
-      dsp[dspAddress] = value;
-      if (dspAddress == kDspKon && value != 0u) keyOn(value);
-    }
-  }
-
-  // Each voice `mask` names keyed on: its sample read from the audio memory as
-  // the machine holds it now — the memory itself, which is what the DSP reads,
-  // not the CPU's view with the boot ROM over its window — and kept once with
-  // its count.
-  void keyOn(std::uint8_t mask) {
-    const std::span<const std::uint8_t, kAudioMemory> ram(machine.state().apu.ram);
-    for (unsigned voice = 0; voice < 8; ++voice) {
-      if ((mask & (1u << voice)) == 0u) continue;
-      const std::uint8_t srcn = dsp[(voice << 4) | kDspSrcn];
-      const BrrSource source = readBrrSource(ram, dsp[kDspDir], srcn);
-      KeyedSample sample{.start = source.start, .loop = source.loop, .bytes = {}, .times = 1};
-      // The blocks from the start to the first carrying the end flag; a walk
-      // that reaches the end of the audio memory without one names nothing.
-      bool ended = false;
-      std::size_t at = source.start;
-      while (at + kBrrBlock <= kAudioMemory) {
-        const std::uint8_t header = ram[at];
-        for (std::size_t k = 0; k < kBrrBlock; ++k) sample.bytes.push_back(ram[at + k]);
-        at += kBrrBlock;
-        if ((header & 0x01u) != 0u) {
-          ended = true;
-          break;
-        }
-      }
-      if (!ended) {
-        if (unendedStarts.insert(source.start).second) {
-          notes.push_back("run: the sample at " + formatAddress(source.start, 16) + " voice " +
-                          std::to_string(voice) +
-                          " keyed on reaches the end of the audio memory without an end flag; not recorded");
-        }
-        continue;
-      }
-      const auto known = std::find_if(samples.begin(), samples.end(),
-                                      [&](const KeyedSample& s) { return sameSample(s, sample); });
-      if (known == samples.end()) {
-        samples.push_back(std::move(sample));
-      } else {
-        ++known->times;
-      }
-    }
-  }
-
-  void instruction(const Spc700State& before, const Spc700State& after,
-                   std::uint32_t cycles) override {
-    const std::uint64_t ordinal = steps++;
-    if (before.run == RunState::Running) {
-      step(ordinal, before, after, cycles);
-    } else if (after.run == RunState::Running) {
-      // Nothing ends a halt but a reset; the interpreter follows the machine.
-      interpreter.registers = ir::registersOf(after);
-    }
-    accesses.clear();
-    prepare(after);
-  }
-
-  // Decodes and lifts the instruction at `state`'s program counter from the
-  // bytes the machine holds there now, ahead of the step that runs it.
-  void prepare(const Spc700State& state) {
-    pending.reset();
-    if (state.run != RunState::Running) return;
-    std::array<std::uint8_t, 3> window{};
-    for (std::size_t i = 0; i < window.size(); ++i) {
-      window[i] = machine.peekApu(static_cast<std::uint16_t>(state.pc + i));
-    }
-    const std::optional<Instruction> decoded = decodeAt(window, state.pc, state.pc);
-    if (!decoded) return;
-    Pending next;
-    next.pc = state.pc;
-    next.bytes = decoded->bytes;
-    const NodeKey key{state.pc, next.bytes};
-    auto found = nodes.find(key);
-    if (found == nodes.end()) found = nodes.emplace(key, ir::liftSpc700Instruction(*decoded)).first;
-    next.node = &found->second;
-    pending = std::move(next);
-  }
-
-  // One instruction the machine ran, from the boundary before it to the one after.
-  void step(std::uint64_t ordinal, const Spc700State& before, const Spc700State& after,
-            std::uint32_t cycles) {
-    const std::uint16_t site = before.pc;
-    // A reload moved the CPU since the last boundary: the bytes now at the
-    // program counter are the best reading there is.
-    if (!pending || pending->pc != site) prepare(before);
-    if (!pending) {
-      note(site, "run: the bytes at " + formatAddress(site, 16) +
-                     " on the sound CPU do not decode as one instruction; the step is not checked");
-      interpreter.registers = ir::registersOf(after);
-      return;
-    }
-    const std::optional<ir::Spc700StepAccesses> split =
-        ir::splitSpc700Step(accesses, site, pending->bytes.size());
-    bool fetchedAsDecoded = split.has_value();
-    if (split) {
-      for (std::size_t i = 0; i < split->fetches.size(); ++i) {
-        if (split->fetches[i].value != pending->bytes[i]) fetchedAsDecoded = false;
-      }
-    }
-    if (!fetchedAsDecoded) {
-      note(site, "run: the sound CPU's step at " + formatAddress(site, 16) +
-                     " did not fetch the instruction decoded there; the step is not checked");
-      interpreter.registers = ir::registersOf(after);
-      return;
-    }
-
-    ir::Divergence prototype;
-    prototype.instruction = ordinal;
-    prototype.site = site;
-    const std::size_t divergencesBefore = divergences.size();
-    ir::checkSpc700Node(interpreter, *pending->node, split->data, cycles, after, prototype,
-                        divergences);
-    ++instructions;
-    if (divergences.size() != divergencesBefore) {
-      ++diverged;
-      const ir::Divergence& d = divergences.back();
-      char values[64];
-      std::snprintf(values, sizeof values, "machine $%X, the lift $%X", d.expected, d.actual);
-      note(site, "run: the lift of `" + std::string(pending->node->instruction.mnemonic) + " " +
-                     std::string(pending->node->instruction.form) + "` at " +
-                     formatAddress(site, 16) + " on the sound CPU disagreed with the machine (" +
-                     d.what + ": " + values + "); the interpreter was realigned");
-    }
-  }
-
-  // A note about a site, said once.
-  void note(std::uint16_t site, std::string text) {
-    if (notedSites.insert(site).second) notes.push_back(std::move(text));
-  }
-};
 
 // The scratch a routine's kept values wrote, as a note names it: the maximal
 // runs of set indices in address order, `$BB:XXXX` for one byte and
@@ -322,13 +41,8 @@ std::string scratchRanges(const std::vector<bool>& scratch) {
 }
 
 // The second run's end. The run is held to the first's counts, and nothing
-// runs when they differ. Otherwise every planned routine the run entered runs
-// once for each value of each of its inputs, on one second machine restored
-// from the routine's snapshot each time; a routine the run never entered is
-// noted, its values counted as planned. A value whose extents equal, field for
-// field, those of an outcome of the same routine, register, width and call
-// joins that outcome. After a routine's values, the scratch its kept values
-// wrote is noted once.
+// runs when they differ. Otherwise the planned routines' values run with the
+// script's pads (`runValues`).
 void enumerate(RunObservation& observation, const Enumerating& enumerating, std::span<const std::uint16_t> recordedClasses,
                const Lockstep& lockstep, std::span<const std::uint8_t> rom, const CartridgeBoard& board,
                const InputScript& input, std::vector<std::string>& notes, const ProgressSink& progress,
@@ -340,18 +54,36 @@ void enumerate(RunObservation& observation, const Enumerating& enumerating, std:
                     "; nothing enumerated");
     return;
   }
+  ScriptPads pads{input};
+  runValues(observation, enumerating.planned, nullptr, recordedClasses, rom, board, pads, notes, progress);
+}
+
+}  // namespace
+
+namespace detail {
+
+void runValues(RunObservation& observation, std::span<const Planned> planned, const EnumerationPlan* inputs,
+               std::span<const std::uint16_t> recordedClasses, std::span<const std::uint8_t> rom,
+               const CartridgeBoard& board, PadsSource& pads, std::vector<std::string>& notes,
+               const ProgressSink& progress) {
   Snes sandbox{SnesConfig{.rom = rom}};
-  for (const Planned& planned : enumerating.planned) {
-    const PlannedRoutine& routine = *planned.routine;
-    if (!planned.snapshot) {
-      notes.push_back("enumerate " + routine.label + ": the second run did not enter it; nothing run");
-      for (const EnumerationInput& in : routine.inputs) observation.variantsPlanned += in.values.size();
+  for (const Planned& entry : planned) {
+    const PlannedRoutine* routine = &entry.routine;
+    if (inputs != nullptr) {
+      const auto named = std::find_if(inputs->routines.begin(), inputs->routines.end(),
+                                      [&](const PlannedRoutine& r) { return r.address == entry.routine.address; });
+      if (named == inputs->routines.end()) continue;
+      routine = &*named;
+    }
+    if (!entry.snapshot) {
+      if (!entry.rebuildFailed) notes.push_back("enumerate " + routine->label + ": the run did not enter it; nothing run");
+      for (const EnumerationInput& in : routine->inputs) observation.variantsPlanned += in.values.size();
       continue;
     }
-    const Snapshot& snapshot = *planned.snapshot;
+    const Snapshot& snapshot = *entry.snapshot;
     std::vector<bool> scratch(0x20000u, false);
     std::uint64_t wroteScratch = 0;
-    for (const EnumerationInput& in : routine.inputs) {
+    for (const EnumerationInput& in : routine->inputs) {
       for (const std::uint32_t value : in.values) {
         ++observation.variantsPlanned;
         const VariantSetting setting{.reg = in.reg, .bits = in.bits, .value = value};
@@ -360,7 +92,7 @@ void enumerate(RunObservation& observation, const Enumerating& enumerating, std:
         if (!sandbox.restore(state)) throw std::logic_error("a snapshot's save is not the cartridge's size");
         sandbox.setApuObserver(nullptr);
         ir::Provenance copy = snapshot.shadow;
-        Recorder rec{sandbox, copy};
+        Recorder rec{MachineView{sandbox}, copy};
         copy.carries = &rec;
         sandbox.setObserver(&rec);
         Lockstep step{board, rom.size(), state.cpu, copy};
@@ -369,8 +101,8 @@ void enumerate(RunObservation& observation, const Enumerating& enumerating, std:
         ++observation.variantsRun;
         bool wrote = false;
         std::optional<EnumeratedRun> run =
-            runVariant(snapshot, planned, recordedClasses, scratch, wrote, setting, sandbox, step, rec, copy, rom, board,
-                       input, routine.label, notes, observation.enumerationCycles);
+            runVariant(snapshot, entry, recordedClasses, scratch, wrote, setting, sandbox, step, rec, copy, rom, board,
+                       pads, routine->label, notes, observation.enumerationCycles);
         sandbox.setObserver(nullptr);
         if (progress) progress(Progress{.stage = "enumerating", .spent = 0, .budget = 0});
         if (!run) continue;
@@ -392,14 +124,68 @@ void enumerate(RunObservation& observation, const Enumerating& enumerating, std:
       }
     }
     if (wroteScratch > 0) {
-      notes.push_back("enumerate " + routine.label + ": " + std::to_string(wroteScratch) +
+      notes.push_back("enumerate " + routine->label + ": " + std::to_string(wroteScratch) +
                       (wroteScratch == 1u ? " value" : " values") + " wrote " + scratchRanges(scratch) +
                       ", extents the run never carried; not lifted");
     }
   }
 }
 
-}  // namespace
+bool rebuildAt(Snes& sandbox, const SnesState& base, std::uint64_t baseMaster, std::uint64_t baseSequence,
+               std::span<const PadEvent> pads, std::span<const ResetEvent> resets, std::uint64_t master,
+               const Cpu65816State& after, std::span<const std::uint8_t> wram, std::string& why) {
+  if (!sandbox.restore(base)) {
+    why = "the keyframe's save is not the cartridge's size";
+    return false;
+  }
+  std::size_t pad = 0;
+  std::size_t reset = 0;
+  while (pad < pads.size() && pads[pad].sequence <= baseSequence) ++pad;
+  while (reset < resets.size() && resets[reset].sequence <= baseSequence) ++reset;
+  std::uint64_t spent = baseMaster;
+  // Every event the sandbox has reached, the pads and the resets in the order told.
+  const auto give = [&] {
+    for (;;) {
+      const bool padDue = pad < pads.size() && pads[pad].master <= spent;
+      const bool resetDue = reset < resets.size() && resets[reset].master <= spent;
+      if (!padDue && !resetDue) return;
+      if (padDue && (!resetDue || pads[pad].sequence < resets[reset].sequence)) {
+        sandbox.setJoypad(pads[pad].port, pads[pad].pad);
+        ++pad;
+      } else {
+        sandbox.reset();
+        ++reset;
+      }
+    }
+  };
+  give();
+  while (spent < master) {
+    spent += sandbox.step();
+    give();
+  }
+  if (spent != master) {
+    why = "the step ending at master cycle " + std::to_string(spent) + " passed the entry's " + std::to_string(master);
+    return false;
+  }
+  const SnesState& state = sandbox.state();
+  if (!(state.cpu == after)) {
+    why = "the register file differs from the entry's record";
+    return false;
+  }
+  if (wram.size() != state.wram.size()) {
+    why = "the kept work RAM is not the machine's size";
+    return false;
+  }
+  for (std::size_t i = 0; i < wram.size(); ++i) {
+    if (state.wram[i] != wram[i]) {
+      why = "work RAM differs at " + text::address24(ir::Provenance::workRamAddress(i));
+      return false;
+    }
+  }
+  return true;
+}
+
+}  // namespace detail
 
 bool sameLanding(const Landing& a, const Landing& b) {
   return a.site == b.site && a.target == b.target &&
@@ -576,6 +362,44 @@ RunObservation observeRun(std::span<const std::uint8_t> rom, std::uint64_t maste
   return observeRun(rom, masterCycles, input, notes, progress, EnumerationPlan{}, 0, 0);
 }
 
+ObservedRun::ObservedRun(Snes& machine, std::span<const std::uint8_t> rom) {
+  if (machine.state().master != 0) {
+    throw std::logic_error("a run binds to a machine at power-on, and this one has run");
+  }
+  if (machine.observer() != nullptr || machine.apuObserver() != nullptr || machine.instructionObserver() != nullptr) {
+    throw std::logic_error("a run sets the machine's bus, audio and instruction observers, and one is already set");
+  }
+  if (!parseCartridgeHeader(rom)) {
+    throw std::logic_error("the image is too small to hold a cartridge header at any site");
+  }
+  impl_ = std::make_unique<Impl>(machine, rom);
+}
+
+ObservedRun::~ObservedRun() {
+  if (impl_->host->instructionObserver() != impl_.get()) return;
+  impl_->host->setObserver(nullptr);
+  impl_->host->setApuObserver(nullptr);
+  impl_->host->setInstructionObserver(nullptr);
+}
+
+void ObservedRun::reset() { impl_->reset(); }
+
+std::uint32_t ObservedRun::frame() const noexcept { return impl_->frame; }
+
+RunObservation ObservedRun::observation(std::vector<std::string>& notes) const {
+  RunObservation observation;
+  impl_->assemble(observation);
+  impl_->notesInto(notes);
+  return observation;
+}
+
+RunObservation ObservedRun::finish(std::vector<std::string>& notes) {
+  RunObservation observation;
+  impl_->finish(observation);
+  impl_->notesInto(notes);
+  return observation;
+}
+
 RunObservation observeRun(std::span<const std::uint8_t> rom, std::uint64_t masterCycles, const InputScript& input,
                           std::vector<std::string>& notes, const ProgressSink& progress, const EnumerationPlan& plan,
                           std::uint64_t firstInstructions, std::uint64_t firstDivergences) {
@@ -589,34 +413,21 @@ RunObservation observeRun(std::span<const std::uint8_t> rom, std::uint64_t maste
   const auto report = [&](std::uint64_t at) {
     if (progress) progress(Progress{.stage = kStage, .spent = at, .budget = masterCycles});
   };
-  std::vector<ReachedTarget>& out = observation.reached;
-  const std::optional<CartridgeHeader> header = parseCartridgeHeader(rom);
-  if (!header) {
+  if (!parseCartridgeHeader(rom)) {
     runNotes.push_back("no run: the image is too small to hold a cartridge header at any site");
     return observation;
   }
-  const CartridgeBoard board = cartridgeBoard(rom);
 
   Snes machine{SnesConfig{.rom = rom}};
-  ir::Provenance shadow{board, rom.size(), kOriginCap};
-  Recorder recorder{machine, shadow};
-  shadow.carries = &recorder;
-  machine.setObserver(&recorder);
-  Lockstep lockstep{board, rom.size(), machine.state().cpu, shadow};
-  AudioLockstep audio{machine, runNotes};
-  machine.setApuObserver(&audio);
-  std::optional<Enumerating> enumerating;
+  ObservedRun::Impl run{machine, rom};
   if (second) {
-    enumerating.emplace(plan);
-    lockstep.enumerating = &*enumerating;
+    run.enumerating.emplace(plan);
+    run.lockstep.enumerating = &*run.enumerating;
   }
-  std::set<std::tuple<Address, Address, std::uint32_t>> seen;
-  std::set<Address> unreadableSites;
-  std::set<Address> unconfirmedSites;
 
-  // Frames are counted from power-on, the first being 0, and a frame begins when
-  // the beam wraps to line 0. The pads for a frame are presented as it begins,
-  // ahead of the vertical blank in which the auto-read latches them.
+  // The pads for a frame are presented as it begins, ahead of the vertical
+  // blank in which the auto-read latches them: after the step that wrapped the
+  // beam to line 0.
   std::uint32_t frame = 0;
   presentPads(machine, input, frame);
 
@@ -628,185 +439,38 @@ RunObservation observeRun(std::span<const std::uint8_t> rom, std::uint64_t maste
       reported = spent / kProgressTick;
       report(spent);
     }
-    // `state()` is the live machine: everything read from it before the step is
-    // copied out here, since the step rewrites it.
-    const SnesState& before = machine.state();
-    const Cpu65816State cpuBefore = before.cpu;
-    const Address site = (static_cast<Address>(before.cpu.pbr) << 16) | before.cpu.pc;
-    const std::uint16_t stackBefore = before.cpu.s;
-    const std::uint16_t lineBefore = before.vpos;
-    bool unreadable = false;
-    const std::optional<Pending> pending = pendingTarget(board, rom, before, unreadable);
-    const Cpu65816Mode mode = modeOf(before.cpu);
-    if (unreadable && unreadableSites.insert(site).second) {
-      runNotes.push_back("run: the jump at " + formatAddress(site, 24) +
-                      " reads its pointer from memory the run cannot see; not recorded");
-    }
-
-    recorder.stepBegan(site);
     spent += machine.step();
-    if (enumerating) enumerating->spent = spent;
-
-    // A step runs one instruction, or one cycle of a transfer, never a whole
-    // frame, so the beam wrapping to line 0 is a frame boundary seen exactly once.
-    if (machine.state().vpos < lineBefore) {
-      ++frame;
+    if (run.frame != frame) {
+      frame = run.frame;
       presentPads(machine, input, frame);
-      recorder.frameBegan();
     }
 
-    // The interpreter beside the machine: the step's instruction lifted from
-    // its fetches and checked, the landing read, the registers recorded.
-    const SnesState& after = machine.state();
-    lockstep.step(cpuBefore, after.cpu, recorder.cpu, runNotes);
-
-    // The second run keeps what the planned routines' frames wrote, and the
-    // machine and the shadow at the first instruction of each one's first
-    // invocation.
-    if (enumerating) {
-      enumerating->wrote(recorder);
-      if (lockstep.snapshotDue) {
-        Planned& due = enumerating->planned[*lockstep.snapshotDue];
-        due.snapshot.emplace(Snapshot{.state = after,
-                                      .shadow = shadow,
-                                      .returnTo = enumerating->dueReturn,
-                                      .enteredFrom = enumerating->dueSite,
-                                      .entryS = after.cpu.s,
-                                      .frame = frame,
-                                      .spent = spent});
-        due.snapshot->shadow.carries = nullptr;
-        lockstep.snapshotDue.reset();
-      }
+    // The machine and the shadow at the first instruction of each planned
+    // routine's first invocation.
+    if (run.enumerating && run.lockstep.snapshotDue) {
+      const SnesState& after = machine.state();
+      Planned& due = run.enumerating->planned[*run.lockstep.snapshotDue];
+      auto snapshot = std::make_shared<Snapshot>(Snapshot{.state = after,
+                                                          .shadow = run.shadow,
+                                                          .returnTo = run.enumerating->dueReturn,
+                                                          .enteredFrom = run.enumerating->dueSite,
+                                                          .entryS = after.cpu.s,
+                                                          .frame = frame,
+                                                          .spent = spent});
+      snapshot->shadow.carries = nullptr;
+      due.snapshot = std::move(snapshot);
+      run.lockstep.snapshotDue.reset();
     }
-
-    if (!pending) continue;
-    // The landing confirms the pointer. A step that serviced an interrupt instead
-    // lands in the handler and the instruction has not run yet; it is seen when it
-    // does. A landing elsewhere means the reading of the form is wrong, and that is
-    // said rather than recorded.
-    const Address landed = (static_cast<Address>(after.cpu.pbr) << 16) | after.cpu.pc;
-    // A step that left the program counter where it was ran no instruction: the
-    // CPU was held off the bus — a DMA transfer, an HDMA event — and the jump is
-    // still ahead of it. It is seen on the step that runs it.
-    if (landed == site) continue;
-    if (landed != pending->target) {
-      // An interrupt sequence lands in bank zero having pushed the return address
-      // and the status byte: four bytes in native mode, three in emulation. Nothing
-      // the four forms do moves the stack that way.
-      const std::uint16_t pushed = static_cast<std::uint16_t>(stackBefore - after.cpu.s);
-      const bool interrupted = after.cpu.pbr == 0 && (pushed == 4u || pushed == 3u);
-      if (!interrupted && unconfirmedSites.insert(site).second) {
-        runNotes.push_back("run: the jump at " + formatAddress(site, 24) + " read a pointer to " +
-                        formatAddress(pending->target, 24) + " but the CPU went to " +
-                        formatAddress(landed, 24) + "; not recorded");
-      }
-      continue;
-    }
-    if (!seen.insert({site, pending->target, contextOf(mode).bits}).second) continue;
-    out.push_back(ReachedTarget{.target = pending->target,
-                                .mode = mode,
-                                .site = site,
-                                .call = pending->call,
-                                .name = {}});
   }
 
-  std::sort(out.begin(), out.end(), [](const ReachedTarget& a, const ReachedTarget& b) {
-    if (a.site != b.site) return a.site < b.site;
-    if (a.target != b.target) return a.target < b.target;
-    return contextOf(a.mode).bits < contextOf(b.mode).bits;
-  });
-
-  if (enumerating) {
+  if (run.enumerating) {
     report(spent);
-    enumerate(observation, *enumerating, plan.recordedClasses, lockstep, rom, board, input, notes, progress,
-              firstInstructions, firstDivergences);
+    enumerate(observation, *run.enumerating, plan.recordedClasses, run.lockstep, rom, run.board, input, notes,
+              progress, firstInstructions, firstDivergences);
   }
-
-  // The shadow closes the stream still open — the recorder folds the last
-  // carry with it and takes its landing — and then the recorder closes every
-  // range, so what the run's end cut short is counted, and a landing no frame
-  // drew is unshown.
-  shadow.finish();
-  recorder.finish();
-  shadow.carries = nullptr;
-  machine.setObserver(nullptr);
-  machine.setApuObserver(nullptr);
-  observation.moved = std::move(recorder.out);
-  std::sort(observation.moved.begin(), observation.moved.end(), rangeBefore);
-  observation.landed = std::move(recorder.landed);
-  std::sort(observation.landed.begin(), observation.landed.end(), landedBefore);
-  observation.walked = std::move(recorder.walked);
-  std::sort(observation.walked.begin(), observation.walked.end(), walkedBefore);
-  observation.palettes = std::move(recorder.palettes);
-
-  observation.ran = std::move(lockstep.ran);
-  std::sort(observation.ran.begin(), observation.ran.end(), [](const Landing& a, const Landing& b) {
-    if (a.site != b.site) return a.site < b.site;
-    if (a.target != b.target) return a.target < b.target;
-    return contextOf(a.mode).bits < contextOf(b.mode).bits;
-  });
-  for (const auto& [address, values] : lockstep.seen) {
-    observation.seen.push_back(SeenState{.address = address,
-                                         .d = {values.d.begin(), values.d.end()},
-                                         .dbr = {values.dbr.begin(), values.dbr.end()}});
-  }
-  observation.instructions = lockstep.instructions;
-  observation.interrupts = lockstep.interrupts;
-  observation.nodes = lockstep.nodes.size();
-  observation.divergences = lockstep.diverged;
-  observation.spc700Instructions = audio.instructions;
-  observation.spc700Nodes = audio.nodes.size();
-  observation.spc700Divergences = audio.diverged;
-  // The samples the key-ons named: by start, the shorter first, then by bytes.
-  observation.samples = std::move(audio.samples);
-  std::sort(observation.samples.begin(), observation.samples.end(),
-            [](const KeyedSample& a, const KeyedSample& b) {
-              if (a.start != b.start) return a.start < b.start;
-              if (a.bytes.size() != b.bytes.size()) return a.bytes.size() < b.bytes.size();
-              return a.bytes < b.bytes;
-            });
-
-  // What was staged: every extent, in address order then by count, its
-  // writers most bytes first.
-  for (auto& [extent, range] : recorder.staged) {
-    std::sort(range.writers.begin(), range.writers.end(),
-              [](const StagedWriter& a, const StagedWriter& b) {
-                if (a.bytes != b.bytes) return a.bytes > b.bytes;
-                if (a.unwritten != b.unwritten) return !a.unwritten;
-                return a.writer < b.writer;
-              });
-    observation.staged.push_back(std::move(range));
-  }
-  // What the CPU streamed: each distinct stream and landing once with its
-  // count, as the recorder took them from the shadow's closings; the source
-  // is the shadow's, which stands as the widest run it found.
-  observation.streamed = std::move(recorder.streams);
-  for (StreamedRange& range : observation.streamed) {
-    for (const ir::Stream& stream : shadow.streams()) {
-      if (stream.site == range.site && stream.registerAddress == range.registerAddress &&
-          stream.memory == range.memory && stream.first == range.romOffset && stream.bytes == range.bytes) {
-        range.source = stream.source;
-        break;
-      }
-    }
-  }
-  std::sort(observation.streamed.begin(), observation.streamed.end(),
-            [](const StreamedRange& a, const StreamedRange& b) {
-              if (a.site != b.site) return a.site < b.site;
-              if (a.registerAddress != b.registerAddress) return a.registerAddress < b.registerAddress;
-              if (a.memory != b.memory) return a.memory < b.memory;
-              if (a.romOffset != b.romOffset) return a.romOffset < b.romOffset;
-              if (a.landing.has_value() != b.landing.has_value()) return !a.landing.has_value();
-              if (!a.landing) return false;
-              if (a.landing->lowest != b.landing->lowest) return a.landing->lowest < b.landing->lowest;
-              if (a.landing->highest != b.landing->highest) return a.landing->highest < b.landing->highest;
-              if (a.landing->shown != b.landing->shown) return a.landing->shown;
-              if (a.landing->areas != b.landing->areas) return a.landing->areas < b.landing->areas;
-              return a.landing->depths < b.landing->depths;
-            });
-  observation.originSets = shadow.origins().interned();
-  if (!enumerating) report(spent);
-  observation.originCap = shadow.origins().cap();
+  run.finish(observation);
+  run.notesInto(runNotes);
+  if (!run.enumerating) report(spent);
   return observation;
 }
 

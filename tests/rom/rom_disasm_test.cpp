@@ -9,7 +9,9 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <map>
 #include <optional>
+#include <set>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -28,6 +30,7 @@
 #include "ir/ir_text.h"
 #include "rom/rom_disasm.h"
 #include "rom/rom_text.h"
+#include "snaggletooth/snes/snes.h"
 
 namespace snaggletooth::disasm {
 namespace {
@@ -40,6 +43,7 @@ using examples::loRomImage;
 using examples::ramCodeImage;
 using examples::wrappingImage;
 using examples::put;
+using examples::secondPassImage;
 using examples::threeBankImage;
 using examples::uploadingImage;
 
@@ -325,11 +329,12 @@ TEST(RomDisasm, ADerivedDestinationInARepeatedLowerHalfIsANote) {
   const Listing& bank40 = regionNamed(d, "bank_40.asm").listing;
   EXPECT_NE(codeLineAt(bank40, 0x409000u), nullptr);
   EXPECT_EQ(codeLineAt(bank40, 0x409234u), nullptr);
-  const bool noted = std::any_of(d.notes.begin(), d.notes.end(), [](const std::string& note) {
+  const auto noted = std::count_if(d.notes.begin(), d.notes.end(), [](const std::string& note) {
     return note.find("derived $40:1234") != std::string::npos &&
            note.find("lower half; not traced") != std::string::npos;
   });
-  EXPECT_TRUE(noted);
+  // Said once, though every turn of the trace and the analysis derives it again.
+  EXPECT_EQ(noted, 1);
 }
 
 TEST(RomDisasm, AnEntryAPersonAddsIsTracedUnderItsMode) {
@@ -761,6 +766,309 @@ TEST(RomDisasm, ReadingTheManifestBackDoesNotDoubleTheVectors) {
   const CartridgeDisassembly second = disassembleCartridge(request);
   EXPECT_EQ(second.entries.size(), first.entries.size());
   EXPECT_EQ(renderManifest(second), renderManifest(first));
+}
+
+namespace {
+
+// A disassembly over what `first` wrote, nothing added: its manifest parsed and
+// handed back whole, as `treeRequest` hands back a tree's.
+CartridgeDisassembly againFromTheManifest(std::span<const std::uint8_t> rom, const CartridgeDisassembly& first) {
+  std::string error;
+  const std::optional<ManifestInput> input = parseManifest(renderManifest(first), error);
+  EXPECT_TRUE(input.has_value()) << error;
+  CartridgeRequest request;
+  request.rom = rom;
+  request.captureSound = false;
+  if (input) {
+    request.entries = input->entries;
+    request.regions = input->regions;
+    request.reached = input->reached;
+    request.ran = input->ran;
+    request.derived = input->derived;
+    request.assets = input->assets;
+  }
+  return disassembleCartridge(request);
+}
+
+}  // namespace
+
+// A second disassembly over a tree, with nothing new to add, writes the same
+// tree: the manifest, and every line and label of every region. `$02:8008`
+// reads under the width the derivation of `$02:8004` brings in both passes,
+// though the first pass finds that derivation a round after the trace carried
+// bank $02 its other entry.
+TEST(RomDisasm, ASecondPassOverATreeWritesTheSameTree) {
+  const std::vector<std::uint8_t> rom = secondPassImage();
+  const CartridgeDisassembly first = disassembleWithoutSound(rom);
+  const CartridgeDisassembly second = againFromTheManifest(rom, first);
+  const std::string text = renderManifest(first);
+  EXPECT_EQ(renderManifest(second), text);
+  ASSERT_EQ(second.regions.size(), first.regions.size());
+  for (std::size_t i = 0; i < first.regions.size(); ++i) {
+    EXPECT_EQ(render(second.regions[i].listing), render(first.regions[i].listing)) << first.regions[i].region.file;
+  }
+  std::set<std::string> lines;
+  std::size_t at = 0;
+  while (at < text.size()) {
+    const std::size_t end = text.find('\n', at);
+    const std::string line = text.substr(at, end - at);
+    at = end == std::string::npos ? text.size() : end + 1;
+    if (line.empty() || line[0] == '#') continue;
+    EXPECT_TRUE(lines.insert(line).second) << "a line twice: " << line;
+  }
+  for (const CartridgeDisassembly* d : {&first, &second}) {
+    const Listing& bank2 = regionNamed(*d, "bank_02.asm").listing;
+    const Line* ldx = codeLineAt(bank2, 0x028008u);
+    ASSERT_NE(ldx, nullptr);
+    EXPECT_EQ(ldx->instruction.text, "LDX #$EA12");
+    EXPECT_NE(std::find(bank2.warnings.begin(), bank2.warnings.end(),
+                        "$02:8008 is reached with e=0 m=8 x=16 and with e=0 m=8 x=8"),
+              bank2.warnings.end());
+  }
+}
+
+// What the bytes derive stands before what the trace carried in from another
+// bank, whichever was found first: one pass over `second_pass` reads `$02:8008`
+// under the derived entry's width.
+TEST(RomDisasm, TheDerivationsStandBeforeTheTracesOwnEntries) {
+  const std::vector<std::uint8_t> rom = secondPassImage();
+  const CartridgeDisassembly d = disassembleWithoutSound(rom);
+  ASSERT_NE(std::find_if(d.derived.begin(), d.derived.end(),
+                         [](const DerivedTarget& t) { return t.target == 0x028004u; }),
+            d.derived.end());
+  const Line* ldx = codeLineAt(regionNamed(d, "bank_02.asm").listing, 0x028008u);
+  ASSERT_NE(ldx, nullptr);
+  EXPECT_EQ(ldx->instruction.text, "LDX #$EA12");
+  EXPECT_EQ(ldx->instruction.length, 3u);
+  EXPECT_EQ(modeOf(ldx->context), Cpu65816Mode::native(true, false));
+}
+
+namespace {
+
+// One bank whose jump through the table at `$00:8100` derives `$00:8030` with
+// the index registers sixteen bits; the bytes there read `LDX #$EA12` under
+// that width and `LDX #$12` then `NOP` under eight, both ending in `STP`.
+std::vector<std::uint8_t> twoWidthTargetImage() {
+  std::vector<std::uint8_t> rom = loRomImage(1);
+  put(rom, 0x0000u, {0x18u,                 // $00:8000 CLC
+                     0xFBu,                 //          XCE
+                     0xC2u, 0x30u,          //          REP #$30
+                     0xE2u, 0x20u,          //          SEP #$20      (m=8, x=16)
+                     0xA2u, 0x00u, 0x00u,   // $00:8006 LDX #$0000
+                     0x7Cu, 0x00u, 0x81u}); // $00:8009 JMP (!$8100,X)
+  put(rom, 0x0100u, {0x30u, 0x80u});        // $00:8100 the table: $00:8030
+  put(rom, 0x0030u, {0xA2u, 0x12u, 0xEAu,   // $00:8030 LDX #$EA12, or LDX #$12 and NOP
+                     0xDBu});               // $00:8033 STP
+  return rom;
+}
+
+// The text the trace reads at `$00:8030` with `request` over the image.
+std::string readingAt8030(CartridgeRequest request) {
+  const std::vector<std::uint8_t> rom = twoWidthTargetImage();
+  request.rom = rom;
+  request.captureSound = false;
+  const CartridgeDisassembly d = disassembleCartridge(request);
+  const Line* line = codeLineAt(regionNamed(d, "bank_00.asm").listing, 0x008030u);
+  return line != nullptr ? line->instruction.text : std::string("no line");
+}
+
+}  // namespace
+
+// The entries stand in the order of their evidence: a person's before what a
+// run reached, what a run reached before where it landed, and both before what
+// the bytes derive. Each pair reaches `$00:8030` under two widths, and the
+// reading that stands is the earlier class's.
+TEST(RomDisasm, TheEntriesStandInTheOrderOfTheirEvidence) {
+  const Cpu65816Mode narrow = Cpu65816Mode::native(true, true);  // m=8 x=8
+  const Cpu65816Mode wide = Cpu65816Mode::native(true, false);   // m=8 x=16, the derived width
+  const ReachedTarget reachedNarrow{.target = 0x008030u, .mode = narrow, .site = 0x008009u, .call = false, .name = {}};
+  const Landing ranNarrow{.target = 0x008030u, .mode = narrow, .site = 0x008009u, .name = {}};
+  const Landing ranWide{.target = 0x008030u, .mode = wide, .site = 0x008009u, .name = {}};
+
+  EXPECT_EQ(readingAt8030({}), "LDX #$EA12") << "the derivation alone";
+  CartridgeRequest reached;
+  reached.reached = {reachedNarrow};
+  EXPECT_EQ(readingAt8030(reached), "LDX #$12") << "a sighting before a derivation";
+  CartridgeRequest ran;
+  ran.ran = {ranNarrow};
+  EXPECT_EQ(readingAt8030(ran), "LDX #$12") << "a landing before a derivation";
+  CartridgeRequest both;
+  both.reached = {reachedNarrow};
+  both.ran = {ranWide};
+  EXPECT_EQ(readingAt8030(both), "LDX #$12") << "a sighting before a landing";
+  CartridgeRequest person;
+  person.entries = {TraceEntry{.address = 0x008030u, .mode = wide, .name = "wide_entry"}};
+  person.reached = {reachedNarrow};
+  EXPECT_EQ(readingAt8030(person), "LDX #$EA12") << "a person's entry before a sighting";
+}
+
+// Two derived lines that differ only in their mode are written in the mode's
+// order, whatever order the manifest gave them in.
+TEST(RomDisasm, TwoDerivationsThatDifferOnlyInTheirModeStandInModeOrder) {
+  const std::vector<std::uint8_t> rom = twoWidthTargetImage();
+  DerivedTarget a{.target = 0x008030u,
+                  .mode = Cpu65816Mode::native(true, true),
+                  .site = 0x008009u,
+                  .pointer = 0x008100u,
+                  .call = false,
+                  .name = {}};
+  DerivedTarget b = a;
+  b.mode = Cpu65816Mode::native(true, false);
+  if (contextOf(a.mode).bits < contextOf(b.mode).bits) std::swap(a, b);
+  CartridgeRequest request;
+  request.rom = rom;
+  request.captureSound = false;
+  request.derived = {a, b};  // the higher mode first
+  const CartridgeDisassembly d = disassembleCartridge(request);
+  ASSERT_EQ(d.derived.size(), 2u) << renderManifest(d);
+  EXPECT_LT(contextOf(d.derived[0].mode).bits, contextOf(d.derived[1].mode).bits);
+  EXPECT_EQ(contextOf(d.derived[0].mode).bits, contextOf(b.mode).bits);
+}
+
+// An entry the trace carried into another bank from a reading a later
+// derivation replaces is not kept: when the derivations grow, what the trace
+// carried in is found again from what stands. Here bank $02 first reads
+// `$02:8020` under eight-bit index registers, where `JML $03:80DB` follows;
+// the derivation of `$02:8010` reaches it first under sixteen, where the same
+// bytes end in `STP`, and bank $03 is left as data — as a pass that read the
+// derivation back from the start writes it.
+TEST(RomDisasm, AnEntryOnlyAReplacedReadingCarriedInIsNotKept) {
+  std::vector<std::uint8_t> rom = loRomImage(4);
+  put(rom, 0x0000u, {0x18u,                          // $00:8000 CLC
+                     0xFBu,                          //          XCE
+                     0xC2u, 0x30u,                   //          REP #$30
+                     0xE2u, 0x30u,                   //          SEP #$30      (m=8, x=8)
+                     0x5Cu, 0x00u, 0x80u, 0x02u});   //          JML $02:8000
+  put(rom, 0x10000u, {0xA2u, 0x00u,                  // $02:8000 LDX #$00
+                      0xF0u, 0x1Cu,                  // $02:8002 BEQ $02:8020
+                      0x7Cu, 0x00u, 0x81u});         // $02:8004 JMP (!$8100,X)
+  put(rom, 0x10010u, {0xC2u, 0x10u,                  // $02:8010 REP #$10      (x=16)
+                      0x80u, 0x0Cu});                // $02:8012 BRA $02:8020
+  put(rom, 0x10020u, {0xA2u, 0x12u, 0x5Cu, 0xDBu, 0x80u, 0x03u});  // $02:8020 LDX #$12, JML $03:80DB; or LDX #$5C12, STP
+  put(rom, 0x10100u, {0x10u, 0x80u});                // $02:8100 the table: $02:8010
+  put(rom, 0x180DBu, {0xDBu});                       // $03:80DB STP
+  const CartridgeDisassembly d = disassembleWithoutSound(rom);
+  const Line* ldx = codeLineAt(regionNamed(d, "bank_02.asm").listing, 0x028020u);
+  ASSERT_NE(ldx, nullptr);
+  EXPECT_EQ(ldx->instruction.text, "LDX #$5C12");
+  EXPECT_EQ(codeLineAt(regionNamed(d, "bank_03.asm").listing, 0x0380DBu), nullptr) << renderManifest(d);
+  const CartridgeDisassembly second = againFromTheManifest(rom, d);
+  EXPECT_EQ(renderManifest(second), renderManifest(d));
+  EXPECT_EQ(render(regionNamed(second, "bank_03.asm").listing), render(regionNamed(d, "bank_03.asm").listing));
+}
+
+// An address anything calls is `sub_`, whichever evidence reached it first:
+// here a run's sightings of jumps to `$00:8100`, `$00:8200` and `$01:8000`,
+// read before the trace decodes the `JSL $01:8000` and the `JSR !$8200` in bank
+// $00 and the `JSL $00:8100` in bank $01. Bank $00 is not traced again for the
+// last, which brings no new entry; its labels are named once the last trace is
+// done.
+TEST(RomDisasm, ANameIsSubWhenAnythingCallsTheAddress) {
+  std::vector<std::uint8_t> rom = loRomImage(2);
+  put(rom, 0x0000u, {0x18u,                          // $00:8000 CLC
+                     0xFBu,                          //          XCE
+                     0xC2u, 0x30u,                   //          REP #$30
+                     0x22u, 0x00u, 0x80u, 0x01u,     // $00:8004 JSL $01:8000
+                     0x20u, 0x00u, 0x82u,            // $00:8008 JSR !$8200
+                     0x7Cu, 0x00u, 0x90u});          // $00:800B JMP (!$9000,X)
+  put(rom, 0x0100u, {0x6Bu});                        // $00:8100 RTL
+  put(rom, 0x0200u, {0x60u});                        // $00:8200 RTS
+  put(rom, 0x8000u, {0x22u, 0x00u, 0x81u, 0x00u,     // $01:8000 JSL $00:8100
+                     0x6Bu});                        //          RTL
+  CartridgeRequest request;
+  request.rom = rom;
+  request.captureSound = false;
+  for (const Address target : {0x008100u, 0x008200u, 0x018000u}) {
+    request.reached.push_back(ReachedTarget{.target = target,
+                                            .mode = Cpu65816Mode::native(false, false),
+                                            .site = 0x00800Bu,
+                                            .call = false,
+                                            .name = {}});
+  }
+  const CartridgeDisassembly d = disassembleCartridge(request);
+  ASSERT_EQ(d.reached.size(), 3u);
+  EXPECT_EQ(d.reached[0].name, "sub_008100");
+  EXPECT_EQ(d.reached[1].name, "sub_008200");
+  EXPECT_EQ(d.reached[2].name, "sub_018000");
+  const Listing& bank0 = regionNamed(d, "bank_00.asm").listing;
+  ASSERT_TRUE(bank0.labels.count(0x008100u));
+  EXPECT_EQ(bank0.labels.at(0x008100u), "sub_008100");
+  ASSERT_TRUE(bank0.labels.count(0x008200u));
+  EXPECT_EQ(bank0.labels.at(0x008200u), "sub_008200");
+  const Listing& bank1 = regionNamed(d, "bank_01.asm").listing;
+  ASSERT_TRUE(bank1.labels.count(0x018000u));
+  EXPECT_EQ(bank1.labels.at(0x018000u), "sub_018000");
+}
+
+// A destination the tree cannot trace is said once, after every turn of the
+// trace and the analysis, in the order of the derived lines: by site. The
+// jump at `$40:8806` is derived from first and the one at `$40:8406`, which
+// only its target reaches, a turn later; the lower site's note stands first.
+TEST(RomDisasm, ADerivedRefusalIsNotedInTheDerivedLinesOrder) {
+  std::vector<std::uint8_t> rom = loRomImage(128);
+  put(rom, 0x0000u, {0x5Cu, 0x00u, 0x80u, 0x40u});  // JML $40:8000
+  put(rom, 0x200000u, {0x4Cu, 0x00u, 0x88u});       // $40:8000: JMP $8800
+  put(rom, 0x200800u, {0xA5u, 0x10u,                // $40:8800: LDA $10
+                       0x29u, 0x01u,                //           AND #$01
+                       0x0Au,                       //           ASL
+                       0xAAu,                       //           TAX
+                       0x7Cu, 0x00u, 0x81u});       //           JMP (!$8100,X)
+  put(rom, 0x200100u, {0x00u, 0x84u,                // the table: $8400
+                       0x34u, 0x12u});              //            $1234, in the repeated half
+  put(rom, 0x200400u, {0xA5u, 0x11u,                // $40:8400: LDA $11
+                       0x29u, 0x01u,                //           AND #$01
+                       0x0Au,                       //           ASL
+                       0xAAu,                       //           TAX
+                       0x7Cu, 0x00u, 0x82u});       //           JMP (!$8200,X)
+  put(rom, 0x200200u, {0x00u, 0x90u,                // the table: $9000
+                       0x78u, 0x56u});              //            $5678, in the repeated half
+  put(rom, 0x201000u, {0xDBu});                     // $40:9000: STP
+  const CartridgeDisassembly d = disassembleWithoutSound(rom);
+  const auto noteAt = [&](const std::string& text) {
+    return std::find_if(d.notes.begin(), d.notes.end(),
+                        [&](const std::string& note) { return note.find(text) != std::string::npos; });
+  };
+  const auto lower = noteAt("derived $40:5678 from $40:8406 is a LoROM bank's lower half; not traced");
+  const auto higher = noteAt("derived $40:1234 from $40:8806 is a LoROM bank's lower half; not traced");
+  ASSERT_NE(lower, d.notes.end()) << renderManifest(d);
+  ASSERT_NE(higher, d.notes.end()) << renderManifest(d);
+  EXPECT_LT(lower, higher);
+}
+
+// A refusal only an earlier turn derived is not said. Bank $02's first turn
+// reads `$02:8008` under the eight-bit index registers the call from bank $00
+// carries in, `LDX #$12`, and the jump at `$02:800B` reads its pointer at
+// `$02:8112`, which leads to `$02:0000`, outside the image. The same turn derives
+// `$02:8008` under sixteen from the jump at `$02:8005`; from then on it reads
+// `LDX #$EA12`, whose pointer lies outside the image and derives nothing. The
+// note is said by neither pass.
+TEST(RomDisasm, ARefusalOnlyAnEarlierTurnDerivedIsNotSaid) {
+  std::vector<std::uint8_t> rom = loRomImage(3);
+  put(rom, 0x0000u, {0x18u,                          // $00:8000 CLC
+                     0xFBu,                          //          XCE
+                     0xE2u, 0x30u,                   //          SEP #$30      (m=8, x=8)
+                     0x22u, 0x08u, 0x80u, 0x02u,     // $00:8004 JSL $02:8008
+                     0x5Cu, 0x00u, 0x80u, 0x02u});   // $00:8008 JML $02:8000
+  put(rom, 0x10000u, {0xC2u, 0x10u,                  // $02:8000 REP #$10      (x=16)
+                      0xA2u, 0x00u, 0x00u,           // $02:8002 LDX #$0000
+                      0x7Cu, 0x00u, 0x81u,           // $02:8005 JMP (!$8100,X)
+                      0xA2u, 0x12u, 0xEAu,           // $02:8008 LDX #$EA12, or LDX #$12 and NOP
+                      0x7Cu, 0x00u, 0x81u});         // $02:800B JMP (!$8100,X)
+  put(rom, 0x10100u, {0x08u, 0x80u});                // $02:8100 the table: $02:8008
+  put(rom, 0x10112u, {0x00u, 0x00u});                // $02:8112 $02:0000
+  const CartridgeDisassembly d = disassembleWithoutSound(rom);
+  const Line* ldx = codeLineAt(regionNamed(d, "bank_02.asm").listing, 0x028008u);
+  ASSERT_NE(ldx, nullptr);
+  EXPECT_EQ(ldx->instruction.text, "LDX #$EA12");
+  const auto refused = [](const CartridgeDisassembly& t) {
+    return std::count_if(t.notes.begin(), t.notes.end(), [](const std::string& note) {
+      return note.rfind("derived $02:0000 from $02:800B", 0) == 0;
+    });
+  };
+  EXPECT_EQ(refused(d), 0) << renderManifest(d);
+  const CartridgeDisassembly second = againFromTheManifest(rom, d);
+  EXPECT_EQ(refused(second), 0);
+  EXPECT_EQ(renderManifest(second), renderManifest(d));
 }
 
 TEST(RomDisasm, TheManifestNamesTheImageItWasWrittenFor) {
@@ -2186,7 +2494,7 @@ TEST(RomLandedFiles, ATileSheetCarriesItsDepthAndTheRunsPalette) {
   EXPECT_EQ(fourBit->depth, 4u);
   EXPECT_EQ(twoBit->depth, 2u);
   EXPECT_EQ(sprites->depth, 4u);
-  // Palette 0 of the depth, as the run held it: sixteen greys, five bits
+  // Palette 0 of the depth, as the run held it: sixteen grays, five bits
   // spread to eight, the top bit of entry five ignored.
   ASSERT_EQ(fourBit->palette.size(), 16u * 4u);
   for (std::size_t i = 0; i < 16; ++i) {
@@ -2899,6 +3207,44 @@ TEST(RomDisasm, AnEnumeratedPieceOfAnotherClassJoinsTheRecordedFile) {
   EXPECT_EQ(manifest.find(" by sub_008D00 A=$0004 "), std::string::npos);
 }
 
+// A refused piece's note names a file as the tree finally writes it. Over the
+// lifting cartridge's run, a kept line from `$00:9040` lies across the VRAM
+// file at `$00:9000` and the palette at `$00:9200`, and is refused; a kept line
+// from `$00:9100` then joins the palette and widens it to start at `$00:9100`,
+// which renames it, and its form names it a palette again. The note names the
+// file under that path, once.
+TEST(RomDisasm, ARefusedPieceNamesTheFileTheTreeFinallyWrites) {
+  const std::vector<std::uint8_t> rom = liftingImage();
+  CartridgeRequest request;
+  request.assets = {
+      ManifestAsset{.file = "enumerated/00_9040.bin",
+                    .first = 0x009040u,
+                    .bytes = 0x1C8u,
+                    .classes = {RegisterClass::Vram},
+                    .also = {},
+                    .kind = MovedKind::Enumerated},
+      ManifestAsset{.file = "enumerated/00_9100.bin",
+                    .first = 0x009100u,
+                    .bytes = 0x108u,
+                    .classes = {RegisterClass::Vram},
+                    .also = {},
+                    .kind = MovedKind::Enumerated},
+  };
+  const CartridgeDisassembly d = lifted(rom, request);
+  const AssetFile* widened = assetNamed(d, "cgram/00_9100.pal");
+  ASSERT_NE(widened, nullptr) << renderManifest(d);
+  EXPECT_EQ(widened->first, 0x009100u);
+  EXPECT_EQ(assetNamed(d, "cgram/00_9200.pal"), nullptr);
+  const auto refused = std::count_if(d.notes.begin(), d.notes.end(),
+                                     [](const std::string& note) { return note.find("lies across") != std::string::npos; });
+  EXPECT_EQ(refused, 1);
+  EXPECT_NE(std::find(d.notes.begin(), d.notes.end(),
+                      "asset enumerated/00_9040.bin: its source at $00:9040 lies across vram/00_9000.bin and "
+                      "cgram/00_9100.pal; not lifted"),
+            d.notes.end())
+      << renderManifest(d);
+}
+
 TEST(RomDisasm, AnEnumeratedLineIsWrittenPerFileExtentClassAndOutcome) {
   const std::vector<std::string> lines = linesStarting(renderManifest(enumeratingLift()), "enumerated ");
   EXPECT_EQ(lines.size(), 17u);
@@ -3169,6 +3515,630 @@ TEST(RomDisasm, TheToolkitsRunsLeaveTheRecordedRangesAsTheyWere) {
   ASSERT_NE(kept, d.moved.end());
   EXPECT_EQ(kept->times, 3u);
   EXPECT_EQ(d.moved.size(), enumeratingLift().moved.size() + 1u);
+}
+
+// ---- a disassembly handed a host's run ---------------------------------------------
+//
+// A host that ran the cartridge itself hands the disassembly its ObservedRun's
+// observation: the program file and the manifest are the ones the disassembly
+// writes making the same run itself, the plan of routines to run again and its
+// notes among them, but for the values a planned routine is run for, since no
+// routine is run again over a handed run.
+
+namespace {
+
+// One script for every example: buttons pressed and let go over the first
+// frames. No example has a script of its own.
+InputScript handedScript() {
+  std::string error;
+  const std::optional<InputScript> parsed =
+      parseInputScript("frame 2 1 b\nframe 4 1 none\nframe 6 1 start\nframe 8 1 start b\nframe 10 1 none\n", error);
+  EXPECT_TRUE(parsed.has_value()) << error;
+  return parsed.value_or(InputScript{});
+}
+
+struct HandedRun {
+  RunObservation observation;
+  std::vector<std::string> notes;
+};
+
+// A host's run: the machine stepped for `cycles`, each frame's pads presented
+// after the step that wrapped the beam, as the disassembly's own run presents them.
+HandedRun hostsRun(std::span<const std::uint8_t> rom, std::uint64_t cycles, const InputScript& input) {
+  Snes machine{SnesConfig{.rom = rom}};
+  ObservedRun run{machine, rom};
+  const auto present = [&](std::uint32_t frame) {
+    machine.setJoypad(JoypadPort::One, input.padAt(JoypadPort::One, frame));
+    machine.setJoypad(JoypadPort::Two, input.padAt(JoypadPort::Two, frame));
+  };
+  std::uint32_t frame = 0;
+  present(frame);
+  std::uint64_t spent = 0;
+  while (spent < cycles) {
+    spent += machine.step();
+    if (run.frame() != frame) {
+      frame = run.frame();
+      present(frame);
+    }
+  }
+  HandedRun out;
+  out.observation = run.finish(out.notes);
+  return out;
+}
+
+CartridgeRequest exampleRequest(std::span<const std::uint8_t> rom) {
+  CartridgeRequest request;
+  request.rom = rom;
+  request.bootMasterCycles = 20u * kRunFrame;
+  request.runMasterCycles = 12u * kRunFrame;
+  return request;
+}
+
+// A disassembly handed `handed`. Asked for a run of its own as well, that run
+// would see nothing, so a tree that matches was not made from it; not asked,
+// the handed run is the disassembly's run all the same.
+CartridgeDisassembly disassembleHanded(std::span<const std::uint8_t> rom, const HandedRun& handed,
+                                       bool askedToRun = true) {
+  CartridgeRequest given = exampleRequest(rom);
+  given.observeRun = askedToRun;
+  given.runMasterCycles = 1;
+  given.observed = &handed.observation;
+  given.observedNotes = handed.notes;
+  return disassembleCartridge(given);
+}
+
+}  // namespace
+
+TEST(RomDisasm, AHostsRunWritesTheTreeTheDisassemblysOwnRunWrites) {
+  const InputScript script = handedScript();
+  std::vector<std::string> unplanned;
+  for (const examples::Example& example : examples::examples()) {
+    const std::vector<std::uint8_t> rom = example.build();
+    CartridgeRequest own = exampleRequest(rom);
+    own.observeRun = true;
+    own.input = script;
+    const CartridgeDisassembly ran = disassembleCartridge(own);
+    if (ran.enumeration.planned != 0) continue;
+    unplanned.emplace_back(example.name);
+    const HandedRun hosted = hostsRun(rom, own.runMasterCycles, script);
+    const CartridgeDisassembly handed = disassembleHanded(rom, hosted);
+    EXPECT_EQ(renderProgramFile(handed), renderProgramFile(ran)) << example.name;
+    const std::string manifest = renderManifest(handed);
+    EXPECT_EQ(manifest, renderManifest(ran)) << example.name;
+    ASSERT_EQ(handed.sound.has_value(), ran.sound.has_value()) << example.name;
+    if (ran.sound) {
+      EXPECT_EQ(renderSoundProgramFile(handed), renderSoundProgramFile(ran)) << example.name;
+    }
+    const CartridgeDisassembly unasked = disassembleHanded(rom, hosted, false);
+    EXPECT_EQ(renderProgramFile(unasked), renderProgramFile(handed)) << example.name << ", not asked to run";
+    EXPECT_EQ(renderManifest(unasked), manifest) << example.name << ", not asked to run";
+  }
+  EXPECT_EQ(unplanned, (std::vector<std::string>{"three_bank", "uploading", "cop_vector", "straddling_upload", "dispatching",
+                                                 "stalled_jump", "unreadable_pointer", "button_dispatch", "mixed", "waiting",
+                                                 "transfer", "ram_code", "hdma", "irq", "frame_press", "proving", "moving",
+                                                 "lifting", "wrapping", "mirrored", "running_bank", "staging", "declaring",
+                                                 "landing", "drawing", "bare_window", "chip_half", "second_pass"}));
+}
+
+TEST(RomDisasm, AHostsRunPlansNoRoutine) {
+  const std::vector<std::uint8_t> rom = examples::enumeratingImage();
+  CartridgeRequest own = exampleRequest(rom);
+  own.observeRun = true;
+  const CartridgeDisassembly ran = disassembleCartridge(own);
+  ASSERT_GT(ran.enumeration.planned, 0u) << "the disassembly's own run plans the loaders";
+  ASSERT_FALSE(ran.enumerated.empty());
+  const CartridgeDisassembly handed = disassembleHanded(rom, hostsRun(rom, own.runMasterCycles, InputScript{}));
+  EXPECT_EQ(handed.enumeration.planned, 0u);
+  EXPECT_EQ(handed.enumeration.run, 0u);
+  EXPECT_TRUE(handed.enumerated.empty());
+  EXPECT_EQ(renderManifest(handed).find("\nenumerated "), std::string::npos);
+  EXPECT_FALSE(handed.moved.empty()) << "the handed run's findings are there all the same";
+}
+
+TEST(RomDisasm, TheTreesRequestIsReadFromItsDirectory) {
+  const std::vector<std::uint8_t> rom = examples::dispatchingImage();
+  const std::filesystem::path dir = std::filesystem::temp_directory_path() / "snaggletooth-tree-request-test";
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+  std::filesystem::create_directories(dir);
+
+  // An empty directory: no manifest, the defaults, and a reader over it.
+  bool found = true;
+  std::string error;
+  std::optional<CartridgeRequest> empty = treeRequest(rom, dir, found, error);
+  ASSERT_TRUE(empty.has_value()) << error;
+  EXPECT_FALSE(found);
+  EXPECT_EQ(empty->rom.data(), rom.data());
+  EXPECT_TRUE(empty->entries.empty());
+  EXPECT_TRUE(empty->regions.empty());
+  EXPECT_FALSE(empty->observeRun);
+  ASSERT_TRUE(static_cast<bool>(empty->readFile));
+  EXPECT_FALSE(empty->readFile("project.snagifest").has_value());
+
+  // A tree: the manifest's entries, file split and earlier runs' findings.
+  CartridgeRequest first;
+  first.rom = rom;
+  first.captureSound = false;
+  first.observeRun = true;
+  first.runMasterCycles = 4u * kRunFrame;
+  first.entries = {TraceEntry{.address = 0x008000u, .mode = Cpu65816Mode::reset(), .name = "a_person_named_it"}};
+  const CartridgeDisassembly d = disassembleCartridge(first);
+  ASSERT_TRUE(writeProject(d, dir, error)) << error;
+  const std::optional<ManifestInput> input = parseManifest(renderManifest(d), error);
+  ASSERT_TRUE(input.has_value()) << error;
+  found = false;
+  const std::optional<CartridgeRequest> tree = treeRequest(rom, dir, found, error);
+  ASSERT_TRUE(tree.has_value()) << error;
+  EXPECT_TRUE(found);
+  ASSERT_EQ(tree->entries.size(), input->entries.size());
+  ASSERT_FALSE(tree->entries.empty());
+  for (std::size_t i = 0; i < input->entries.size(); ++i) {
+    EXPECT_EQ(tree->entries[i].address, input->entries[i].address);
+    EXPECT_EQ(tree->entries[i].name, input->entries[i].name);
+  }
+  ASSERT_EQ(tree->regions.size(), input->regions.size());
+  ASSERT_FALSE(tree->regions.empty());
+  for (std::size_t i = 0; i < input->regions.size(); ++i) EXPECT_EQ(tree->regions[i].file, input->regions[i].file);
+  ASSERT_EQ(tree->reached.size(), input->reached.size());
+  ASSERT_FALSE(tree->reached.empty()) << "every indirect form the cartridge takes";
+  for (std::size_t i = 0; i < input->reached.size(); ++i) EXPECT_TRUE(sameSighting(tree->reached[i], input->reached[i]));
+  EXPECT_EQ(tree->ran.size(), input->ran.size());
+  EXPECT_EQ(tree->moved.size(), input->moved.size());
+  EXPECT_EQ(tree->assets.size(), input->assets.size());
+  EXPECT_EQ(tree->derived.size(), input->derived.size());
+  ASSERT_TRUE(static_cast<bool>(tree->readFile));
+  const std::optional<std::string> manifest = tree->readFile("project.snagifest");
+  ASSERT_TRUE(manifest.has_value());
+  EXPECT_EQ(*manifest, renderManifest(d));
+
+  // A manifest that does not parse.
+  {
+    std::ofstream out(dir / "project.snagifest", std::ios::binary | std::ios::trunc);
+    out << "entry nowhere\n";
+  }
+  error.clear();
+  EXPECT_FALSE(treeRequest(rom, dir, found, error).has_value());
+  EXPECT_TRUE(found);
+  EXPECT_EQ(error.rfind((dir / "project.snagifest").string() + ": ", 0), 0u) << error;
+  EXPECT_GT(error.size(), (dir / "project.snagifest").string().size() + 2u);
+
+  // One written for another image.
+  ASSERT_TRUE(writeProject(d, dir, error)) << error;
+  std::vector<std::uint8_t> other = rom;
+  other[0x7FDEu] = static_cast<std::uint8_t>(other[0x7FDEu] + 1u);  // the checksum's low byte
+  error.clear();
+  EXPECT_FALSE(treeRequest(other, dir, found, error).has_value());
+  EXPECT_EQ(error, (dir / "project.snagifest").string() + ": " + manifestMismatch(*input, other)) << error;
+  EXPECT_FALSE(manifestMismatch(*input, other).empty());
+
+  // The records under `runs/`: the run's own, read with the manifest and
+  // without it, and one written for another image refused by its path.
+  ASSERT_TRUE(d.record.has_value());
+  const std::optional<CartridgeRequest> recorded = treeRequest(rom, dir, found, error);
+  ASSERT_TRUE(recorded.has_value()) << error;
+  ASSERT_TRUE(recorded->records != nullptr);
+  ASSERT_EQ(recorded->records->size(), 1u);
+  EXPECT_TRUE(recorded->records->front() == *d.record);
+  std::filesystem::remove(dir / "project.snagifest", ec);
+  const std::optional<CartridgeRequest> unnamed = treeRequest(rom, dir, found, error);
+  ASSERT_TRUE(unnamed.has_value()) << error;
+  EXPECT_FALSE(found);
+  ASSERT_TRUE(unnamed->records != nullptr) << "read with no manifest";
+  EXPECT_EQ(unnamed->records->size(), 1u);
+  // Only checked, the records are not read, and the request holds none.
+  const std::optional<CartridgeRequest> checked = treeRequest(rom, dir, found, error, {}, TreeRecords::Checked);
+  ASSERT_TRUE(checked.has_value()) << error;
+  EXPECT_TRUE(checked->records == nullptr);
+  // Each record decompressed is told.
+  std::vector<std::string> told;
+  ASSERT_TRUE(treeRequest(rom, dir, found, error, [&](const Progress& p) { told.emplace_back(p.stage); }).has_value());
+  ASSERT_EQ(told.size(), 1u);
+  // The size is the file's, in whole kB under a megabyte.
+  const std::uintmax_t packed = std::filesystem::file_size(dir / "runs" / "0001.snagrun.zst");
+  ASSERT_LT(packed, 1'000'000u);
+  EXPECT_EQ(told[0], "decompressing runs/0001.snagrun.zst (" + std::to_string((packed + 500u) / 1000u) + " kB)");
+  ASSERT_TRUE(writeRecord(*d.record, other, dir, error)) << error;
+  error.clear();
+  EXPECT_FALSE(treeRequest(rom, dir, found, error, {}, TreeRecords::Checked).has_value());
+  EXPECT_EQ(error.rfind((dir / "runs" / "0002.snagrun.zst").string() + ": the record was written for an image with", 0), 0u)
+      << error;
+  error.clear();
+  EXPECT_FALSE(treeRequest(rom, dir, found, error).has_value());
+  EXPECT_EQ(error.rfind((dir / "runs" / "0002.snagrun.zst").string() + ": the record was written for an image with", 0), 0u)
+      << error;
+
+  std::filesystem::remove_all(dir, ec);
+}
+
+TEST(RomDisasm, AHandedRunNotesTheProvenTransfersItNeverStarted) {
+  // The transfers the code proves from work RAM are read against the handed
+  // run's findings as against the disassembly's own.
+  const std::vector<std::uint8_t> rom = provenFromWorkRamImage();
+  const CartridgeDisassembly d = disassembleHanded(rom, hostsRun(rom, 357'954u, InputScript{}), false);
+  const auto noted = [&](std::string_view text) {
+    return std::any_of(d.notes.begin(), d.notes.end(), [&](const std::string& n) { return n.find(text) != std::string::npos; });
+  };
+  EXPECT_TRUE(noted("channel 1: the code proves $7E:2000 increment bytes 16; the run wrote the extent and never started"))
+      << renderManifest(d);
+  EXPECT_TRUE(noted("channel 2: the code proves $7E:3000 increment bytes 8; nothing wrote the extent in the run"))
+      << renderManifest(d);
+}
+
+TEST(RomDisasm, TheTreesRequestCarriesEveryLineTheManifestKeeps) {
+  // Three trees between them hold every kind of line the request reads back.
+  const std::filesystem::path dir = std::filesystem::temp_directory_path() / "snaggletooth-tree-lines-test";
+  std::size_t ran = 0, moved = 0, assets = 0, derived = 0;
+  for (const std::vector<std::uint8_t>& rom :
+       {examples::runningBankImage(), examples::movingImage(), examples::provingImage()}) {
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    CartridgeRequest first;
+    first.rom = rom;
+    first.captureSound = false;
+    first.observeRun = true;
+    first.runMasterCycles = 4u * kRunFrame;
+    const CartridgeDisassembly d = disassembleCartridge(first);
+    std::string error;
+    ASSERT_TRUE(writeProject(d, dir, error)) << error;
+    const std::optional<ManifestInput> input = parseManifest(renderManifest(d), error);
+    ASSERT_TRUE(input.has_value()) << error;
+    bool found = false;
+    const std::optional<CartridgeRequest> tree = treeRequest(rom, dir, found, error);
+    ASSERT_TRUE(tree.has_value()) << error;
+    ASSERT_TRUE(found);
+    ASSERT_EQ(tree->ran.size(), input->ran.size());
+    for (std::size_t i = 0; i < input->ran.size(); ++i) EXPECT_TRUE(sameLanding(tree->ran[i], input->ran[i]));
+    ASSERT_EQ(tree->moved.size(), input->moved.size());
+    for (std::size_t i = 0; i < input->moved.size(); ++i) {
+      EXPECT_TRUE(sameRange(tree->moved[i], input->moved[i]));
+      EXPECT_EQ(tree->moved[i].times, input->moved[i].times);
+    }
+    ASSERT_EQ(tree->assets.size(), input->assets.size());
+    for (std::size_t i = 0; i < input->assets.size(); ++i) EXPECT_EQ(tree->assets[i].file, input->assets[i].file);
+    ASSERT_EQ(tree->derived.size(), input->derived.size());
+    for (std::size_t i = 0; i < input->derived.size(); ++i) {
+      EXPECT_EQ(tree->derived[i].target, input->derived[i].target);
+      EXPECT_EQ(tree->derived[i].site, input->derived[i].site);
+    }
+    ran += input->ran.size();
+    moved += input->moved.size();
+    assets += input->assets.size();
+    derived += input->derived.size();
+    std::filesystem::remove_all(dir, ec);
+  }
+  EXPECT_GT(ran, 0u);
+  EXPECT_GT(moved, 0u);
+  EXPECT_GT(assets, 0u);
+  EXPECT_GT(derived, 0u);
+}
+
+// ---- the records a tree keeps ---------------------------------------------------
+
+namespace {
+
+// Every file under `dir` by its path relative to it, and its bytes.
+std::map<std::string, std::string> filesUnder(const std::filesystem::path& dir) {
+  std::map<std::string, std::string> files;
+  for (const auto& entry : std::filesystem::recursive_directory_iterator(dir)) {
+    if (!entry.is_regular_file()) continue;
+    std::ifstream in(entry.path(), std::ios::binary);
+    files[std::filesystem::relative(entry.path(), dir).generic_string()] =
+        std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  }
+  return files;
+}
+
+// The records under a tree's `runs/`.
+std::size_t recordsUnder(const std::filesystem::path& dir) {
+  std::size_t count = 0;
+  std::error_code ec;
+  for (std::filesystem::directory_iterator it(dir / "runs", ec), end; !ec && it != end; it.increment(ec)) ++count;
+  return count;
+}
+
+// A disassembly over the tree in `dir`, made from its request as the tools
+// make one, with a run of `runFrames` under `script` — none for zero — and
+// written there.
+CartridgeDisassembly intoTree(const std::vector<std::uint8_t>& rom, const std::filesystem::path& dir,
+                              const InputScript& script, std::uint64_t runFrames = 12u) {
+  bool found = false;
+  std::string error;
+  std::optional<CartridgeRequest> request = treeRequest(rom, dir, found, error);
+  EXPECT_TRUE(request.has_value()) << error;
+  if (!request) return {};
+  request->bootMasterCycles = 20u * kRunFrame;
+  request->observeRun = runFrames != 0u;
+  request->runMasterCycles = std::max<std::uint64_t>(runFrames * kRunFrame, 1u);
+  request->input = script;
+  const CartridgeDisassembly d = disassembleCartridge(*request);
+  EXPECT_TRUE(writeProject(d, dir, error)) << error;
+  return d;
+}
+
+InputScript scriptOf(std::string_view text) {
+  std::string error;
+  const std::optional<InputScript> parsed = parseInputScript(text, error);
+  EXPECT_TRUE(parsed.has_value()) << error;
+  return parsed.value_or(InputScript{});
+}
+
+// A manifest's lines of the kinds the runs found, each without its count.
+std::vector<std::string> foundLines(const std::string& manifest) {
+  static const std::set<std::string> kKinds = {"reached", "ran",    "moved",    "seen",   "landed", "walked",
+                                               "staged",  "origin", "streamed", "sample", "asset"};
+  std::vector<std::string> lines;
+  std::size_t at = 0;
+  while (at < manifest.size()) {
+    const std::size_t end = manifest.find('\n', at);
+    std::string line = manifest.substr(at, end == std::string::npos ? std::string::npos : end - at);
+    at = end == std::string::npos ? manifest.size() : end + 1u;
+    const std::vector<std::string> words = text::tokens(line);
+    if (words.empty() || kKinds.count(words[0]) == 0) continue;
+    std::string kept;
+    for (std::size_t i = 0; i < words.size(); ++i) {
+      if (words[i] == "times" && i + 1u < words.size()) {
+        ++i;
+        continue;
+      }
+      kept += (kept.empty() ? "" : " ") + words[i];
+    }
+    lines.push_back(kept);
+  }
+  return lines;
+}
+
+// Whether `joined` holds the line, or, for a `seen` line, a line of its site
+// holding every value it names.
+bool holdsLine(const std::vector<std::string>& joined, const std::string& line) {
+  if (std::find(joined.begin(), joined.end(), line) != joined.end()) return true;
+  const std::vector<std::string> words = text::tokens(line);
+  if (words.size() != 4u || words[0] != "seen") return false;
+  const auto values = [](const std::string& field) {
+    std::set<std::string> out;
+    const std::size_t equals = field.find('=');
+    std::size_t from = equals + 1u;
+    while (from <= field.size()) {
+      const std::size_t bar = field.find('|', from);
+      out.insert(field.substr(from, bar == std::string::npos ? std::string::npos : bar - from));
+      if (bar == std::string::npos) break;
+      from = bar + 1u;
+    }
+    return out;
+  };
+  return std::any_of(joined.begin(), joined.end(), [&](const std::string& other) {
+    const std::vector<std::string> theirs = text::tokens(other);
+    if (theirs.size() != 4u || theirs[0] != "seen" || theirs[1] != words[1]) return false;
+    for (std::size_t f = 2; f < 4; ++f) {
+      const std::set<std::string> mine = values(words[f]);
+      const std::set<std::string> held = values(theirs[f]);
+      if (!std::includes(held.begin(), held.end(), mine.begin(), mine.end())) return false;
+    }
+    return true;
+  });
+}
+
+// Every image byte a disassembly lifts into a file.
+std::set<std::size_t> liftedBytes(const CartridgeDisassembly& d) {
+  std::set<std::size_t> bytes;
+  for (const AssetFile& asset : d.assets) {
+    for (std::size_t i = 0; i < asset.bytes.size(); ++i) bytes.insert(asset.romOffset + i);
+  }
+  return bytes;
+}
+
+}  // namespace
+
+TEST(RomRecords, TheSameRunTwiceIntoOneDirectoryWritesTheSameTreeAndOneRecord) {
+  const std::filesystem::path dir = std::filesystem::temp_directory_path() / "snaggletooth-records-same-test";
+  for (const examples::Example& example : examples::examples()) {
+    const std::string name(example.name);
+    if (name != "enumerating" && name != "drawing" && name != "button_dispatch") continue;
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    const std::vector<std::uint8_t> rom = example.build();
+    const InputScript script = scriptOf("frame 2 1 start\nframe 4 1 none\n");
+    const CartridgeDisassembly first = intoTree(rom, dir, script);
+    ASSERT_TRUE(first.record.has_value()) << name;
+    const std::map<std::string, std::string> before = filesUnder(dir);
+    EXPECT_EQ(recordsUnder(dir), 1u) << name;
+    const CartridgeDisassembly second = intoTree(rom, dir, script);
+    const std::map<std::string, std::string> after = filesUnder(dir);
+    EXPECT_EQ(after.size(), before.size()) << name;
+    for (const auto& [file, bytes] : before) {
+      const auto again = after.find(file);
+      ASSERT_NE(again, after.end()) << name << ": " << file;
+      EXPECT_EQ(again->second, bytes) << name << ": " << file;
+    }
+    EXPECT_EQ(recordsUnder(dir), 1u) << name;
+    if (name == "enumerating") {
+      EXPECT_FALSE(second.enumerated.empty()) << "the outcomes are joined once";
+      EXPECT_EQ(before.count("runs/0001.snagrun.zst"), 1u);
+      EXPECT_FALSE(first.record->enumerationNotes.empty());
+    }
+    std::filesystem::remove_all(dir, ec);
+  }
+}
+
+TEST(RomRecords, ATreeOfTwoRunsHoldsWhatEachRunFound) {
+  const std::filesystem::path dir = std::filesystem::temp_directory_path() / "snaggletooth-records-two-test";
+  const std::filesystem::path alone = std::filesystem::temp_directory_path() / "snaggletooth-records-alone-test";
+  struct Pair {
+    std::vector<std::uint8_t> rom;
+    std::string first;
+    std::string second;
+    std::uint64_t secondFrames;
+  };
+  const std::vector<Pair> pairs = {
+      {examples::buttonDispatchImage(), "frame 2 1 start\nframe 4 1 none\n", "frame 2 1 a\nframe 4 1 none\n", 12u},
+      {examples::drawingImage(), "", "", 3u},
+      {examples::enumeratingImage(), "", "", 3u},
+  };
+  bool differed = false;
+  for (const Pair& pair : pairs) {
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::remove_all(alone, ec);
+    // Each run alone, then both into one directory.
+    const CartridgeDisassembly firstAlone = intoTree(pair.rom, alone, scriptOf(pair.first));
+    std::filesystem::remove_all(alone, ec);
+    const CartridgeDisassembly secondAlone = intoTree(pair.rom, alone, scriptOf(pair.second), pair.secondFrames);
+    intoTree(pair.rom, dir, scriptOf(pair.first));
+    const CartridgeDisassembly joined = intoTree(pair.rom, dir, scriptOf(pair.second), pair.secondFrames);
+    EXPECT_EQ(recordsUnder(dir), 2u);
+    const std::vector<std::string> joinedLines = foundLines(renderManifest(joined));
+    const std::set<std::size_t> joinedBytes = liftedBytes(joined);
+    for (const CartridgeDisassembly* own : {&firstAlone, &secondAlone}) {
+      for (const std::string& line : foundLines(renderManifest(*own))) {
+        const bool asset = line.rfind("asset ", 0) == 0;
+        EXPECT_TRUE(holdsLine(joinedLines, line) || asset) << line;
+      }
+      for (const std::size_t byte : liftedBytes(*own)) EXPECT_EQ(joinedBytes.count(byte), 1u) << byte;
+    }
+    differed = differed || foundLines(renderManifest(firstAlone)) != foundLines(renderManifest(secondAlone));
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::remove_all(alone, ec);
+  }
+  EXPECT_TRUE(differed) << "two of the runs found different things";
+}
+
+TEST(RomRecords, ARecordsOutcomesAndTheEnumerationsNotesStandInTheTree) {
+  const std::filesystem::path dir = std::filesystem::temp_directory_path() / "snaggletooth-records-outcomes-test";
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+  const std::vector<std::uint8_t> rom = examples::enumeratingImage();
+  const CartridgeDisassembly first = intoTree(rom, dir, InputScript{});
+  ASSERT_TRUE(first.record.has_value());
+  ASSERT_FALSE(first.record->enumerationNotes.empty());
+  ASSERT_FALSE(first.enumerated.empty());
+  // The enumeration's notes stand in the tree of the run that made them.
+  for (const std::string& note : first.record->enumerationNotes) EXPECT_TRUE(anyNote(first, note)) << note;
+
+  // A record whose first outcome holds a value no run gives: the next tree's
+  // outcome holds it beside the second run's own.
+  std::string error;
+  std::optional<std::vector<RunRecord>> records = readRecords(dir, rom, error);
+  ASSERT_TRUE(records.has_value()) << error;
+  ASSERT_EQ(records->size(), 1u);
+  RunRecord edited = records->front();
+  EnumeratedRun& outcome = edited.observation.enumerated.front();
+  const std::uint32_t extra = outcome.bits == 8u ? 0xFEu : 0xFFFEu;
+  ASSERT_EQ(std::find(outcome.values.begin(), outcome.values.end(), extra), outcome.values.end());
+  outcome.values.push_back(extra);
+  edited.enumerationNotes.push_back("enumerate sub_008100: a note only the record holds");
+  std::filesystem::remove(dir / "runs" / "0001.snagrun.zst", ec);
+  ASSERT_TRUE(writeRecord(edited, rom, dir, error)) << error;
+
+  const CartridgeDisassembly again = intoTree(rom, dir, InputScript{});
+  ASSERT_GT(again.enumeration.planned, 0u) << "the second run ran";
+  const auto held = std::find_if(again.enumerated.begin(), again.enumerated.end(), [&](const EnumeratedRun& run) {
+    return run.routine == outcome.routine && run.extents == outcome.extents;
+  });
+  ASSERT_NE(held, again.enumerated.end());
+  EXPECT_NE(std::find(held->values.begin(), held->values.end(), extra), held->values.end());
+  EXPECT_TRUE(anyNote(again, "enumerate sub_008100: a note only the record holds"));
+  for (const std::string& note : first.record->enumerationNotes) EXPECT_TRUE(anyNote(again, note)) << note;
+
+  // Made from the records alone, the tree says both the records' notes.
+  const CartridgeDisassembly kept = intoTree(rom, dir, InputScript{}, 0u);
+  EXPECT_TRUE(anyNote(kept, "enumerate sub_008100: a note only the record holds"));
+  for (const std::string& note : first.record->enumerationNotes) EXPECT_TRUE(anyNote(kept, note)) << note;
+  std::filesystem::remove_all(dir, ec);
+}
+
+TEST(RomRecords, ATreeMadeFromItsRecordsAloneIsTheTreeTheRunWrote) {
+  const std::filesystem::path dir = std::filesystem::temp_directory_path() / "snaggletooth-records-norun-test";
+  for (const std::vector<std::uint8_t>& rom : {examples::buttonDispatchImage(), examples::enumeratingImage()}) {
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    const CartridgeDisassembly ran = intoTree(rom, dir, scriptOf("frame 2 1 start\nframe 4 1 none\n"));
+    const std::map<std::string, std::string> before = filesUnder(dir);
+    const CartridgeDisassembly kept = intoTree(rom, dir, InputScript{}, 0u);
+    EXPECT_FALSE(kept.record.has_value()) << "a disassembly with no run of its own keeps no record";
+    EXPECT_EQ(kept.enumeration.planned, 0u);
+    EXPECT_EQ(filesUnder(dir), before);
+    EXPECT_EQ(renderManifest(kept), renderManifest(ran));
+    std::filesystem::remove_all(dir, ec);
+  }
+}
+
+TEST(RomRecords, AKeptStagedLineWiderThanThePieceTheRunLiftsKeepsItsBytes) {
+  const CartridgeDisassembly ran = stagedLift();
+  const AssetFile* narrow = assetNamed(ran, "vram/00_9100.bin");
+  ASSERT_NE(narrow, nullptr) << renderManifest(ran);
+  CartridgeRequest request;
+  request.assets = {ManifestAsset{.file = "vram/wide.bin",
+                                  .first = 0x009100u,
+                                  .bytes = narrow->bytes.size() + 4u,
+                                  .classes = {RegisterClass::Vram},
+                                  .also = {},
+                                  .kind = MovedKind::Staged}};
+  const CartridgeDisassembly d = stagedLift(request);
+  const AssetFile* wide = assetNamed(d, "vram/wide.bin");
+  ASSERT_NE(wide, nullptr) << renderManifest(d);
+  EXPECT_EQ(wide->first, 0x009100u);
+  EXPECT_GE(wide->bytes.size(), narrow->bytes.size() + 4u);
+  EXPECT_EQ(assetNamed(d, "vram/00_9100.bin"), nullptr) << "the two are one file";
+}
+
+TEST(RomRecords, ASheetNoLandingAndATableNoWalkDescribesKeepTheFormTheyHaveOnDisk) {
+  const std::filesystem::path dir = std::filesystem::temp_directory_path() / "snaggletooth-records-sheet-test";
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+  const std::vector<std::uint8_t> rom = examples::drawingImage();
+  const CartridgeDisassembly drawn = intoTree(rom, dir, InputScript{});
+  std::vector<const AssetFile*> sheets;
+  std::vector<const AssetFile*> tables;
+  for (const AssetFile& asset : drawn.assets) {
+    if (asset.file.rfind("tiles/", 0) == 0 && asset.file.ends_with(".png")) sheets.push_back(&asset);
+    if (asset.file.rfind("hdma/", 0) == 0 && asset.file.ends_with(".hdma")) tables.push_back(&asset);
+  }
+  ASSERT_FALSE(sheets.empty()) << renderManifest(drawn);
+  ASSERT_FALSE(tables.empty()) << renderManifest(drawn);
+  std::filesystem::remove_all(dir / "runs", ec);
+  ASSERT_FALSE(std::filesystem::exists(dir / "runs"));
+
+  // A run too short to carry anything: the sheets' lines are all that is left.
+  bool found = false;
+  std::string error;
+  std::optional<CartridgeRequest> request = treeRequest(rom, dir, found, error);
+  ASSERT_TRUE(request.has_value()) << error;
+  request->observeRun = true;
+  request->runMasterCycles = 1u;
+  request->bootMasterCycles = 20u * kRunFrame;
+  const CartridgeDisassembly uncarried = disassembleCartridge(*request);
+  EXPECT_TRUE(uncarried.landed.empty());
+  EXPECT_TRUE(uncarried.walked.empty());
+  for (const AssetFile* table : tables) {
+    const AssetFile* kept = assetNamed(uncarried, table->file);
+    ASSERT_NE(kept, nullptr) << table->file << "\n" << renderManifest(uncarried);
+    EXPECT_EQ(kept->unit, table->unit) << table->file;
+    EXPECT_EQ(kept->indirect, table->indirect) << table->file;
+    EXPECT_EQ(kept->written, table->written) << table->file;
+    EXPECT_FALSE(anyNote(uncarried, table->file)) << table->file;
+  }
+  for (const AssetFile* sheet : sheets) {
+    const AssetFile* kept = assetNamed(uncarried, sheet->file);
+    ASSERT_NE(kept, nullptr) << sheet->file << "\n" << renderManifest(uncarried);
+    EXPECT_EQ(kept->depth, sheet->depth) << sheet->file;
+    EXPECT_EQ(kept->palette, sheet->palette) << sheet->file;
+    EXPECT_EQ(kept->written, sheet->written) << sheet->file;
+    EXPECT_FALSE(anyNote(uncarried, sheet->file)) << sheet->file;
+  }
+  // Without the file on disk the sheet and the table are bytes, and say why.
+  for (const AssetFile* sheet : sheets) std::filesystem::remove(dir / sheet->file, ec);
+  for (const AssetFile* table : tables) std::filesystem::remove(dir / table->file, ec);
+  const CartridgeDisassembly missing = disassembleCartridge(*request);
+  for (const AssetFile* sheet : sheets) {
+    const std::string bin = sheet->file.substr(0, sheet->file.size() - 4u) + ".bin";
+    EXPECT_NE(assetNamed(missing, bin), nullptr) << bin;
+    EXPECT_TRUE(anyNote(missing, bin + ": no landing names its depth; written as bytes")) << bin;
+  }
+  for (const AssetFile* table : tables) {
+    const std::string bin = table->file.substr(0, table->file.size() - 5u) + ".bin";
+    EXPECT_NE(assetNamed(missing, bin), nullptr) << bin;
+    EXPECT_TRUE(anyNote(missing, bin + ": no walk names its unit; written as bytes")) << bin;
+  }
+  std::filesystem::remove_all(dir, ec);
 }
 
 }  // namespace snaggletooth::disasm

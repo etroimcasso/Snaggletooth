@@ -3,7 +3,9 @@
 #include <algorithm>
 #include <array>
 #include <deque>
+#include <functional>
 #include <initializer_list>
+#include <iterator>
 #include <map>
 #include <set>
 #include <string>
@@ -52,6 +54,18 @@ Values unionOf(const Values& a, const Values& b) {
   if (!a.known || !b.known) {
     if (!a.known && !b.known && a.symbol && a.symbol == b.symbol) return a;
     return zeros(zeroBitsOf(a, 32) & zeroBitsOf(b, 32));
+  }
+  // Two sets that each stand sorted and distinct, as `settle` leaves a set, are
+  // merged in one pass; any other pair is settled whole.
+  const auto ascending = [](const std::vector<std::uint32_t>& v) {
+    return std::adjacent_find(v.begin(), v.end(), std::greater_equal<>()) == v.end();
+  };
+  if (ascending(a.values) && ascending(b.values)) {
+    std::vector<std::uint32_t> out;
+    out.reserve(a.values.size() + b.values.size());
+    std::set_union(a.values.begin(), a.values.end(), b.values.begin(), b.values.end(), std::back_inserter(out));
+    if (out.size() > kMostValues) return Values::none();
+    return Values{true, std::move(out), std::nullopt, 0};
   }
   std::vector<std::uint32_t> out(a.values);
   out.insert(out.end(), b.values.begin(), b.values.end());
@@ -1229,10 +1243,21 @@ void probe(const Graph& graph, const ImageReader& image, const StackReach& stack
 
 }  // namespace
 
-Dataflow::Dataflow(const Program& program, const std::vector<FlowEntry>& entries,
-                   const std::vector<Sighting>& sightings, ImageReader image, Canonical canonical,
+Dataflow::Dataflow(const Program& program, const std::vector<FlowEntry>& givenEntries,
+                   const std::vector<Sighting>& givenSightings, ImageReader image, Canonical canonical,
                    StackReach stack)
     : program_(program), before_(program.nodes.size()) {
+  // The entries by address, two at one address in the order given, and the
+  // sightings by site then target, so the order the caller found them in does
+  // not reach the worklist.
+  std::vector<FlowEntry> entries = givenEntries;
+  std::stable_sort(entries.begin(), entries.end(),
+                   [](const FlowEntry& a, const FlowEntry& b) { return a.address < b.address; });
+  std::vector<Sighting> sightings = givenSightings;
+  std::sort(sightings.begin(), sightings.end(), [](const Sighting& a, const Sighting& b) {
+    if (a.site != b.site) return a.site < b.site;
+    return a.target < b.target;
+  });
   const std::size_t count = program.nodes.size();
   Graph graph{program, canonical, {}, {}, {}};
   graph.sightingsOf.resize(count);

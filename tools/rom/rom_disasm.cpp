@@ -1,10 +1,12 @@
 #include "rom/rom_disasm.h"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <map>
 #include <set>
 #include <stdexcept>
@@ -394,20 +396,21 @@ std::vector<PortLanding> landingsOf(const CartridgeDisassembly& out, const Moved
   return landings;
 }
 
-// The directory a VRAM file takes from where its bytes landed: `maps` when
-// every landing the run saw drawn lies in a layer's screen, `tiles` when every
-// one lies in a name base or the sprite tiles, and `vram` when a landing was
-// never drawn (and so has no area), lies in no area, lies under Mode 7, mixes
-// the two, or when there is none.
+// The directory a VRAM file takes from where its bytes were drawn: `maps` when
+// every landing the runs saw drawn lies in a layer's screen, `tiles` when every
+// one lies in a name base or the sprite tiles, and `vram` when a drawn landing
+// lies in no area, lies under Mode 7, or mixes the two, or when no landing was
+// drawn. A landing never drawn says nothing of what the memory was used as, and
+// is passed over.
 std::string_view vramDirectory(const std::vector<Piece>& group) {
   bool any = false;
   bool maps = true;
   bool tiles = true;
   for (const Piece& piece : group) {
     for (const PortLanding& landing : piece.landings) {
-      if (landing.memory != PortMemory::Vram) continue;
+      if (landing.memory != PortMemory::Vram || !landing.shown) continue;
       any = true;
-      if (landing.areas == 0u) return "vram";  // shown in no area, or never shown, which has none
+      if (landing.areas == 0u) return "vram";  // drawn, and in no area
       if ((landing.areas & ~kAreaTilemaps) != 0u) maps = false;
       if ((landing.areas & ~kAreaTiles) != 0u) tiles = false;
     }
@@ -673,10 +676,12 @@ std::vector<std::uint8_t> sheetPalette(std::span<const std::uint8_t> cgram, unsi
 }
 
 // What a group of pieces says about the form their file can take: the depths
-// every VRAM landing was read at together, whether the tile areas met are
-// the sprite tiles alone, the palette the first read landing names, whether
-// every shown VRAM landing lies under Mode 7, the distinct walks of the table
-// pieces, and whether every stream piece is exactly the bytes it carried.
+// every VRAM landing was read at together, whether the tile areas the drawn
+// landings met are the sprite tiles alone, the palette the first read landing
+// names, whether every drawn VRAM landing lies under Mode 7, the distinct walks
+// of the table pieces, and whether every stream piece is exactly the bytes it
+// carried. A landing never drawn says nothing of the areas, the palette or Mode
+// 7, and is passed over for them.
 struct FormFacts {
   std::uint8_t depths = 0;
   bool anyVram = false;
@@ -696,9 +701,10 @@ FormFacts factsOf(std::vector<Piece>::const_iterator first, std::vector<Piece>::
       if (landing.memory != PortMemory::Vram) continue;
       facts.anyVram = true;
       facts.depths |= landing.depths;
+      if (!landing.shown) continue;
+      facts.anyShownVram = true;
       if ((landing.areas & kAreaTiles) != kAreaSprites || (landing.areas & ~kAreaTiles) != 0u) facts.spritesOnly = false;
-      if (landing.shown) facts.anyShownVram = true;
-      if (!landing.shown || landing.areas != kAreaMode7) facts.mode7Only = false;
+      if (landing.areas != kAreaMode7) facts.mode7Only = false;
       if (!facts.palette && landing.palette) facts.palette = landing.palette;
     }
     for (const Walk& walk : piece->walks) {
@@ -825,19 +831,77 @@ std::optional<Form> formOfExtension(const std::string& extension) {
   return std::nullopt;
 }
 
+// Whether the disassembly has a run of its own: one it makes, or one a host
+// handed it.
+bool ownRun(const CartridgeRequest& r) { return r.observeRun || r.observed != nullptr; }
+
+// Whether the disassembly is made from any run: its own, or one a record the
+// tree holds kept.
+bool hasRun(const CartridgeRequest& r) { return ownRun(r) || (r.records && !r.records->empty()); }
+
+// The depth and the palette of a tile sheet, read from the file on disk, or
+// the reason it cannot be: false with `reason` set.
+bool sheetFromDisk(AssetFile& asset, const CartridgeRequest& request, std::string& reason) {
+  const std::optional<std::string> file = request.readFile ? request.readFile(asset.file) : std::nullopt;
+  if (!file) {
+    reason = "the tree holds no such file to take the depth and the palette from";
+    return false;
+  }
+  const formats::PngImage image = formats::decodePng(
+      std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(file->data()), file->size()));
+  if (!image.ok() || (image.image.bitDepth != 2u && image.image.bitDepth != 4u && image.image.bitDepth != 8u)) {
+    reason = image.ok() ? "the file on disk is a " + std::to_string(image.image.bitDepth) + "-bit sheet, not 2, 4 or 8"
+                        : "the file on disk does not read as a tile sheet: " + image.error;
+    return false;
+  }
+  asset.depth = image.image.bitDepth;
+  asset.palette = image.image.palette;
+  if (asset.palette.size() < (std::size_t{4} << asset.depth)) {
+    std::vector<std::uint8_t> filled = ramp(std::size_t{1} << asset.depth);
+    std::copy(asset.palette.begin(), asset.palette.end(), filled.begin());
+    asset.palette = std::move(filled);
+  }
+  return true;
+}
+
+// The unit and the form of a table, read from the first line of its file on
+// disk, or the reason they cannot be: false with `reason` set.
+bool tableFromDisk(AssetFile& asset, const CartridgeRequest& request, std::string& reason) {
+  const std::optional<std::string> file = request.readFile ? request.readFile(asset.file) : std::nullopt;
+  if (!file) {
+    reason = "the tree holds no such file to take the unit from";
+    return false;
+  }
+  // The first line: `unit <1|2|4> direct|indirect`.
+  const std::string firstLine = file->substr(0, file->find('\n'));
+  const std::vector<std::string> words = text::tokens(firstLine);
+  const bool wellFormed = words.size() == 3 && words[0] == "unit" &&
+                          (words[1] == "1" || words[1] == "2" || words[1] == "4") &&
+                          (words[2] == "direct" || words[2] == "indirect");
+  if (!wellFormed) {
+    reason = "the file on disk does not open with `unit <1|2|4> direct|indirect`";
+    return false;
+  }
+  asset.unit = static_cast<unsigned>(words[1][0] - '0');
+  asset.indirect = words[2] == "indirect";
+  return true;
+}
+
 // With a run, the form follows from the directory the landings named and the
-// facts the run kept. Without one, the manifest's path names the form — the
+// facts the runs kept. Without one, the manifest's path names the form — the
 // run that wrote it chose it — and the facts a tile sheet and a table need
-// are read from the file on disk.
+// are read from the file on disk. A sheet no landing describes and a table no
+// walk describes, with a run or without, take those facts from the file on
+// disk.
 FormChoice chooseForm(AssetFile& asset, const FormFacts& facts, const CartridgeDisassembly& out,
                       const CartridgeRequest& request) {
   FormChoice choice;
   const std::string_view directory = directoryOf(asset.file);
   const bool source = asset.kind == MovedKind::Staged || asset.kind == MovedKind::Enumerated ||
-                      (request.observeRun && !facts.wholeCarried);
+                      (hasRun(request) && !facts.wholeCarried);
   if (source) return choice;  // the bytes are what a routine read, not what it built
   const std::string kept = extensionOf(asset.file);
-  if (!request.observeRun) {
+  if (!hasRun(request)) {
     choice.form = formOfExtension(kept).value_or(Form::Bin);
     choice.expected = choice.form != Form::Bin;
   } else if (directory == "maps") {
@@ -856,7 +920,22 @@ FormChoice chooseForm(AssetFile& asset, const FormFacts& facts, const CartridgeD
     return choice;  // `vram/`, `apu/`, `staged/`, a block an entry points at: bytes as they are
   }
   if (choice.form == Form::Tiles) {
-    if (request.observeRun) {
+    if (!hasRun(request)) {
+      // Without a run the sheet on disk says its depth and its palette.
+      if (!sheetFromDisk(asset, request, choice.reason)) {
+        choice.form = Form::Bin;
+        return choice;
+      }
+    } else if (facts.depths == 0u) {
+      // No landing describes the sheet: the file on disk does, where the tree
+      // holds one that reads.
+      std::string unread;
+      if (!sheetFromDisk(asset, request, unread)) {
+        choice.form = Form::Bin;
+        choice.reason = "no landing names its depth";
+        return choice;
+      }
+    } else {
       const std::optional<unsigned> depth = landingDepth(PortLanding{.memory = PortMemory::Vram,
                                                                      .lowest = 0,
                                                                      .highest = 0,
@@ -866,65 +945,36 @@ FormChoice chooseForm(AssetFile& asset, const FormFacts& facts, const CartridgeD
                                                                      .palette = std::nullopt});
       if (!depth) {
         choice.form = Form::Bin;
-        choice.reason = facts.depths == 0u ? "no landing names its depth" : "its landings were read at two depths";
+        choice.reason = "its landings were read at two depths";
         return choice;
       }
       asset.depth = *depth;
       asset.palette = facts.palette ? sheetPalette(out.palettes[*facts.palette], *depth, facts.spritesOnly)
                                     : ramp(std::size_t{1} << *depth);
-    } else {
-      // Without a run the sheet on disk says its depth and its palette.
-      const std::optional<std::string> file = request.readFile ? request.readFile(asset.file) : std::nullopt;
-      if (!file) {
-        choice.form = Form::Bin;
-        choice.reason = "the tree holds no such file to take the depth and the palette from";
-        return choice;
-      }
-      const formats::PngImage image = formats::decodePng(
-          std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(file->data()), file->size()));
-      if (!image.ok() || (image.image.bitDepth != 2u && image.image.bitDepth != 4u && image.image.bitDepth != 8u)) {
-        choice.form = Form::Bin;
-        choice.reason = image.ok() ? "the file on disk is a " + std::to_string(image.image.bitDepth) + "-bit sheet, not 2, 4 or 8"
-                                   : "the file on disk does not read as a tile sheet: " + image.error;
-        return choice;
-      }
-      asset.depth = image.image.bitDepth;
-      asset.palette = image.image.palette;
-      if (asset.palette.size() < (std::size_t{4} << asset.depth)) {
-        std::vector<std::uint8_t> filled = ramp(std::size_t{1} << asset.depth);
-        std::copy(asset.palette.begin(), asset.palette.end(), filled.begin());
-        asset.palette = std::move(filled);
-      }
     }
   } else if (choice.form == Form::Hdma) {
-    if (request.observeRun) {
+    if (!hasRun(request)) {
+      if (!tableFromDisk(asset, request, choice.reason)) {
+        choice.form = Form::Bin;
+        return choice;
+      }
+    } else if (facts.walks.empty()) {
+      // No walk describes the table: the file on disk does, where the tree
+      // holds one that reads.
+      std::string unread;
+      if (!tableFromDisk(asset, request, unread)) {
+        choice.form = Form::Bin;
+        choice.reason = "no walk names its unit";
+        return choice;
+      }
+    } else {
       if (facts.walks.size() != 1u) {
         choice.form = Form::Bin;
-        choice.reason = facts.walks.empty() ? "no walk names its unit" : "the engine walked it under two units";
+        choice.reason = "the engine walked it under two units";
         return choice;
       }
       asset.unit = facts.walks.front().unit;
       asset.indirect = facts.walks.front().indirect;
-    } else {
-      const std::optional<std::string> file = request.readFile ? request.readFile(asset.file) : std::nullopt;
-      if (!file) {
-        choice.form = Form::Bin;
-        choice.reason = "the tree holds no such file to take the unit from";
-        return choice;
-      }
-      // The first line: `unit <1|2|4> direct|indirect`.
-      const std::string firstLine = file->substr(0, file->find('\n'));
-      const std::vector<std::string> words = text::tokens(firstLine);
-      const bool wellFormed = words.size() == 3 && words[0] == "unit" &&
-                              (words[1] == "1" || words[1] == "2" || words[1] == "4") &&
-                              (words[2] == "direct" || words[2] == "indirect");
-      if (!wellFormed) {
-        choice.form = Form::Bin;
-        choice.reason = "the file on disk does not open with `unit <1|2|4> direct|indirect`";
-        return choice;
-      }
-      asset.unit = static_cast<unsigned>(words[1][0] - '0');
-      asset.indirect = words[2] == "indirect";
     }
   }
   if (asset.bytes.size() < unitOf(choice.form, asset.depth, asset.unit, asset.indirect)) {
@@ -1047,11 +1097,21 @@ std::vector<StagedSpan> stagedSpans(const CartridgeDisassembly& out) {
   return spans;
 }
 
+// The staged files, and the file each origin asked about so far came from: an
+// origin's answer is read from the files alone, so it is the answer however
+// many bytes of however many contents carry that origin.
+struct Suppliers {
+  std::vector<StagedSpan> spans;
+  std::map<ir::OriginSet, std::optional<std::size_t>> known;
+};
+
 // The staged file one byte of a content came from: the one holding the most
 // of the byte's origin — the image bytes the byte was computed from — and the
 // first in address order among equals; nothing when no staged file holds any
 // of it, which is a byte the routine made itself.
-std::optional<std::size_t> supplierOf(const ir::OriginSet& origin, const std::vector<StagedSpan>& spans) {
+std::optional<std::size_t> supplierOf(const ir::OriginSet& origin, Suppliers& suppliers) {
+  if (const auto known = suppliers.known.find(origin); known != suppliers.known.end()) return known->second;
+  const std::vector<StagedSpan>& spans = suppliers.spans;
   std::optional<std::size_t> best;
   std::size_t most = 0;
   for (std::size_t s = 0; s < spans.size(); ++s) {
@@ -1066,6 +1126,7 @@ std::optional<std::size_t> supplierOf(const ir::OriginSet& origin, const std::ve
       most = held;
     }
   }
+  suppliers.known.emplace(origin, best);
   return best;
 }
 
@@ -1074,11 +1135,12 @@ std::optional<std::size_t> supplierOf(const ir::OriginSet& origin, const std::ve
 // the first in address order among equals — and only when that file supplied
 // more of the bytes than no file did. A content the routine made more of than
 // any source did is the routine's, and belongs to no file.
-std::optional<std::size_t> sourceOf(const CarriedContent& content, const std::vector<StagedSpan>& spans) {
+std::optional<std::size_t> sourceOf(const CarriedContent& content, Suppliers& suppliers) {
+  const std::vector<StagedSpan>& spans = suppliers.spans;
   std::map<std::size_t, std::uint32_t> supplied;  // by span, so ascending is address order
   std::uint32_t own = 0;
   for (const ContentOrigin& run : content.byteOrigins) {
-    if (const std::optional<std::size_t> supplier = supplierOf(run.origin, spans)) {
+    if (const std::optional<std::size_t> supplier = supplierOf(run.origin, suppliers)) {
       supplied[*supplier] += run.bytes;
     } else {
       own += run.bytes;
@@ -1140,20 +1202,36 @@ std::string combinedText(const std::vector<const SourceContent*>& items) {
   return joined;
 }
 
+// Tells the request's sink that `stage` begins, and answers whether the
+// request's `stop` ends the disassembly there.
+bool told(const CartridgeRequest& request, std::string_view stage) {
+  if (request.progress) request.progress(Progress{.stage = stage, .spent = 0, .budget = 0});
+  return request.stop && request.stop();
+}
+
 // Writes the previews: beside a source a routine built its data from, one per
 // form, every distinct content the run attributed to the source and of that
 // form combined in the order the run first carried each; beside a Mode 7
 // file, its tiles and its map; and after all of those, beside every file
 // holding a source of what the toolkit's run of a routine built, one per form
 // of what its kept values built.
-void writePreviews(CartridgeDisassembly& out, const std::vector<FormFacts>& facts) {
+void writePreviews(CartridgeDisassembly& out, const std::vector<FormFacts>& facts, const CartridgeRequest& request) {
+  // The stage, told again as the work goes and the request's `stop` asked each
+  // time: true leaves the previews as they stand, with `out.stopped` set.
+  const auto tell = [&] {
+    if (request.progress) request.progress(Progress{.stage = "drawing the previews", .spent = 0, .budget = 0});
+    if (request.stop && request.stop()) out.stopped = true;
+    return out.stopped;
+  };
   out.previews.clear();
+  if (tell()) return;
   // Every content with a form, under its one source, in the order carried.
-  const std::vector<StagedSpan> spans = stagedSpans(out);
+  Suppliers suppliers{.spans = stagedSpans(out), .known = {}};
   std::vector<SourceContent> contents;
   for (const StagedRange& range : out.staged) {
+    if (tell()) return;
     for (const CarriedContent& content : range.contents) {
-      const std::optional<std::size_t> source = sourceOf(content, spans);
+      const std::optional<std::size_t> source = sourceOf(content, suppliers);
       if (!source) continue;
       std::optional<ContentForm> form = formOfContent(out, content);
       if (!form) continue;
@@ -1163,7 +1241,11 @@ void writePreviews(CartridgeDisassembly& out, const std::vector<FormFacts>& fact
   std::stable_sort(contents.begin(), contents.end(), [](const SourceContent& a, const SourceContent& b) {
     return a.content->order < b.content->order;
   });
+  // The contents of each source, in that order.
+  std::vector<std::vector<const SourceContent*>> ofSource(out.assets.size());
+  for (const SourceContent& item : contents) ofSource[item.source].push_back(&item);
   for (std::size_t i = 0; i < out.assets.size(); ++i) {
+    if (tell()) return;
     const AssetFile& asset = out.assets[i];
     const std::string stem = stemOf(asset.file);
     if (asset.kind == MovedKind::Staged) {
@@ -1171,10 +1253,9 @@ void writePreviews(CartridgeDisassembly& out, const std::vector<FormFacts>& fact
       // every content of the source in that form.
       std::vector<std::string> forms;
       std::map<std::string, std::vector<const SourceContent*>> byForm;
-      for (const SourceContent& item : contents) {
-        if (item.source != i) continue;
-        if (byForm.find(item.form.form) == byForm.end()) forms.push_back(item.form.form);
-        byForm[item.form.form].push_back(&item);
+      for (const SourceContent* const item : ofSource[i]) {
+        if (byForm.find(item->form.form) == byForm.end()) forms.push_back(item->form.form);
+        byForm[item->form.form].push_back(item);
       }
       for (const std::string& form : forms) {
         const std::vector<const SourceContent*>& items = byForm[form];
@@ -1625,21 +1706,15 @@ void liftAssets(CartridgeDisassembly& out, const CartridgeRequest& request) {
     }
   }
 
-  // A file the shadow named in an earlier run, kept as its line records it
-  // when nothing this pass lifted covers its bytes: its evidence is written
-  // fresh by a run, and the line is what keeps the file. A `staged` or
-  // `stream` line's `also` classes are kept with it, by the file's first byte.
+  // A file the shadow named in an earlier run is lifted again as its line
+  // records it. Where a piece this pass lifts shares a byte with it, the two
+  // are one file holding the bytes of both. A `staged` or `stream` line's
+  // `also` classes are kept with it, by the file's first byte.
   std::map<std::size_t, std::vector<RegisterClass>> keptAlso;
   for (const ManifestAsset& kept : request.assets) {
     if (kept.kind != MovedKind::Staged && kept.kind != MovedKind::Stream && kept.kind != MovedKind::Enumerated) continue;
     const std::optional<std::size_t> offset = romOffset(board, kept.first, imageBytes);
     if (!offset || *offset + kept.bytes > imageBytes) continue;
-    const auto overlaps = [&](const Piece& piece) {
-      return piece.offset < *offset + kept.bytes && *offset < piece.offset + piece.length;
-    };
-    const bool covered = std::any_of(pieces.begin(), pieces.end(), overlaps) ||
-                         std::any_of(toolkit.begin(), toolkit.end(), overlaps);
-    if (covered) continue;
     if ((kept.kind == MovedKind::Staged || kept.kind == MovedKind::Stream) && !kept.also.empty()) {
       keptAlso[*offset] = kept.also;
     }
@@ -1823,8 +1898,12 @@ void liftAssets(CartridgeDisassembly& out, const CartridgeRequest& request) {
   // first byte. A class of the piece the run's transfers never reached is
   // written after `also` on the file's line. A piece that overlaps two files,
   // or would move or reform the one it overlaps, is refused with a note naming
-  // the file. Pieces that overlap no such file are grouped among
-  // themselves into files of their own kind, `enumerated`. Every piece of an
+  // the file as the tree finally writes it, said once every file has its path:
+  // a later piece can widen and rename the file a refusal names, a person's
+  // path can replace its name and its form sets its extension, and two
+  // refusals that then read alike are one note. Pieces that overlap no such
+  // file are grouped among themselves into files of their own kind,
+  // `enumerated`. Every piece of an
   // outcome that is lifted records its file once per extent and class, in the
   // order the pieces are taken.
   std::sort(toolkit.begin(), toolkit.end(), pieceBefore);
@@ -1854,6 +1933,15 @@ void liftAssets(CartridgeDisassembly& out, const CartridgeRequest& request) {
     }
     return "asset " + address24(romAddress(board.map, piece.offset).value_or(0));
   };
+  // A refusal waiting for the files' final names: the text before the files,
+  // the files it names, and the text after, each `{}` in it the place of the
+  // next file.
+  struct Refusal {
+    std::string head;
+    std::vector<std::size_t> assets;
+    std::string tail;
+  };
+  std::vector<Refusal> refusals;
   std::vector<Piece> rest;
   for (const Piece& piece : toolkit) {
     const std::size_t pieceEnd = piece.offset + piece.length;
@@ -1869,8 +1957,9 @@ void liftAssets(CartridgeDisassembly& out, const CartridgeRequest& request) {
     const std::string head = pieceHead(piece) + ": its source at " +
                              address24(romAddress(board.map, piece.offset).value_or(0)) + " ";
     if (overlapping.size() > 1) {
-      refuse(head + "lies across " + out.assets[overlapping[0]].file + " and " + out.assets[overlapping[1]].file +
-             "; not lifted");
+      refusals.push_back(Refusal{.head = head,
+                                 .assets = {overlapping[0], overlapping[1]},
+                                 .tail = "lies across {} and {}; not lifted"});
       continue;
     }
     const std::size_t g = overlapping.front();
@@ -1884,9 +1973,10 @@ void liftAssets(CartridgeDisassembly& out, const CartridgeRequest& request) {
       with.push_back(piece);
       const std::string_view moved = vramDirectory(with);
       if (vramDirectory(groups[g]) != moved) {
-        refuse(head + "would move " + asset.file + " to " + std::string(moved) + "/; not lifted");
+        refusals.push_back(Refusal{
+            .head = head, .assets = {g}, .tail = "would move {} to " + std::string(moved) + "/; not lifted"});
       } else {
-        refuse(head + "would change the form of " + asset.file + "; not lifted");
+        refusals.push_back(Refusal{.head = head, .assets = {g}, .tail = "would change the form of {}; not lifted"});
       }
       continue;
     }
@@ -1970,11 +2060,14 @@ void liftAssets(CartridgeDisassembly& out, const CartridgeRequest& request) {
     out.assets = std::move(sortedAssets);
     facts = std::move(sortedFacts);
     for (PendingLift& lift : lifts) lift.asset = placeOf[lift.asset];
+    for (Refusal& refusal : refusals) {
+      for (std::size_t& asset : refusal.assets) asset = placeOf[asset];
+    }
   }
 
-  // A person's path for a file lifted again. A file the shadow named that
-  // nothing lifted again was re-lifted from its line above, or was covered by
-  // a wider file this pass lifted, whose name is its own.
+  // A person's path for a file lifted again. A file the shadow named that is
+  // not lifted again as its line records it was joined above to a wider file
+  // this pass lifted, whose name is its own, or was refused with a note.
   std::vector<bool> namedByAPerson(out.assets.size(), false);
   for (const ManifestAsset& named : request.assets) {
     const auto found = std::find_if(out.assets.begin(), out.assets.end(), [&](const AssetFile& a) {
@@ -1997,11 +2090,26 @@ void liftAssets(CartridgeDisassembly& out, const CartridgeRequest& request) {
   for (std::size_t i = 0; i < out.assets.size(); ++i) {
     applyForm(out, out.assets[i], facts[i], request, namedByAPerson[i]);
   }
+  // The toolkit's refused pieces, each naming its files by the paths the tree
+  // writes them under.
+  for (const Refusal& refusal : refusals) {
+    std::string text = refusal.head;
+    std::size_t next = 0;
+    for (std::size_t at = 0; at < refusal.tail.size(); ++at) {
+      if (refusal.tail.compare(at, 2, "{}") == 0 && next < refusal.assets.size()) {
+        text += out.assets[refusal.assets[next++]].file;
+        ++at;
+      } else {
+        text += refusal.tail[at];
+      }
+    }
+    refuse(text);
+  }
   for (const PendingLift& lift : lifts) {
     out.enumeratedLifts.push_back(CartridgeDisassembly::EnumeratedLift{
         .file = out.assets[lift.asset].file, .run = lift.run, .extent = lift.extent, .cls = lift.cls});
   }
-  writePreviews(out, facts);
+  writePreviews(out, facts, request);
 }
 
 // The file of the tree that holds `length` image bytes from `offset` whole: a
@@ -2171,14 +2279,24 @@ CartridgeDisassembly disassembleCartridge(const CartridgeRequest& request) {
     it = regions.erase(it);
   }
 
-  // Per region: the entries gathered so far, and whether a trace is owed.
+  // Per region: the entries gathered so far, each in the class of the evidence
+  // that found it, and whether a trace is owed. The list a trace starts from is
+  // built from the classes in a fixed order (`entryList`), so the first arrival
+  // at an address is decided by what reached it and not by when.
   struct Pending {
-    std::vector<Address> entries;
-    std::vector<Context> contexts;
-    std::set<std::pair<Address, std::uint32_t>> seen;
-    std::map<Address, std::string> symbols;
+    using Key = std::pair<Address, std::uint32_t>;  // the placed address and the context's bits
+    std::vector<Key> fixed;        // the vectors, then a person's entries, in their order
+    std::set<Key> reached;         // what the runs saw the indirect jumps take
+    std::set<Key> ran;             // where the runs landed without an instruction naming it
+    std::set<Key> derived;         // what the bytes prove, read back and derived
+    std::set<Key> own;             // what this trace carried in from another region
+    std::set<Key> seen;            // every key above
+    std::array<std::map<Key, bool>, 5> calls;  // per class: whether an arrival of that class at the key calls it
+    std::map<Address, bool> called;  // whether anything that reaches the address calls it
+    std::map<Address, std::string> given;  // a vector's or a person's name, the first given
     bool owed = false;
   };
+  enum class EntryClass { Fixed, Reached, Ran, Derived, Own };
   std::vector<Pending> pending(regions.size());
   auto regionOf = [&](Address address) -> std::optional<std::size_t> {
     for (std::size_t i = 0; i < regions.size(); ++i) {
@@ -2186,19 +2304,66 @@ CartridgeDisassembly disassembleCartridge(const CartridgeRequest& request) {
     }
     return std::nullopt;
   };
-  // Adds an entry to the region that holds it: nothing when no region does, false
-  // when the region already had that address under that context, true when it
-  // is new and the region is owed a trace for it.
-  auto add = [&](Address home, Context context, const std::string& name) -> std::optional<bool> {
+  // Adds an entry, in its class, to the region that holds it: nothing when no
+  // region does, false when the region already had that address under that
+  // context in any class, true when it is new and the region is owed a trace
+  // for it. `call` says whether the evidence calls the address; `givenName` is
+  // a vector's or a person's name, kept for the fixed class alone.
+  auto add = [&](EntryClass kind, Address home, Context context, bool call,
+                 const std::string& givenName) -> std::optional<bool> {
     const std::optional<std::size_t> index = regionOf(home);
     if (!index) return std::nullopt;
     Pending& p = pending[*index];
-    if (!name.empty() && p.symbols.find(home) == p.symbols.end()) p.symbols[home] = name;
-    if (!p.seen.insert({home, context.bits}).second) return false;
-    p.entries.push_back(home);
-    p.contexts.push_back(context);
+    const Pending::Key key{home, context.bits};
+    switch (kind) {
+      case EntryClass::Fixed:
+        if (!givenName.empty()) p.given.emplace(home, givenName);
+        if (std::find(p.fixed.begin(), p.fixed.end(), key) == p.fixed.end()) p.fixed.push_back(key);
+        break;
+      case EntryClass::Reached:
+        p.reached.insert(key);
+        break;
+      case EntryClass::Ran:
+        p.ran.insert(key);
+        break;
+      case EntryClass::Derived:
+        p.derived.insert(key);
+        break;
+      case EntryClass::Own:
+        p.own.insert(key);
+        break;
+    }
+    bool& classCalls = p.calls[static_cast<std::size_t>(kind)][key];
+    classCalls = classCalls || call;
+    bool& anyCalls = p.called[home];
+    anyCalls = anyCalls || call;
+    if (!p.seen.insert(key).second) return false;
     p.owed = true;
     return true;
+  };
+  // The entries a region's trace starts from: the vectors and a person's
+  // entries as given, then what the runs reached, where they landed, what the
+  // bytes derive and what the trace carried in from other regions, each of the
+  // last four by placed address then context. A key already listed is not
+  // listed again.
+  const auto entryList = [](const Pending& p) {
+    std::vector<Pending::Key> list;
+    std::set<Pending::Key> listed;
+    const auto take = [&](const Pending::Key& key) {
+      if (listed.insert(key).second) list.push_back(key);
+    };
+    for (const Pending::Key& key : p.fixed) take(key);
+    for (const std::set<Pending::Key>* kind : {&p.reached, &p.ran, &p.derived, &p.own}) {
+      for (const Pending::Key& key : *kind) take(key);
+    }
+    return list;
+  };
+  // The name an address carries: a vector's or a person's; else `sub_` when
+  // anything that reaches it calls it, and `loc_` otherwise.
+  const auto resolveName = [](const Pending& p, Address home) -> std::string {
+    if (const auto found = p.given.find(home); found != p.given.end()) return found->second;
+    const auto flag = p.called.find(home);
+    return (flag != p.called.end() && flag->second ? "sub_" : "loc_") + hex(home, 6);
   };
 
   std::vector<TraceEntry> entries = vectorTraceEntries(*header);
@@ -2216,7 +2381,7 @@ CartridgeDisassembly disassembleCartridge(const CartridgeRequest& request) {
   }
   // What a run saw the indirect jumps take: this run's, when asked for one, and
   // every earlier run's from the manifest. Each is an entry the trace starts
-  // from, after the vectors and the person's entries, so a name a person gave a
+  // from, after the vectors and the person's entries; a name a person gave a
   // target is the one it keeps.
   std::vector<ReachedTarget> reached = request.reached;
   // Where a run landed without an instruction naming it: this run's, when
@@ -2227,18 +2392,61 @@ CartridgeDisassembly disassembleCartridge(const CartridgeRequest& request) {
   // this run's over them — a range this run saw again carries this run's count,
   // one it did not see is kept as it was.
   out.moved = request.moved;
-  // The samples the run's key-ons named, written once the files that could
+  // The samples the runs' key-ons named, written once the files that could
   // hold their bytes are known.
   std::vector<KeyedSample> keyed;
   // The first run's counts, which the second run is held to.
   std::uint64_t firstInstructions = 0;
   std::uint64_t firstDivergences = 0;
-  if (request.observeRun) {
-    RunObservation observation =
-        observeRun(request.rom, request.runMasterCycles, request.input, out.notes, request.progress);
+  // This disassembly's own run, as the run gave it: the first run's
+  // observation and notes, and later the second run's outcomes, counts and
+  // notes. Empty without a run of its own.
+  std::optional<RunRecord> own;
+  // The notes every run over the tree made, the records' in order and then
+  // this run's: each run's as it made them, without a note an earlier run made.
+  const std::span<const RunRecord> records =
+      request.records ? std::span<const RunRecord>(*request.records) : std::span<const RunRecord>();
+  const auto sayRunNotes = [&](std::vector<std::string> RunRecord::*kind, const std::vector<std::string>* last) {
+    std::set<std::string> earlier;
+    const auto say = [&](const std::vector<std::string>& notes) {
+      for (const std::string& note : notes) {
+        if (earlier.count(note) == 0) out.notes.push_back(note);
+      }
+      earlier.insert(notes.begin(), notes.end());
+    };
+    for (const RunRecord& record : records) say(record.*kind);
+    if (last != nullptr) say(*last);
+  };
+  if (hasRun(request)) {
+    // A host's run is taken as it was handed over, its notes where this
+    // disassembly's own run would put them.
+    if (ownRun(request)) {
+      own.emplace();
+      if (request.observed != nullptr) {
+        own->observation = *request.observed;
+        own->notes.assign(request.observedNotes.begin(), request.observedNotes.end());
+      } else {
+        own->observation =
+            observeRun(request.rom, request.runMasterCycles, request.input, own->notes, request.progress);
+      }
+      firstInstructions = own->observation.instructions;
+      firstDivergences = own->observation.divergences;
+    }
+    sayRunNotes(&RunRecord::notes, own ? &own->notes : nullptr);
+    // What the tree is made from: every record joined in order, and this run
+    // joined to them — unless it is a run a record already holds, which is
+    // not counted twice (`foldRecords`).
+    RunObservation observation;
+    if (records.empty()) {
+      observation = request.recordRun ? own->observation : std::move(own->observation);
+    } else if (!own) {
+      observation = foldRecords(records).observation;
+    } else {
+      std::vector<RunRecord> runs(records.begin(), records.end());
+      runs.push_back(RunRecord{.observation = own->observation, .notes = {}, .enumerationNotes = {}});
+      observation = foldRecords(runs).observation;
+    }
     keyed = std::move(observation.samples);
-    firstInstructions = observation.instructions;
-    firstDivergences = observation.divergences;
     for (const ReachedTarget& seen : observation.reached) {
       const bool known = std::any_of(reached.begin(), reached.end(), [&](const ReachedTarget& r) {
         return sameSighting(r, seen);
@@ -2257,6 +2465,7 @@ CartridgeDisassembly disassembleCartridge(const CartridgeRequest& request) {
     out.landed = std::move(observation.landed);
     out.walked = std::move(observation.walked);
     out.palettes = std::move(observation.palettes);
+    out.enumerated = std::move(observation.enumerated);
     for (const MovedRange& range : observation.moved) {
       const auto known = std::find_if(out.moved.begin(), out.moved.end(),
                                       [&](const MovedRange& m) { return sameRange(m, range); });
@@ -2290,7 +2499,7 @@ CartridgeDisassembly disassembleCartridge(const CartridgeRequest& request) {
                           " is not in the image; not traced");
       continue;
     }
-    const std::optional<bool> added = add(*home, contextOf(entry.mode), entry.name);
+    const std::optional<bool> added = add(EntryClass::Fixed, *home, contextOf(entry.mode), false, entry.name);
     if (!added) {
       out.notes.push_back("entry " + entry.name + " at " + address24(entry.address) +
                           " lies in no region; not traced");
@@ -2302,7 +2511,7 @@ CartridgeDisassembly disassembleCartridge(const CartridgeRequest& request) {
   }
   // A target a run reached, a place it landed and a destination the bytes derive
   // are each kept as the CPU arrives there, in the bank it runs in; the tree
-  // places each to trace it and to name it.
+  // places each to trace it. Each is named once the last trace is done.
   for (const ReachedTarget& seen : reached) {
     const std::optional<Address> home = canonical(board, imageBytes, seen.target);
     if (!home) {
@@ -2310,17 +2519,14 @@ CartridgeDisassembly disassembleCartridge(const CartridgeRequest& request) {
                           " is not in the image; not traced");
       continue;
     }
-    const std::string name = (seen.call ? "sub_" : "loc_") + hex(*home, 6);
-    const std::optional<bool> added = add(*home, contextOf(seen.mode), name);
+    const std::optional<bool> added = add(EntryClass::Reached, *home, contextOf(seen.mode), seen.call, {});
     if (!added) {
       out.notes.push_back("reached " + address24(seen.target) + " from " + address24(seen.site) +
                           " lies in no region; not traced");
       continue;
     }
-    // The label the target carries: a person's, when their entry named it first.
-    const std::string label = pending[*regionOf(*home)].symbols[*home];
     out.reached.push_back(ReachedTarget{
-        .target = seen.target, .mode = seen.mode, .site = seen.site, .call = seen.call, .name = label});
+        .target = seen.target, .mode = seen.mode, .site = seen.site, .call = seen.call, .name = {}});
   }
   for (const Landing& landing : ran) {
     const std::optional<Address> home = canonical(board, imageBytes, landing.target);
@@ -2329,23 +2535,24 @@ CartridgeDisassembly disassembleCartridge(const CartridgeRequest& request) {
                           " is not in the image; not traced");
       continue;
     }
-    // The CPU arrived: a location, whatever instruction took it there.
-    const std::optional<bool> added = add(*home, contextOf(landing.mode), "loc_" + hex(*home, 6));
+    // The CPU arrived: no call, whatever instruction took it there.
+    const std::optional<bool> added = add(EntryClass::Ran, *home, contextOf(landing.mode), false, {});
     if (!added) {
       out.notes.push_back("ran " + address24(landing.target) + " from " + address24(landing.site) +
                           " lies in no region; not traced");
       continue;
     }
-    const std::string label = pending[*regionOf(*home)].symbols[*home];
     out.ran.push_back(
-        Landing{.target = landing.target, .mode = landing.mode, .site = landing.site, .name = label});
+        Landing{.target = landing.target, .mode = landing.mode, .site = landing.site, .name = {}});
   }
 
   // Trace every region that is owed one, and carry each call or jump that leaves
-  // a region into the region it lands in, under the mode it was made in — until
-  // no region has a new entry.
+  // a region into the trace's own class of the region it lands in, under the
+  // mode it was made in — until no region has a new entry. A call or jump whose
+  // target lies in no region is a stop, said once.
   const Cpu65816Backend& backend = cpu65816Backend();
   std::vector<Listing> listings(regions.size());
+  std::set<std::pair<Address, std::string>> traceStops;
   auto traceOwed = [&]() {
     bool owed = true;
     while (owed) {
@@ -2359,9 +2566,11 @@ CartridgeDisassembly disassembleCartridge(const CartridgeRequest& request) {
         Request traceRequest;
         traceRequest.image = request.rom.subspan(start, length);
         traceRequest.base = region.first;
-        traceRequest.entries = pending[i].entries;
-        traceRequest.entryContexts = pending[i].contexts;
-        traceRequest.symbols = pending[i].symbols;
+        for (const auto& [place, bits] : entryList(pending[i])) {
+          traceRequest.entries.push_back(place);
+          traceRequest.entryContexts.push_back(Context{.bits = bits});
+          traceRequest.symbols[place] = resolveName(pending[i], place);
+        }
         listings[i] = trace(backend, traceRequest);
         for (const Line& line : listings[i].lines) {
           if (!line.isCode) continue;
@@ -2374,15 +2583,13 @@ CartridgeDisassembly disassembleCartridge(const CartridgeRequest& request) {
           const std::optional<Decoded> again =
               backend.decode(traceRequest.image, region.first, line.address, line.context);
           const Context after = again ? again->next : line.context;
-          const std::string prefix = instruction.flow == Flow::Call ? "sub_" : "loc_";
-          const std::optional<bool> added = add(*home, after, prefix + hex(*home, 6));
+          const std::optional<bool> added =
+              add(EntryClass::Own, *home, after, instruction.flow == Flow::Call, {});
           if (added) {
             if (*added) owed = true;
           } else {
-            out.stops.push_back(TraceStop{
-                .address = line.address,
-                .reason = "`" + instruction.text + "`: the target " + address24(*instruction.target) +
-                          " lies in no region"});
+            traceStops.emplace(line.address, "`" + instruction.text + "`: the target " +
+                                                 address24(*instruction.target) + " lies in no region");
           }
         }
       }
@@ -2395,7 +2602,7 @@ CartridgeDisassembly disassembleCartridge(const CartridgeRequest& request) {
     out.regions.clear();
     for (std::size_t i = 0; i < regions.size(); ++i) {
       Listing listing = listings[i];
-      if (pending[i].entries.empty()) {
+      if (pending[i].seen.empty()) {
         const std::size_t start = *romOffset(board, regions[i].first, imageBytes);
         const std::size_t length = static_cast<std::size_t>(regions[i].last - regions[i].first) + 1u;
         Line line;
@@ -2412,10 +2619,46 @@ CartridgeDisassembly disassembleCartridge(const CartridgeRequest& request) {
 
   // What the bytes prove the indirect jumps take: every earlier run's, read back
   // from the manifest, and then this run's, derived over the traced program —
-  // each an entry the trace starts from, after the vectors, the person's entries
-  // and the run's sightings, so a name any of those gave a target is the one it
-  // keeps. Deriving can reach code that derives more, so the trace and the
-  // analysis take turns until neither adds anything.
+  // each an entry in the derived class, which the trace starts from after the
+  // vectors, the person's entries and the run's sightings. Deriving can reach
+  // code that derives more, so the trace and the analysis take turns until
+  // neither adds anything. Each turn derives every destination again. One the
+  // tree cannot trace is said once, after the last turn, in the order of the
+  // derived lines: a destination a read-back line names, and one the last
+  // turn's proof derives. An earlier turn's proof can derive a destination from
+  // a reading a later turn replaces; no line keeps a refusal for a later pass to
+  // read back, so one only an earlier turn derived is not said.
+  using Refusals = std::set<std::tuple<Address, Address, std::string>>;
+  Refusals readBackRefused;  // what the read-back lines name that the tree cannot trace
+  Refusals provenRefused;    // what the latest turn's proof derives that the tree cannot trace
+  Refusals* refusing = &readBackRefused;
+  const auto refuseDerived = [&](Address site, Address target, std::string note) {
+    refusing->emplace(site, target, std::move(note));
+  };
+  // The trace's own class follows from the derivations: when they grow it is
+  // emptied in every region, with every listing, and the closure that follows
+  // finds it again from the other four classes alone.
+  const auto restartOwn = [&]() {
+    for (std::size_t i = 0; i < regions.size(); ++i) {
+      Pending& p = pending[i];
+      p.own.clear();
+      p.calls[static_cast<std::size_t>(EntryClass::Own)].clear();
+      p.seen.clear();
+      p.seen.insert(p.fixed.begin(), p.fixed.end());
+      for (const std::set<Pending::Key>* kind : {&p.reached, &p.ran, &p.derived}) {
+        p.seen.insert(kind->begin(), kind->end());
+      }
+      p.called.clear();
+      for (std::size_t kind = 0; kind < static_cast<std::size_t>(EntryClass::Own); ++kind) {
+        for (const auto& [key, call] : p.calls[kind]) {
+          bool& anyCalls = p.called[key.first];
+          anyCalls = anyCalls || call;
+        }
+      }
+      listings[i] = Listing{};
+      p.owed = !p.seen.empty();
+    }
+  };
   auto addDerived = [&](const std::vector<DerivedTarget>& found) {
     bool any = false;
     for (const DerivedTarget& derived : found) {
@@ -2424,63 +2667,106 @@ CartridgeDisassembly disassembleCartridge(const CartridgeRequest& request) {
       });
       if (known) continue;
       if (repeatedHalf(board, derived.target)) {
-        out.notes.push_back("derived " + address24(derived.target) + " from " + address24(derived.site) +
-                            " is a LoROM bank's lower half; not traced");
+        refuseDerived(derived.site, derived.target,
+                      "derived " + address24(derived.target) + " from " + address24(derived.site) +
+                          " is a LoROM bank's lower half; not traced");
         continue;
       }
       const std::optional<Address> home = canonical(board, imageBytes, derived.target);
       if (!home) {
-        out.notes.push_back("derived " + address24(derived.target) + " from " + address24(derived.site) +
-                            " is not in the image; not traced");
+        refuseDerived(derived.site, derived.target,
+                      "derived " + address24(derived.target) + " from " + address24(derived.site) +
+                          " is not in the image; not traced");
         continue;
       }
-      const std::string name = (derived.call ? "sub_" : "loc_") + hex(*home, 6);
-      const std::optional<bool> added = add(*home, contextOf(derived.mode), name);
+      const std::optional<bool> added =
+          add(EntryClass::Derived, *home, contextOf(derived.mode), derived.call, {});
       if (!added) {
-        out.notes.push_back("derived " + address24(derived.target) + " from " + address24(derived.site) +
-                            " lies in no region; not traced");
+        refuseDerived(derived.site, derived.target,
+                      "derived " + address24(derived.target) + " from " + address24(derived.site) +
+                          " lies in no region; not traced");
         continue;
       }
       any = any || *added;
-      const std::string label = pending[*regionOf(*home)].symbols[*home];
       out.derived.push_back(DerivedTarget{.target = derived.target,
                                           .mode = derived.mode,
                                           .site = derived.site,
                                           .pointer = derived.pointer,
                                           .call = derived.call,
-                                          .name = label});
+                                          .name = {}});
     }
     return any;
   };
+  // The full key every derived line is ordered by.
+  const auto derivedBefore = [](const DerivedTarget& a, const DerivedTarget& b) {
+    return std::tuple(a.site, a.target, a.pointer, contextOf(a.mode).bits) <
+           std::tuple(b.site, b.target, b.pointer, contextOf(b.mode).bits);
+  };
 
-  if (request.progress) request.progress(Progress{.stage = "tracing", .spent = 0, .budget = 0});
+  if (told(request, "tracing")) {
+    out.stopped = true;
+    return out;
+  }
   traceOwed();
   gatherRegions();
   std::vector<DerivedTarget> readBack = request.derived;
-  std::sort(readBack.begin(), readBack.end(), [](const DerivedTarget& a, const DerivedTarget& b) {
-    if (a.site != b.site) return a.site < b.site;
-    return a.target < b.target;
-  });
+  std::sort(readBack.begin(), readBack.end(), derivedBefore);
   if (addDerived(readBack)) {
+    restartOwn();
     traceOwed();
     gatherRegions();
-  }
-  if (request.progress) {
-    request.progress(Progress{.stage = "proving what every path reaches", .spent = 0, .budget = 0});
   }
   std::optional<ProvenProgram> proven;
   for (;;) {
+    // Told at every turn, so a caller that follows the stages hears from each.
+    if (told(request, "proving what every path reaches")) {
+      out.stopped = true;
+      return out;
+    }
     liftProgram(out, request.rom);
     proven = proveProgram(out, request.rom);
+    refusing = &provenRefused;
+    provenRefused.clear();
     if (!addDerived(derivedTargets(out, *proven))) break;
+    restartOwn();
     traceOwed();
     gatherRegions();
   }
-  std::sort(out.derived.begin(), out.derived.end(), [](const DerivedTarget& a, const DerivedTarget& b) {
-    if (a.site != b.site) return a.site < b.site;
-    if (a.target != b.target) return a.target < b.target;
-    return a.pointer < b.pointer;
-  });
+  std::sort(out.derived.begin(), out.derived.end(), derivedBefore);
+
+  // Every name, resolved once the last closure is done from everything that
+  // reached each address: the reached, ran and derived lines', and the label of
+  // every entry that heads an instruction. A call a listing decoded into its own
+  // region counts as a call of its target, as one from another region does.
+  for (std::size_t i = 0; i < regions.size(); ++i) {
+    for (const Line& line : listings[i].lines) {
+      const Instruction& instruction = line.instruction;
+      if (!line.isCode || instruction.flow != Flow::Call || !instruction.target) continue;
+      if (within(regions[i], *instruction.target)) pending[i].called[*instruction.target] = true;
+    }
+  }
+  const auto nameOf = [&](Address target) -> std::string {
+    const std::optional<Address> home = canonical(board, imageBytes, target);
+    if (!home) return {};
+    const std::optional<std::size_t> index = regionOf(*home);
+    return index ? resolveName(pending[*index], *home) : std::string();
+  };
+  for (ReachedTarget& seen : out.reached) seen.name = nameOf(seen.target);
+  for (Landing& landing : out.ran) landing.name = nameOf(landing.target);
+  for (DerivedTarget& derived : out.derived) derived.name = nameOf(derived.target);
+  for (std::size_t i = 0; i < regions.size(); ++i) {
+    std::set<Address> code;
+    for (const Line& line : listings[i].lines) {
+      if (line.isCode) code.insert(line.address);
+    }
+    for (const Pending::Key& key : pending[i].seen) {
+      if (code.count(key.first) != 0) listings[i].labels[key.first] = resolveName(pending[i], key.first);
+    }
+  }
+  gatherRegions();
+  Refusals refusals = readBackRefused;
+  refusals.insert(provenRefused.begin(), provenRefused.end());
+  for (const auto& refused : refusals) out.notes.push_back(std::get<2>(refused));
 
   // The stops: every jump or call whose successors the bytes do not name —
   // except one every destination of which the analysis derived, which is
@@ -2496,13 +2782,19 @@ CartridgeDisassembly disassembleCartridge(const CartridgeRequest& request) {
       }
     }
   }
-  std::sort(out.stops.begin(), out.stops.end(),
-            [](const TraceStop& a, const TraceStop& b) { return a.address < b.address; });
+  for (const auto& [address, reason] : traceStops) out.stops.push_back(TraceStop{.address = address, .reason = reason});
+  std::sort(out.stops.begin(), out.stops.end(), [](const TraceStop& a, const TraceStop& b) {
+    return std::tie(a.address, a.reason) < std::tie(b.address, b.reason);
+  });
 
   if (request.captureSound) {
     std::string reason;
     std::optional<UploadCapture> capture =
         captureUpload(request.rom, request.bootMasterCycles, reason, request.progress);
+    if (request.stop && request.stop()) {
+      out.stopped = true;
+      return out;
+    }
     if (!capture) {
       out.notes.push_back("no sound program: " + reason);
     } else {
@@ -2542,20 +2834,51 @@ CartridgeDisassembly disassembleCartridge(const CartridgeRequest& request) {
   // The routines that built what the run carried, run again by the toolkit
   // once for every value every path bounds their index to, from the machine
   // as the run entered them; and what the code proves about a transfer from
-  // work RAM the run never started. The second run's other findings are the
-  // first run's, which stand.
-  if (request.observeRun) {
-    const EnumerationPlan plan = enumerationPlan(out, *proven, out.notes);
-    if (!plan.routines.empty()) {
-      const RunObservation second = observeRun(request.rom, request.runMasterCycles, request.input, out.notes,
-                                               request.progress, plan, firstInstructions, firstDivergences);
-      out.enumerated = second.enumerated;
-      out.enumeration = EnumerationCount{.planned = second.variantsPlanned,
-                                         .run = second.variantsRun,
-                                         .returned = second.variantsReturned,
-                                         .confined = second.variantsConfined,
-                                         .cycles = second.enumerationCycles};
+  // work RAM the run never started. The plan is made whenever there is a run
+  // or a record, and its notes said. With a run of its own the cartridge runs
+  // again, the second run's other findings being the first run's, which stand;
+  // over a host's run the values are the host's `enumerate`, where it gives
+  // one; otherwise nothing is run. The values' outcomes join those the records
+  // hold, and their notes stand after the plan's, after the records' notes of
+  // the same kind.
+  if (hasRun(request)) {
+    std::vector<std::string> enumerationNotes;
+    out.plan = enumerationPlan(out, *proven, out.notes);
+    const EnumerationPlan& plan = out.plan;
+    std::optional<RunObservation> second;
+    if (request.observed == nullptr && own && !plan.routines.empty()) {
+      second = observeRun(request.rom, request.runMasterCycles, request.input, enumerationNotes, request.progress, plan,
+                          firstInstructions, firstDivergences);
+    } else if (request.observed != nullptr && request.enumerate && !plan.routines.empty()) {
+      second = request.enumerate(plan, enumerationNotes, request.progress);
     }
+    if (second) {
+      out.enumeration = EnumerationCount{.planned = second->variantsPlanned,
+                                         .run = second->variantsRun,
+                                         .returned = second->variantsReturned,
+                                         .confined = second->variantsConfined,
+                                         .cycles = second->enumerationCycles};
+      if (out.enumerated.empty()) {
+        out.enumerated = second->enumerated;
+      } else {
+        RunObservation joined;
+        joined.enumerated = std::move(out.enumerated);
+        RunObservation more;
+        more.enumerated = second->enumerated;
+        joinObservation(joined, more);
+        out.enumerated = std::move(joined.enumerated);
+      }
+      if (own) {
+        own->observation.enumerated = std::move(second->enumerated);
+        own->observation.variantsPlanned = second->variantsPlanned;
+        own->observation.variantsRun = second->variantsRun;
+        own->observation.variantsReturned = second->variantsReturned;
+        own->observation.variantsConfined = second->variantsConfined;
+        own->observation.enumerationCycles = second->enumerationCycles;
+      }
+    }
+    sayRunNotes(&RunRecord::enumerationNotes, own ? &enumerationNotes : nullptr);
+    if (own) own->enumerationNotes = std::move(enumerationNotes);
     noteProvenFromWorkRam(out);
   }
 
@@ -2563,8 +2886,14 @@ CartridgeDisassembly disassembleCartridge(const CartridgeRequest& request) {
   // the image, and the sources of what they carried out of work RAM, now that
   // the listings say where the instructions are, the sound program says where
   // its blocks are, and the routines say who wrote what.
+  if (told(request, "lifting the files")) {
+    out.stopped = true;
+    return out;
+  }
   liftAssets(out, request);
+  if (out.stopped) return out;
   writeSamples(out, request.rom, keyed);
+  if (own && request.recordRun) out.record = std::move(own);
   return out;
 }
 
@@ -2608,8 +2937,9 @@ std::string renderManifest(const CartridgeDisassembly& disassembly) {
   std::string out;
   out += "; A Snaggletooth cartridge project. The next run reads the `entry`, `reached`,\n"
          "; `ran`, `derived`, `moved`, `asset` and `file` lines; snes_verify reads `map`,\n"
-         "; `save`, `chip`, `file`, `sound` and `block`; everything else is written fresh\n"
-         "; from what the run found.\n";
+         "; `save`, `chip`, `file`, `sound` and `block`, and the paths `asset`, `preview`\n"
+         "; and `sample` name; everything else is worked out from the trace and from\n"
+         "; what the runs over the tree found, which the records under runs/ keep.\n";
   out += "image    " + std::to_string(disassembly.imageBytes) + "\n";
   out += "map      " + mapName(disassembly.board.map) + "\n";
   out += "save     " + std::to_string(disassembly.board.saveRamBytes) + "\n";
@@ -3014,6 +3344,13 @@ bool writeFile(const std::filesystem::path& path, std::string_view text, std::st
   return true;
 }
 
+// A file's bytes, or nothing when it cannot be read.
+std::optional<std::string> readText(const std::filesystem::path& path) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in) return std::nullopt;
+  return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+}
+
 }  // namespace
 
 RenderInput renderInputOf(const CartridgeDisassembly& disassembly) {
@@ -3087,7 +3424,7 @@ std::string renderSoundProgramFile(const CartridgeDisassembly& disassembly) {
 }
 
 bool writeProject(const CartridgeDisassembly& disassembly, const std::filesystem::path& directory,
-                  std::string& error) {
+                  std::string& error, const ProgressSink& progress) {
   std::error_code ec;
   std::filesystem::create_directories(directory, ec);
   if (ec) {
@@ -3101,6 +3438,12 @@ bool writeProject(const CartridgeDisassembly& disassembly, const std::filesystem
     return false;
   }
   if (!writeFile(directory / "project.snagifest", renderManifest(disassembly), error)) return false;
+  if (disassembly.record) {
+    if (progress) progress(Progress{.stage = "compressing the run's record", .spent = 0, .budget = 0});
+    if (!writeRecord(*disassembly.record, disassembly.imageBytes, disassembly.header.checksum, directory, error)) {
+      return false;
+    }
+  }
   for (const AssetFile& asset : disassembly.assets) {
     const std::string_view bytes(reinterpret_cast<const char*>(asset.written.data()), asset.written.size());
     if (!writeFile(directory / asset.file, bytes, error)) return false;
@@ -3114,6 +3457,52 @@ bool writeProject(const CartridgeDisassembly& disassembly, const std::filesystem
     if (!writeFile(directory / sample.file, bytes, error)) return false;
   }
   return true;
+}
+
+std::optional<CartridgeRequest> treeRequest(std::span<const std::uint8_t> rom, const std::filesystem::path& directory,
+                                            bool& found, std::string& error, const ProgressSink& progress,
+                                            TreeRecords records) {
+  CartridgeRequest request;
+  request.rom = rom;
+  // A lifted file the manifest names is read from the tree as it lies, for a
+  // disassembly without a run to take a sheet's depth and palette and a
+  // table's unit from.
+  request.readFile = [directory](const std::string& file) { return readText(directory / file); };
+  // The records under `runs/`, read after the manifest and whether or not the
+  // directory holds one.
+  const auto withRecords = [&](CartridgeRequest& made) -> std::optional<CartridgeRequest> {
+    if (records == TreeRecords::Checked) {
+      if (!checkRecords(directory, rom, error)) return std::nullopt;
+      return std::move(made);
+    }
+    std::optional<std::vector<RunRecord>> read = readRecords(directory, rom, error, progress);
+    if (!read) return std::nullopt;
+    if (!read->empty()) made.records = std::make_shared<const std::vector<RunRecord>>(std::move(*read));
+    return std::move(made);
+  };
+  const std::filesystem::path manifestPath = directory / "project.snagifest";
+  const std::optional<std::string> manifestText = readText(manifestPath);
+  found = manifestText.has_value();
+  if (!found) return withRecords(request);
+  std::string why;
+  const std::optional<ManifestInput> input = parseManifest(*manifestText, why);
+  if (!input) {
+    error = manifestPath.string() + ": " + why;
+    return std::nullopt;
+  }
+  const std::string mismatch = manifestMismatch(*input, rom);
+  if (!mismatch.empty()) {
+    error = manifestPath.string() + ": " + mismatch;
+    return std::nullopt;
+  }
+  request.entries = input->entries;
+  request.regions = input->regions;
+  request.reached = input->reached;
+  request.ran = input->ran;
+  request.moved = input->moved;
+  request.assets = input->assets;
+  request.derived = input->derived;
+  return withRecords(request);
 }
 
 }  // namespace snaggletooth::disasm

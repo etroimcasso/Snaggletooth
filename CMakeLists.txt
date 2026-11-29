@@ -28,9 +28,9 @@ option(SNAGGLETOOTH_BUILD_TESTS "Build the test suite" ${PROJECT_IS_TOP_LEVEL})
 option(SNAGGLETOOTH_BUILD_TOOLS "Build the tool libraries and command-line tools" ${PROJECT_IS_TOP_LEVEL})
 
 # The player shows a running cartridge in a window, which is the one thing here that needs
-# SDL. It follows the tools, and switching it off leaves everything else — and the library,
-# which never links SDL at all — exactly as it was.
-option(SNAGGLETOOTH_BUILD_PLAYER "Build the player, which needs SDL3" ${PROJECT_IS_TOP_LEVEL})
+# SDL and Dear ImGui. It follows the tools, and switching it off leaves everything else — and
+# the library, which links neither — exactly as it was.
+option(SNAGGLETOOTH_BUILD_PLAYER "Build the player, which needs SDL3 and Dear ImGui" ${PROJECT_IS_TOP_LEVEL})
 
 # The GPU PPU's compute shader (shaders/ppu_*.comp.hlsl, three passes) is compiled at build time for this
 # platform's shader format and carried in the library, so a host that hands the machine a
@@ -197,6 +197,23 @@ if(SNAGGLETOOTH_BUILD_TOOLS OR SNAGGLETOOTH_BUILD_TESTS)
   )
   target_compile_features(snaggletooth_lodepng PUBLIC cxx_std_20)
   set_target_properties(snaggletooth_lodepng PROPERTIES CXX_EXTENSIONS OFF)
+
+  # zstd, vendored under third_party/zstd, is the compressor and decompressor a
+  # tree's run records are written and read through. It is built from those sources
+  # on every platform, single-threaded and without its x86 assembly, so a record's
+  # bytes are the same wherever they are written; as its own static C library with
+  # a SYSTEM include so its warnings are not the toolkit's; and linked privately into
+  # the cartridge library so no zstd symbol reaches a toolkit header.
+  enable_language(C)
+  file(GLOB SNAGGLETOOTH_ZSTD_SOURCES CONFIGURE_DEPENDS
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/zstd/lib/common/*.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/zstd/lib/compress/*.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/zstd/lib/decompress/*.c)
+  add_library(snaggletooth_zstd STATIC ${SNAGGLETOOTH_ZSTD_SOURCES})
+  target_compile_definitions(snaggletooth_zstd PRIVATE ZSTD_DISABLE_ASM)
+  target_include_directories(snaggletooth_zstd SYSTEM PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/third_party/zstd/lib>
+  )
 
   # The asset codecs — the tile sheet, the palette, the tilemap, the OAM and HDMA
   # tables, the WAV of a BRR sample, and the reader that turns an included asset
@@ -381,10 +398,13 @@ if(SNAGGLETOOTH_BUILD_TOOLS OR SNAGGLETOOTH_BUILD_TESTS)
   add_library(snaggletooth_rom STATIC
     tools/rom/cartridge_entries.cpp
     tools/rom/input_script.cpp
+    tools/rom/rom_buffer.cpp
+    tools/rom/rom_buffered_run.cpp
     tools/rom/rom_disasm.cpp
     tools/rom/rom_enumerate.cpp
     tools/rom/rom_facts.cpp
     tools/rom/rom_observe.cpp
+    tools/rom/rom_record.cpp
     tools/rom/rom_verify.cpp
   )
   target_link_libraries(snaggletooth_rom PUBLIC
@@ -393,6 +413,9 @@ if(SNAGGLETOOTH_BUILD_TOOLS OR SNAGGLETOOTH_BUILD_TESTS)
   # The codecs: the disassembler writes a lifted file in its form, and the
   # verifier reads one back through the encoding reader.
   target_link_libraries(snaggletooth_rom PRIVATE snaggletooth_formats)
+  # The run records are zstd files: the cartridge library writes and reads them
+  # through zstd.
+  target_link_libraries(snaggletooth_rom PRIVATE snaggletooth_zstd)
   target_include_directories(snaggletooth_rom PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/tools>
   )
@@ -544,8 +567,9 @@ inline constexpr const char* kDefaultPadConfig = R\"SNAGPAD(${SNAGGLETOOTH_DEFAU
   endif()
 endif()
 
-# The player — a window showing a cartridge as it runs, recording the same run. It is the
-# only target that touches SDL, and it needs the tool libraries as well, so it follows both
+# The player — a window showing a cartridge as it runs, recording the same run — and the
+# GPU PPU's verify tool. With the GPU suite and the panel's suite, they are the only targets
+# that touch SDL or Dear ImGui, and they need the tool libraries as well, so they follow both
 # switches.
 if(SNAGGLETOOTH_BUILD_PLAYER AND SNAGGLETOOTH_BUILD_TOOLS)
   # A parent build that already has SDL supplies it; otherwise the pinned submodule is
@@ -564,19 +588,47 @@ if(SNAGGLETOOTH_BUILD_PLAYER AND SNAGGLETOOTH_BUILD_TOOLS)
     add_subdirectory(third_party/sdl EXCLUDE_FROM_ALL SYSTEM)
   endif()
 
+  # The panel the player draws over the picture is Dear ImGui's, built from the pinned
+  # submodule. Only this block looks for it, so a build without the player needs no checkout
+  # of it; a build of the player without one stops here and says how to fetch it.
+  if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/imgui/imgui.h")
+    message(FATAL_ERROR
+      "The player draws its panel with Dear ImGui, and third_party/imgui is empty. Fetch it with\n"
+      "  git submodule update --init third_party/imgui\n"
+      "or configure without the player: -DSNAGGLETOOTH_BUILD_PLAYER=OFF")
+  endif()
+  # Dear ImGui's core, which draws with no backend, and its three backends over SDL: the
+  # events, SDL's renderer and SDL's GPU API. Its demo and its other backends are not
+  # compiled, and neither library is held to this project's warning bar.
+  add_library(snaggletooth_imgui STATIC
+    third_party/imgui/imgui.cpp third_party/imgui/imgui_draw.cpp
+    third_party/imgui/imgui_tables.cpp third_party/imgui/imgui_widgets.cpp)
+  target_include_directories(snaggletooth_imgui SYSTEM PUBLIC third_party/imgui)
+  target_compile_features(snaggletooth_imgui PUBLIC cxx_std_20)
+  add_library(snaggletooth_imgui_sdl STATIC
+    third_party/imgui/backends/imgui_impl_sdl3.cpp
+    third_party/imgui/backends/imgui_impl_sdlrenderer3.cpp
+    third_party/imgui/backends/imgui_impl_sdlgpu3.cpp)
+  target_include_directories(snaggletooth_imgui_sdl SYSTEM PUBLIC third_party/imgui/backends)
+  target_link_libraries(snaggletooth_imgui_sdl PUBLIC snaggletooth_imgui SDL3::SDL3)
+
   # The store the player keeps a person's files in is the player's own code rather
   # than a library of its own: one tool uses it, and the suite compiles the same
   # source directly so it is tested without a window or a device anywhere near it.
   # The GPU PPU's device over SDL's GPU API is the player's own code, as the store is: the
   # player hands it to the machine, and the verify tool and the GPU suite compile the same
-  # source.
+  # source. So are the disassembly the player runs as you play, its pause control and the
+  # requests to close it counts: none of the three calls into SDL, and the suite compiles
+  # them too. The panel over a stopped game is two files: its model and drawing over Dear
+  # ImGui's core, which the panel's suite compiles, and the context over SDL's backends.
   add_executable(snes_player tools/player/snes_player_main.cpp tools/player/user_files.cpp
-    tools/player/sdl_gpu_device.cpp)
+    tools/player/sdl_gpu_device.cpp tools/player/pause.cpp tools/player/close_requests.cpp
+    tools/player/live_disasm.cpp tools/player/panel.cpp tools/player/panel_sdl.cpp)
   # The pad library reaches the cartridge tools publicly, which reach the .spc tooling
   # and so the WAV writer; the player takes all of it through that one link. Naming any
   # of them again is a duplicate the Apple linker reports.
   target_link_libraries(snes_player PRIVATE
-    snaggletooth_player_pads snaggletooth_video SDL3::SDL3)
+    snaggletooth_player_pads snaggletooth_video snaggletooth_imgui_sdl SDL3::SDL3)
   # SDL_MAIN_HANDLED stops SDL's headers redefining main; the tool calls SDL_SetMainReady
   # before SDL_Init, so it keeps a plain main() of its own.
   target_compile_definitions(snes_player PRIVATE SDL_MAIN_HANDLED)
@@ -682,14 +734,18 @@ if(SNAGGLETOOTH_BUILD_TESTS)
     tests/snes/bus_test.cpp
     tests/snes/cartridge_map_test.cpp
     tests/snes/cartridge_header_test.cpp
+    tests/rom/buffer_test.cpp
+    tests/rom/buffered_run_test.cpp
     tests/rom/cartridge_entries_test.cpp
     tests/rom/enumerate_test.cpp
     tests/rom/facts_test.cpp
     tests/rom/input_script_test.cpp
     tests/rom/observe_test.cpp
     tests/rom/progress_test.cpp
+    tests/rom/record_test.cpp
     tests/rom/rom_disasm_test.cpp
     tests/rom/routines_test.cpp
+    tests/rom/values_test.cpp
     tests/rom/verify_test.cpp
     tests/ir/lift_test.cpp
     tests/ir/ir_vector_test.cpp
@@ -705,6 +761,7 @@ if(SNAGGLETOOTH_BUILD_TESTS)
     tests/snes/host_memory_test.cpp
     tests/snes/access_watch_test.cpp
     tests/snes/instruction_watch_test.cpp
+    tests/snes/instruction_observer_test.cpp
     tests/snes/guest_call_test.cpp
     tests/snes/host_surface_test.cpp
     tests/snes/apu_thread_test.cpp
@@ -768,7 +825,13 @@ if(SNAGGLETOOTH_BUILD_TESTS)
     tests/tools/player_test.cpp
     tests/tools/player_interlace_test.cpp
     tests/tools/user_files_test.cpp
+    tests/tools/pause_test.cpp
+    tests/tools/close_requests_test.cpp
+    tests/tools/live_disasm_test.cpp
     tools/player/user_files.cpp
+    tools/player/pause.cpp
+    tools/player/close_requests.cpp
+    tools/player/live_disasm.cpp
   )
   # The differential links the representation and the cartridge tools publicly,
   # which link the library and both chip backends publicly and the codecs
@@ -841,5 +904,26 @@ if(SNAGGLETOOTH_BUILD_TESTS)
       target_compile_options(snaggletooth_gpu_tests PRIVATE -Wall -Wextra -Werror)
     endif()
     gtest_discover_tests(snaggletooth_gpu_tests DISCOVERY_TIMEOUT 60)
+
+    # The panel the player draws over a stopped game, read and clicked in a Dear ImGui
+    # context with no backend: a third executable, because it needs Dear ImGui, which only
+    # the player's block builds. It is registered under the GPU suite's switches, which
+    # every CI platform builds, so its count is the same on each.
+    add_executable(snaggletooth_player_tests
+      tests/tools/panel_test.cpp
+      tools/player/panel.cpp
+      tools/player/pause.cpp
+    )
+    target_link_libraries(snaggletooth_player_tests PRIVATE
+      snaggletooth_player_pads
+      snaggletooth_imgui
+      GTest::gtest_main
+    )
+    if(MSVC)
+      target_compile_options(snaggletooth_player_tests PRIVATE /W4 /WX)
+    else()
+      target_compile_options(snaggletooth_player_tests PRIVATE -Wall -Wextra -Werror)
+    endif()
+    gtest_discover_tests(snaggletooth_player_tests DISCOVERY_TIMEOUT 60)
   endif()
 endif()
