@@ -9,7 +9,7 @@ snes_player <image> [--out <directory>] [--seconds N] [--scale N]
                     [--interlace weave|bob|off] [--apu-thread] [--ppu-thread] [--ppu-verify]
                     [--gpu-ppu] [--gpu-verify] [--mute] [--quiet]
                     [--disasm <directory>] [--disasm-buffer-memory <GB>] [--disasm-buffer-disk <GB>]
-                    [--disasm-buffer-dir <directory>] [--disasm-threads <n>]
+                    [--disasm-snapshot-disk <GB>] [--disasm-buffer-dir <directory>] [--disasm-threads <n>]
                     [--disasm-resume-at <percent>]
 snes_player --default-config
 snes_player --user-files
@@ -191,6 +191,7 @@ The buffer holds what the disassembly's threads have not reached: in RAM first, 
 |---|---|---|
 | `--disasm-buffer-memory <GB>` | the most RAM the buffer takes | 1 |
 | `--disasm-buffer-disk <GB>` | the most its files hold | 10 |
+| `--disasm-snapshot-disk <GB>` | the most the snapshot files hold | 10 |
 | `--disasm-buffer-dir <directory>` | the directory the files go in, used as given | `buffer` under the tree's directory |
 | `--disasm-threads <n>` | the threads that check the instructions | two fewer than the computer's cores, at least 1 |
 | `--disasm-resume-at <percent>` | how far the buffer drains before a stopped game resumes, and how far its RAM is written to files once RAM passes its ceiling | 50 |
@@ -203,6 +204,8 @@ stopped: the disassembly's buffer holds 503 MB of RAM, past its 500 MB ceiling, 
 
 A RAM ceiling of a few tens of megabytes is less than the disassembly's threads hold for themselves, and a stop there lasts until the buffer holds nothing.
 
+The routines the disassembly runs for the values the game never selected are run from a snapshot of the machine and the shadow at each one's first entry. Each snapshot goes to a file under the buffer's directory as it is taken, up to `--disasm-snapshot-disk`; past that ceiling a snapshot stays in RAM, and the title's `snapshots` part and the closing line say how many did. The files are removed when the run closes, and any a forced kill left are removed when the next run starts.
+
 ### When the buffer reaches its ceilings
 
 Nothing the run copies is dropped. When the buffer holds both of its ceilings the game stops: the window asks for attention, its title says what the buffer holds and when the game resumes, and the run says — here a run started with `--disasm-buffer-memory 2 --disasm-buffer-disk 0` —
@@ -212,7 +215,7 @@ stopped: the disassembly's buffer holds 1.9 GB of 2.0 GB (2.0 GB of RAM, 0 MB of
 resumed after 1 s
 ```
 
-While the game is stopped the picture dims and a panel over it says the same: a heading in the color of the stop — amber at the ceilings, orange for RAM, blue when you pause it, under `Disassembly paused`, violet at a session's opening — and when the game resumes; a meter of what the buffer holds against its ceilings, with a tick at the resume level; how the buffer splits between RAM and files; the rate it is draining at and the time to empty; and how long the game then plays before it stops again at the rate the last stretch of play filled it. A stop before the session's first tree says first which stage it waits on, the run records being read or the routines to run being planned, since the buffer is played only once the plan is made. A stop with RAM past its ceiling meters RAM against its own ceiling and resumes at the RAM level. The controls change what the flags set, for the rest of the session. Under *When the buffer is full*, `Resume at` moves the resume level and `Stay stopped until I resume` holds the game until you resume it. Under *Buffer ceilings*, the RAM and Files fields take a size in GB, and `Apply`, lit once one of them differs from the ceiling it shows, raises or lowers the two. `Resume`, at the bottom with the pause chord beside it, resumes the game. It is offered where the run grants a resume: from a stop at the ceilings once the buffer has drained to the resume level or stands under its ceilings again, from a stop for RAM once RAM is down at its level, and from a stop by hand always — there, with the buffer at its ceilings, it turns the stop into one at the ceilings, as the pause chord does. A ceiling lowered under what the buffer holds stops the game until it has drained. The panel is not drawn while the game runs. It is set in the platform's UI font — San Francisco on macOS, Segoe UI on Windows, DejaVu Sans or Noto Sans on Linux, Dear ImGui's own where none is there — at its own size up to the default `--scale 3` and larger in a larger window, a third of the scale: twice its size at `--scale 6`. A rate under 10 MB a second is said in tenths, and one under a tenth as `under 0.1 MB a second`.
+While the game is stopped the picture dims and a panel over it says the same: a heading in the color of the stop — amber at the ceilings, orange for RAM, blue when you pause it, under `Disassembly paused`, violet at a session's opening — and when the game resumes; a meter of what the buffer holds against its ceilings, with a tick at the resume level; how the buffer splits between RAM and files, and the snapshot files against their ceiling; the rate it is draining at and the time to empty; and how long the game then plays before it stops again at the rate the last stretch of play filled it. A stop before the session's first tree says first which stage it waits on, the run records being read or the routines to run being planned, since the buffer is played only once the plan is made. A stop with RAM past its ceiling meters RAM against its own ceiling and resumes at the RAM level. The controls change what the flags set, for the rest of the session. Under *When the buffer is full*, `Resume at` moves the resume level and `Stay stopped until I resume` holds the game until you resume it. Under *Buffer ceilings*, the RAM, Files and Snapshots fields take a size in GB, and `Apply`, lit once one of them differs from the ceiling it shows, raises or lowers the three. A snapshot ceiling raised or lowered takes the snapshots taken from then on; one already in a file stays there. `Resume`, at the bottom with the pause chord beside it, resumes the game. It is offered where the run grants a resume: from a stop at the ceilings once the buffer has drained to the resume level or stands under its ceilings again, from a stop for RAM once RAM is down at its level, and from a stop by hand always — there, with the buffer at its ceilings, it turns the stop into one at the ceilings, as the pause chord does. A ceiling lowered under what the buffer holds stops the game until it has drained. The panel is not drawn while the game runs. It is set in the platform's UI font — San Francisco on macOS, Segoe UI on Windows, DejaVu Sans or Noto Sans on Linux, Dear ImGui's own where none is there — at its own size up to the default `--scale 3` and larger in a larger window, a third of the scale: twice its size at `--scale 6`. A rate under 10 MB a second is said in tenths, and one under a tenth as `under 0.1 MB a second`.
 
 A stop that lasts past two seconds also says, once, how fast the buffer is draining and about how long it has to the resume level: `draining at <n> MB a second: about <time> to <level>`.
 
@@ -230,32 +233,32 @@ A run with `--disasm` closes when its work is done. Every request to close — t
 still finishing the disassembly: 462 MB to play, then the last tree. It ends by itself when that is done; kill -9 47432 ends it without the last tree
 ```
 
-When the close is done the run says what the session cost the buffer: the most it held beside its two ceilings, how much went through its files, and how often and how long the game stopped —
+When the close is done the run says what the session cost the buffer: the most it held beside its two ceilings, how much went through its files, the snapshots it took and how much of their ceiling their files took, and how often and how long the game stopped —
 
 ```
 disassembly: the buffer held at most 412 MB against 1.0 GB of RAM and 10.0 GB of files; 0 MB went through its files; the game never stopped
 ```
 
-A session whose buffer stays under its RAM ceiling writes nothing to the disk; one that reads `2.6 GB went through its files; the game stopped 2 times for 1 min 40 s` fell behind the game by that much.
+A session whose buffer stays under its RAM ceiling writes nothing to the disk; one that reads `2.6 GB went through its files; 38 snapshots, 1.2 GB in files against 10.0 GB; the game stopped 2 times for 1 min 40 s` fell behind the game by that much. A session that ran values says how many snapshots it took and how much of their ceiling the files took; one that kept any in RAM says so, as `, 2 kept in RAM`.
 
 A forced kill — `kill -9`, Force Quit, Task Manager's End Task — is the one thing that ends it early, and it can leave the tree's files part-written. On Windows, closing the console window, logging off and shutting down end the process a few seconds later whatever it does; the player says so when one arrives.
 
 ### The window's title
 
-Under `--disasm` the title says three things after the game's name, in this order: the rate — or, while the game is stopped, why and when it resumes — then the buffer's RAM against its ceiling, then its files against theirs.
+Under `--disasm` the title says four things after the game's name, in this order: the rate — or, while the game is stopped, why and when it resumes — then the buffer's RAM against its ceiling, its files against theirs, and the snapshot files against theirs.
 
 ```
-drawing — 60.1 fps — RAM 412 MB of 1.0 GB — files 0 MB of 10.0 GB ⠹
+drawing — 60.1 fps — RAM 412 MB of 1.0 GB — files 0 MB of 10.0 GB — snapshots 1.2 GB of 10.0 GB ⠹
 ```
 
-The dot at the end turns while the disassembly is working — its threads playing the buffer, the buffer filling or draining, a tree being written or checked — and stands still when none of that changes, so a disassembly that has stalled shows as a dot that has stopped. The two sizes are read every two seconds.
+The dot at the end turns while the disassembly is working — its threads playing the buffer, the buffer filling or draining, a tree being written or checked — and stands still when none of that changes, so a disassembly that has stalled shows as a dot that has stopped. The three sizes are read every two seconds.
 
-A window too narrow for all three shows them a page at a time: as many in order as fit, each page for four seconds, the first again after the last. The game's name stays in place and the dot ends every page. Whether a title fits is an estimate from the window's width and a width for each character, since no window system says how wide it draws a title. The first page is shown at once when the game stops or resumes, when the close begins, and at each stage of the close.
+A window too narrow for all four shows them a page at a time: as many in order as fit, each page for four seconds, the first again after the last. The game's name stays in place and the dot ends every page. Whether a title fits is an estimate from the window's width and a width for each character, since no window system says how wide it draws a title. The first page is shown at once when the game stops or resumes, when the close begins, and at each stage of the close.
 
-While the run closes, the first of the three is the close's progress:
+While the run closes, the first of the four is the close's progress:
 
 ```
-drawing — finishing: 3.2 GB of 12.4 GB played, 25 %, about 1 min 40 s left — RAM 1.0 GB of 1.0 GB — files 8.2 GB of 10.0 GB ⠼
+drawing — finishing: 3.2 GB of 12.4 GB played, 25 %, about 1 min 40 s left — RAM 1.0 GB of 1.0 GB — files 8.2 GB of 10.0 GB — snapshots 1.2 GB of 10.0 GB ⠼
 ```
 
 It counts from the most the buffer has held since the close began, and a close with nothing in the buffer says `finishing: nothing left to play`. The time is the buffer's alone, at the rate it is draining.

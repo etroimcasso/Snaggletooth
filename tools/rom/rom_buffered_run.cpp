@@ -388,6 +388,9 @@ struct BufferedRun::Impl final : BusObserver, InstructionObserver, ApuObserver {
   std::unique_ptr<Snes> rebuilder;
   std::atomic<std::uint64_t> snapshotsTaken{0};
   std::atomic<std::uint64_t> snapshotsRefused{0};
+  // Where the snapshots are kept, from the constructor to the destructor, so
+  // `enumerate()` reads them after `finish()`.
+  std::unique_ptr<SnapshotStore> store;
 
   // A request for the observation, and the threads' answers.
   std::mutex requestOrder;  // one request at a time
@@ -441,6 +444,7 @@ struct BufferedRun::Impl final : BusObserver, InstructionObserver, ApuObserver {
     kept = std::make_unique<SnesState>(state);
     window = windowAt(machine, state.apu.cpu.pc, state.apu.cpu.pc);
     core = std::make_unique<Core>(MachineView{*kept, window}, rom);
+    store = std::make_unique<SnapshotStore>(directory / "snapshots", options.snapshotBytes, core->board, rom);
     keyframeState = std::make_unique<SnesState>(state);
     baseState = std::make_unique<SnesState>(state);
     poolThreads = poolSize(options.threads);
@@ -610,6 +614,11 @@ struct BufferedRun::Impl final : BusObserver, InstructionObserver, ApuObserver {
   void setMemoryLevel(unsigned percent) {
     if (stopped) throw std::logic_error("a new level for a run that is finished");
     budget.setMemoryLevel(percent);
+  }
+
+  void setSnapshotLimit(std::uint64_t bytes) {
+    if (stopped) throw std::logic_error("a new ceiling for the snapshots of a run that is finished");
+    store->setCeiling(bytes);
   }
 
   void hostStopped(bool stoppedHere) {
@@ -855,6 +864,7 @@ struct BufferedRun::Impl final : BusObserver, InstructionObserver, ApuObserver {
     if (!given) return;
     core->enumerating.emplace(*given);
     core->enumerating->spent = core->spent;
+    core->enumerating->store = store.get();
     core->lockstep.enumerating = &*core->enumerating;
   }
 
@@ -885,15 +895,15 @@ struct BufferedRun::Impl final : BusObserver, InstructionObserver, ApuObserver {
                             std::to_string(baseFrame) + ": " + why + "; nothing run");
       return;
     }
-    auto snapshot = std::make_shared<Snapshot>(Snapshot{.state = rebuilder->state(),
-                                                        .shadow = core->shadow,
-                                                        .returnTo = enumerating.dueReturn,
-                                                        .enteredFrom = enumerating.dueSite,
-                                                        .entryS = boundary.after.s,
-                                                        .frame = core->frame,
-                                                        .spent = core->spent});
-    snapshot->shadow.carries = nullptr;
-    due.snapshot = std::move(snapshot);
+    Snapshot snapshot{.state = rebuilder->state(),
+                      .shadow = core->shadow,
+                      .returnTo = enumerating.dueReturn,
+                      .enteredFrom = enumerating.dueSite,
+                      .entryS = boundary.after.s,
+                      .frame = core->frame,
+                      .spent = core->spent};
+    snapshot.shadow.carries = nullptr;
+    due.snapshot = enumerating.keep(std::move(snapshot));
     snapshotsTaken.fetch_add(1u, std::memory_order_relaxed);
   }
 
@@ -1130,6 +1140,8 @@ bool BufferedRun::memoryAtLevel() const noexcept { return impl_->budget.memoryAt
 
 void BufferedRun::setMemoryLevel(unsigned percent) { impl_->setMemoryLevel(percent); }
 
+void BufferedRun::setSnapshotLimit(std::uint64_t bytes) { impl_->setSnapshotLimit(bytes); }
+
 void BufferedRun::hostStopped(bool stopped) { impl_->hostStopped(stopped); }
 
 BufferedRun::Progress BufferedRun::progress() const noexcept {
@@ -1147,7 +1159,11 @@ BufferedRun::Progress BufferedRun::progress() const noexcept {
                   .threads = impl_->poolThreads,
                   .threadsLowered = budget.threadsLowered(),
                   .snapshotsTaken = impl_->snapshotsTaken.load(std::memory_order_relaxed),
-                  .snapshotsRefused = impl_->snapshotsRefused.load(std::memory_order_relaxed)};
+                  .snapshotsRefused = impl_->snapshotsRefused.load(std::memory_order_relaxed),
+                  .snapshotFiles = impl_->store->files(),
+                  .snapshotFileBytes = impl_->store->fileBytes(),
+                  .snapshotBytes = impl_->store->ceiling(),
+                  .snapshotsInRam = impl_->store->inRam()};
 }
 
 RunObservation BufferedRun::observation(std::vector<std::string>& notes) { return impl_->observation(notes); }

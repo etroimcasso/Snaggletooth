@@ -7,7 +7,7 @@
 //               [--interlace weave|bob|off] [--apu-thread] [--ppu-thread] [--ppu-verify]
 //               [--gpu-ppu] [--gpu-verify] [--mute] [--quiet]
 //               [--disasm <directory>] [--disasm-buffer-memory <GB>] [--disasm-buffer-disk <GB>]
-//               [--disasm-buffer-dir <directory>] [--disasm-threads <n>]
+//               [--disasm-snapshot-disk <GB>] [--disasm-buffer-dir <directory>] [--disasm-threads <n>]
 //               [--disasm-resume-at <percent>]
 //   snes_player --default-config
 //
@@ -314,6 +314,7 @@ std::string howToEndThePlayer() {
          "                              --apu-thread and --ppu-thread on\n"
          "  --disasm-buffer-memory <GB> the most RAM the disassembly's buffer takes (default 1)\n"
          "  --disasm-buffer-disk <GB>   the most its files hold (default 10)\n"
+         "  --disasm-snapshot-disk <GB> the most the snapshot files hold (default 10)\n"
          "  --disasm-buffer-dir <directory>\n"
          "                              the directory those files go in, used as given (default:\n"
          "                              buffer under the --disasm directory)\n"
@@ -1414,16 +1415,19 @@ int main(int argc, char** argv) {
       quiet = true;
     } else if (arg == "--disasm") {
       disasmDir = next("--disasm");
-    } else if (arg == "--disasm-buffer-memory" || arg == "--disasm-buffer-disk") {
+    } else if (arg == "--disasm-buffer-memory" || arg == "--disasm-buffer-disk" || arg == "--disasm-snapshot-disk") {
       const bool memory = arg == "--disasm-buffer-memory";
+      const bool snapshots = arg == "--disasm-snapshot-disk";
       const std::optional<std::uint64_t> size = player::parseGigabytes(next(arg.c_str()));
       if (!size) {
         usage(argv[0], arg + " needs a size in GB, such as 1 or 0.5");
       }
-      (memory ? liveOptions.memoryBytes : liveOptions.diskBytes) = *size;
+      (memory ? liveOptions.memoryBytes : snapshots ? liveOptions.snapshotBytes : liveOptions.diskBytes) = *size;
       if (needsDisasm.empty()) {
         needsDisasm = arg;
-        needsDisasmThing = memory ? "buffer's RAM ceiling" : "buffer's files' ceiling";
+        needsDisasmThing = memory      ? "buffer's RAM ceiling"
+                           : snapshots ? "snapshot files' ceiling"
+                                       : "buffer's files' ceiling";
       }
     } else if (arg == "--disasm-buffer-dir") {
       liveOptions.bufferDirectory = next("--disasm-buffer-dir");
@@ -1775,7 +1779,7 @@ int main(int argc, char** argv) {
             [&live](const player::PanelActions& did) {
               if (did.toggle) live->togglePause();
               if (did.pause) live->setPauseSettings(*did.pause);
-              if (did.limits) live->setLimits(did.limits->memoryBytes, did.limits->diskBytes);
+              if (did.limits) live->setLimits(did.limits->memoryBytes, did.limits->diskBytes, did.limits->snapshotBytes);
             },
             error)) {
       always("the panel cannot be drawn over the window: " + error + "; the title says what the buffer holds");

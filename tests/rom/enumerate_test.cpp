@@ -4,10 +4,14 @@
 // registers are inputs and at what width, the second run's snapshot,
 // footprint and self-check, every way a value is kept or refused, and what
 // the manifest and the files then say. A few cases build an image of their
-// own where the cartridge has no instance of what they pin.
+// own where the cartridge has no instance of what they pin. The last hold the
+// snapshot as a run keeps it, in RAM or in a file, to the snapshot taken.
 
 #include <algorithm>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -16,6 +20,7 @@
 #include "examples/example_cartridges.h"
 #include "gtest/gtest.h"
 #include "ir/ir_dataflow.h"
+#include "ir/ir_provenance.h"
 #include "rom/rom_disasm.h"
 #include "rom/rom_enumerate.h"
 #include "rom/rom_observe.h"
@@ -1488,6 +1493,290 @@ TEST(RomEnumerate, LandingsThatMoveAFileOrChangeItsFormAreRefused) {
   EXPECT_TRUE(landingsKeepTheFile(std::vector<PortLanding>{sprites}, never)) << "sprite tiles and a landing never drawn";
   EXPECT_TRUE(landingsKeepTheFile(std::vector<PortLanding>{mode7}, never)) << "Mode 7 and a landing never drawn";
   EXPECT_FALSE(landingsKeepTheFile(never, std::vector<PortLanding>{tiles2})) << "never drawn, then drawn as tiles";
+}
+
+// ---- the snapshot as a run keeps it ---------------------------------------------
+
+// A directory of this case's own, removed before and after it.
+class RomKeptSnapshot : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    const ::testing::TestInfo* const which = ::testing::UnitTest::GetInstance()->current_test_info();
+    dir_ = std::filesystem::temp_directory_path() /
+           ("snaggletooth-snapshot-" + std::string(which == nullptr ? "case" : which->name()));
+    std::filesystem::remove_all(dir_);
+  }
+  void TearDown() override { std::filesystem::remove_all(dir_); }
+  std::filesystem::path dir_;
+};
+
+// The `enumerating` cartridge from power-on with a shadow beside it, each step
+// followed as the toolkit's run follows one, stepped until the CPU stands at
+// `sub_008100`'s first instruction.
+struct SteppedToEntry {
+  std::vector<std::uint8_t> rom = enumeratingImage();
+  CartridgeBoard board = cartridgeBoard(rom);
+  Snes machine{SnesConfig{.rom = rom}};
+  ir::Provenance shadow{board, rom.size(), detail::kOriginCap};
+  detail::Recorder rec{detail::MachineView{machine}, shadow};
+  detail::Lockstep step{board, rom.size(), machine.state().cpu, shadow};
+  std::uint64_t spent = 0;
+  std::uint32_t frame = 0;
+  std::vector<std::string> dropped;
+
+  SteppedToEntry() {
+    shadow.carries = &rec;
+    machine.setObserver(&rec);
+    while (spent < kSecond) {
+      const SnesState& before = machine.state();
+      const Address site = (static_cast<Address>(before.cpu.pbr) << 16) | before.cpu.pc;
+      if (site == 0x008100u) break;
+      const Cpu65816State cpuBefore = before.cpu;
+      const std::uint16_t lineBefore = before.vpos;
+      rec.stepBegan(site);
+      spent += machine.step();
+      if (machine.state().vpos < lineBefore) {
+        ++frame;
+        rec.frameBegan();
+      }
+      step.step(cpuBefore, machine.state().cpu, rec.cpu, dropped);
+    }
+    machine.setObserver(nullptr);
+  }
+  SteppedToEntry(const SteppedToEntry&) = delete;
+  SteppedToEntry& operator=(const SteppedToEntry&) = delete;
+
+  [[nodiscard]] bool atEntry() const {
+    const SnesState& state = machine.state();
+    return ((static_cast<Address>(state.cpu.pbr) << 16) | state.cpu.pc) == 0x008100u;
+  }
+
+  // The snapshot at the entry with `held` as its shadow.
+  [[nodiscard]] detail::Snapshot snapshotWith(ir::Provenance held) const {
+    held.carries = nullptr;
+    return detail::Snapshot{.state = machine.state(),
+                            .shadow = std::move(held),
+                            .returnTo = 0x00804Du,
+                            .enteredFrom = 0x00804Au,
+                            .entryS = machine.state().cpu.s,
+                            .frame = frame,
+                            .spent = spent};
+  }
+};
+
+// `sub_008100`'s X over three values, run from `kept` with no pads.
+RunObservation valuesFrom(const SteppedToEntry& run, std::shared_ptr<const detail::KeptSnapshot> kept,
+                          std::vector<std::string>& notes) {
+  detail::Planned planned;
+  planned.routine = PlannedRoutine{.address = 0x008100u,
+                                   .label = "sub_008100",
+                                   .inputs = {EnumerationInput{.reg = InputRegister::X, .bits = 16, .values = {0, 4, 8}}}};
+  planned.longest = kSecond;
+  planned.footprint.assign(0x20000u, true);
+  for (std::uint16_t r = 0x2100u; r <= 0x43FFu; ++r) planned.registers.insert(r);
+  planned.snapshot = std::move(kept);
+  const InputScript none;
+  detail::ScriptPads pads{none};
+  RunObservation observation;
+  detail::runValues(observation, std::span<const detail::Planned>(&planned, 1), nullptr, {}, run.rom, run.board, pads,
+                    notes, {});
+  return observation;
+}
+
+std::shared_ptr<const detail::KeptSnapshot> inRam(detail::Snapshot snapshot) {
+  return std::make_shared<const detail::KeptSnapshot>(std::make_shared<const detail::Snapshot>(std::move(snapshot)));
+}
+
+// The values of a routine run from a copy of the shadow, from a shadow
+// restored from its bytes, and from the snapshot a store wrote to a file and
+// reads back: the same outcomes, counts and notes all three ways.
+TEST_F(RomKeptSnapshot, AValueRunFromARestoredShadowIsTheValueRunFromTheCopy) {
+  const SteppedToEntry run;
+  ASSERT_EQ(run.step.diverged, 0u);
+  ASSERT_TRUE(run.atEntry()) << "the run entered the routine";
+
+  ir::Provenance restored{run.board, run.rom.size(), detail::kOriginCap};
+  ASSERT_TRUE(ir::Provenance::fromBytes(run.shadow.bytes(), restored));
+  std::vector<std::string> copiedNotes;
+  std::vector<std::string> restoredNotes;
+  std::vector<std::string> fileNotes;
+  const RunObservation copied = valuesFrom(run, inRam(run.snapshotWith(run.shadow)), copiedNotes);
+  const RunObservation fromBytes = valuesFrom(run, inRam(run.snapshotWith(restored)), restoredNotes);
+  detail::SnapshotStore store{dir_, 1'000'000'000u, run.board, run.rom};
+  const std::shared_ptr<const detail::KeptSnapshot> filed = store.keep(run.snapshotWith(run.shadow));
+  ASSERT_TRUE(filed->inFile());
+  const RunObservation fromFile = valuesFrom(run, filed, fileNotes);
+  ASSERT_FALSE(copied.enumerated.empty()) << (copiedNotes.empty() ? std::string() : copiedNotes.back());
+  EXPECT_EQ(copied.variantsRun, 3u);
+  EXPECT_TRUE(fromBytes == copied);
+  EXPECT_EQ(restoredNotes, copiedNotes);
+  EXPECT_TRUE(fromFile == copied);
+  EXPECT_EQ(fileNotes, copiedNotes);
+}
+
+// A snapshot in a file loads as the snapshot written; one in a file cut short
+// loads nothing and names the file; one in RAM answers the snapshot it holds.
+TEST_F(RomKeptSnapshot, AKeptSnapshotLoadsFromItsFileAndNamesAFileThatDoesNotRead) {
+  const SteppedToEntry run;
+  ASSERT_TRUE(run.atEntry());
+  const detail::Snapshot original = run.snapshotWith(run.shadow);
+  const std::vector<std::uint8_t> bytes = detail::snapshotBytes(original);
+  std::filesystem::create_directories(dir_);
+  const std::filesystem::path file = dir_ / "1.snagsnap";
+  {
+    std::ofstream out(file, std::ios::binary);
+    out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+  }
+  const detail::KeptSnapshot kept{file, bytes.size(), run.board, run.rom};
+  EXPECT_TRUE(kept.inFile());
+  EXPECT_EQ(kept.fileBytes(), bytes.size());
+  std::string why;
+  const std::shared_ptr<const detail::Snapshot> loaded = kept.load(why);
+  ASSERT_NE(loaded, nullptr) << why;
+  EXPECT_EQ(loaded->state.asBytes(), original.state.asBytes());
+  EXPECT_TRUE(loaded->shadow == original.shadow);
+  EXPECT_EQ(loaded->returnTo, original.returnTo);
+  EXPECT_EQ(loaded->enteredFrom, original.enteredFrom);
+  EXPECT_EQ(loaded->entryS, original.entryS);
+  EXPECT_EQ(loaded->frame, original.frame);
+  EXPECT_EQ(loaded->spent, original.spent);
+  EXPECT_EQ(loaded->shadow.carries, nullptr);
+
+  const std::filesystem::path shortFile = dir_ / "2.snagsnap";
+  {
+    std::ofstream out(shortFile, std::ios::binary);
+    out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size() - 1u));
+  }
+  const detail::KeptSnapshot cut{shortFile, bytes.size(), run.board, run.rom};
+  std::string cutWhy;
+  EXPECT_EQ(cut.load(cutWhy), nullptr);
+  EXPECT_NE(cutWhy.find(shortFile.string()), std::string::npos) << cutWhy;
+
+  // Bytes of the right length that are not a snapshot's.
+  const std::filesystem::path wrongFile = dir_ / "3.snagsnap";
+  std::vector<std::uint8_t> wrong = bytes;
+  wrong[22] = static_cast<std::uint8_t>(wrong[22] ^ 0xFFu);  // the machine's length, after the five fields
+  {
+    std::ofstream out(wrongFile, std::ios::binary);
+    out.write(reinterpret_cast<const char*>(wrong.data()), static_cast<std::streamsize>(wrong.size()));
+  }
+  const detail::KeptSnapshot notOne{wrongFile, wrong.size(), run.board, run.rom};
+  std::string wrongWhy;
+  EXPECT_EQ(notOne.load(wrongWhy), nullptr);
+  EXPECT_NE(wrongWhy.find(wrongFile.string()), std::string::npos) << wrongWhy;
+
+  // A snapshot's bytes with one more after them, the file as long as it says.
+  const std::filesystem::path longFile = dir_ / "4.snagsnap";
+  {
+    std::ofstream out(longFile, std::ios::binary);
+    out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    out.put('\0');
+  }
+  const detail::KeptSnapshot tooLong{longFile, bytes.size() + 1u, run.board, run.rom};
+  std::string longWhy;
+  EXPECT_EQ(tooLong.load(longWhy), nullptr) << "bytes past the snapshot's end";
+
+  // A routine whose snapshot does not read back runs none of its values, which
+  // count as planned, and says why.
+  std::vector<std::string> cutNotes;
+  const RunObservation unread = valuesFrom(run, std::make_shared<const detail::KeptSnapshot>(cut), cutNotes);
+  EXPECT_EQ(unread.variantsPlanned, 3u);
+  EXPECT_EQ(unread.variantsRun, 0u);
+  EXPECT_TRUE(unread.enumerated.empty());
+  ASSERT_EQ(cutNotes.size(), 1u);
+  EXPECT_EQ(cutNotes[0], "enumerate sub_008100: its snapshot could not be read back: " + cutWhy + "; nothing run");
+
+  const auto held = std::make_shared<const detail::Snapshot>(run.snapshotWith(run.shadow));
+  const detail::KeptSnapshot inMemory{held};
+  EXPECT_FALSE(inMemory.inFile());
+  EXPECT_EQ(inMemory.fileBytes(), 0u);
+  std::string none;
+  EXPECT_EQ(inMemory.load(none), held);
+  EXPECT_TRUE(none.empty());
+}
+
+// A store keeps a snapshot in a file while the ceiling has room and in RAM
+// past it, counts both, and removes its files and its directory when it goes.
+TEST_F(RomKeptSnapshot, AStoreKeepsInFilesToItsCeilingAndRemovesThemWhenItGoes) {
+  const SteppedToEntry run;
+  ASSERT_TRUE(run.atEntry());
+  const std::uint64_t size = detail::snapshotBytes(run.snapshotWith(run.shadow)).size();
+  {
+    detail::SnapshotStore store{dir_ / "snapshots", size + size / 2u, run.board, run.rom};
+    EXPECT_EQ(store.ceiling(), size + size / 2u);
+    const std::shared_ptr<const detail::KeptSnapshot> first = store.keep(run.snapshotWith(run.shadow));
+    const std::shared_ptr<const detail::KeptSnapshot> second = store.keep(run.snapshotWith(run.shadow));
+    EXPECT_TRUE(first->inFile());
+    EXPECT_FALSE(second->inFile()) << "the second has no room under the ceiling";
+    EXPECT_EQ(store.files(), 1u);
+    EXPECT_EQ(store.fileBytes(), size);
+    EXPECT_EQ(store.inRam(), 1u);
+    EXPECT_TRUE(std::filesystem::exists(dir_ / "snapshots" / "1.snagsnap"));
+    store.setCeiling(3u * size);
+    const std::shared_ptr<const detail::KeptSnapshot> third = store.keep(run.snapshotWith(run.shadow));
+    EXPECT_TRUE(third->inFile()) << "a raised ceiling takes the next";
+    EXPECT_EQ(store.files(), 2u);
+    EXPECT_EQ(store.fileBytes(), 2u * size);
+    EXPECT_TRUE(std::filesystem::exists(dir_ / "snapshots" / "2.snagsnap"));
+  }
+  EXPECT_FALSE(std::filesystem::exists(dir_ / "snapshots")) << "the files and the directory went with the store";
+}
+
+// A store over a directory that a run ended by a forced kill left snapshot files
+// in removes them as it starts, and leaves every other file there; its own
+// files go when it does, and the directory stays while another file is in it.
+TEST_F(RomKeptSnapshot, AStoreRemovesTheSnapshotFilesAnEarlierRunLeft) {
+  const SteppedToEntry run;
+  ASSERT_TRUE(run.atEntry());
+  const std::filesystem::path snapshots = dir_ / "snapshots";
+  std::filesystem::create_directories(snapshots);
+  std::ofstream(snapshots / "1.snagsnap") << "left by a run that was killed";
+  std::ofstream(snapshots / "9.snagsnap") << "left by a run that was killed";
+  std::ofstream(snapshots / "notes.txt") << "not a snapshot";
+  {
+    detail::SnapshotStore store{snapshots, 1'000'000'000u, run.board, run.rom};
+    EXPECT_FALSE(std::filesystem::exists(snapshots / "1.snagsnap"));
+    EXPECT_FALSE(std::filesystem::exists(snapshots / "9.snagsnap"));
+    EXPECT_TRUE(std::filesystem::exists(snapshots / "notes.txt")) << "a file of another kind is not the store's";
+    EXPECT_EQ(store.files(), 0u);
+    EXPECT_EQ(store.fileBytes(), 0u);
+    const std::shared_ptr<const detail::KeptSnapshot> kept = store.keep(run.snapshotWith(run.shadow));
+    EXPECT_TRUE(kept->inFile());
+    EXPECT_TRUE(std::filesystem::exists(snapshots / "1.snagsnap"));
+  }
+  EXPECT_FALSE(std::filesystem::exists(snapshots / "1.snagsnap"));
+  EXPECT_TRUE(std::filesystem::exists(snapshots / "notes.txt"));
+}
+
+// A snapshot whose file takes the write and reads back short is kept in RAM, and
+// the file is removed: the store's first file is a link to `/dev/null`, which
+// takes every byte and gives none back. The next snapshot goes to a file as
+// usual. POSIX only: Windows has no `/dev/null` to link to.
+TEST_F(RomKeptSnapshot, AStoreKeepsInRamASnapshotWhoseFileDoesNotReadBack) {
+#if defined(_WIN32)
+  GTEST_SKIP() << "Windows has no /dev/null to link a snapshot file to";
+#else
+  const SteppedToEntry run;
+  ASSERT_TRUE(run.atEntry());
+  const std::filesystem::path snapshots = dir_ / "snapshots";
+  {
+    detail::SnapshotStore store{snapshots, 1'000'000'000u, run.board, run.rom};
+    std::filesystem::create_symlink("/dev/null", snapshots / "1.snagsnap");
+    const std::shared_ptr<const detail::KeptSnapshot> first = store.keep(run.snapshotWith(run.shadow));
+    EXPECT_FALSE(first->inFile()) << "the file read back nothing";
+    EXPECT_EQ(store.inRam(), 1u);
+    EXPECT_EQ(store.files(), 0u);
+    EXPECT_EQ(store.fileBytes(), 0u);
+    EXPECT_FALSE(std::filesystem::exists(std::filesystem::symlink_status(snapshots / "1.snagsnap")))
+        << "the file that did not read back is removed";
+    std::string why;
+    EXPECT_NE(first->load(why), nullptr) << why;
+    const std::shared_ptr<const detail::KeptSnapshot> second = store.keep(run.snapshotWith(run.shadow));
+    EXPECT_TRUE(second->inFile());
+    EXPECT_EQ(store.files(), 1u);
+  }
+  EXPECT_FALSE(std::filesystem::exists(snapshots));
+#endif
 }
 
 }  // namespace

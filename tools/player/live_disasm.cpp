@@ -281,6 +281,7 @@ struct LiveDisassembly::Impl {
     run = std::make_unique<disasm::BufferedRun>(machine, rom, buffer,
                                                 disasm::BufferedRunOptions{.memoryBytes = options.memoryBytes,
                                                                            .diskBytes = options.diskBytes,
+                                                                           .snapshotBytes = options.snapshotBytes,
                                                                            .threads = options.threads,
                                                                            .atLimit = disasm::AtLimit::Keep,
                                                                            .memoryLevelPercent = options.pause.resumePercent,
@@ -1027,6 +1028,7 @@ std::string LiveTitle::text(std::string_view lead, const LiveStatus& status, std
   if (!begun_ || nanos - sizesAt_ >= kRefreshNanos) {
     ram_ = "RAM " + sizeText(status.buffer.memoryUsed) + " of " + sizeText(status.buffer.memoryBytes);
     files_ = "files " + sizeText(status.buffer.diskUsed) + " of " + sizeText(status.buffer.diskBytes);
+    snapshots_ = "snapshots " + sizeText(status.buffer.snapshotFileBytes) + " of " + sizeText(status.buffer.snapshotBytes);
     sizesAt_ = nanos;
   }
 
@@ -1050,7 +1052,7 @@ std::string LiveTitle::text(std::string_view lead, const LiveStatus& status, std
     lead = closeLead;
   }
 
-  std::array<std::string_view, 4> parts;
+  std::array<std::string_view, 5> parts;
   std::size_t count = 0;
   if (!lead.empty()) parts[count++] = lead;
   // The records being read beside the game, and the plan made after them,
@@ -1061,6 +1063,7 @@ std::string LiveTitle::text(std::string_view lead, const LiveStatus& status, std
   if (!status.closing && status.work == Work::Plan) parts[count++] = planning;
   parts[count++] = ram_;
   parts[count++] = files_;
+  parts[count++] = snapshots_;
   // How many parts the page beginning at `from` holds: that one, and each one
   // after it the room still takes.
   const auto pageFrom = [&](std::size_t from) {
@@ -1146,8 +1149,9 @@ void LiveDisassembly::setPauseSettings(PauseSettings settings) {
   if (!impl_->closing.load(std::memory_order_acquire)) impl_->run->setMemoryLevel(settings.resumePercent);
 }
 
-void LiveDisassembly::setLimits(std::uint64_t memoryBytes, std::uint64_t diskBytes) {
+void LiveDisassembly::setLimits(std::uint64_t memoryBytes, std::uint64_t diskBytes, std::uint64_t snapshotBytes) {
   impl_->run->setLimits(memoryBytes, diskBytes);
+  impl_->run->setSnapshotLimit(snapshotBytes);
 }
 
 LiveStatus LiveDisassembly::status() const {
@@ -1207,6 +1211,13 @@ std::string sessionText(const LiveStatus& status) {
   std::string text = "the buffer held at most " + sizeText(status.mostHeld) + " against " +
                      sizeText(status.buffer.memoryBytes) + " of RAM and " + sizeText(status.buffer.diskBytes) +
                      " of files; " + sizeText(status.buffer.diskWritten) + " went through its files; ";
+  if (status.buffer.snapshotsTaken != 0u) {
+    text += std::to_string(status.buffer.snapshotsTaken) +
+            (status.buffer.snapshotsTaken == 1u ? " snapshot, " : " snapshots, ") +
+            sizeText(status.buffer.snapshotFileBytes) + " in files against " + sizeText(status.buffer.snapshotBytes);
+    if (status.buffer.snapshotsInRam != 0u) text += ", " + std::to_string(status.buffer.snapshotsInRam) + " kept in RAM";
+    text += "; ";
+  }
   if (status.stops == 0u) return text + "the game never stopped";
   text += status.stops == 1u ? "the game stopped once" : "the game stopped " + std::to_string(status.stops) + " times";
   return text + " for " + durationText(static_cast<double>(status.stoppedNanos) / static_cast<double>(kNanosPerSecond));

@@ -21,9 +21,9 @@
 // example from power-on, each step followed as the toolkit's run follows it —
 // and hold its byte form to what `bytes()` and `fromBytes` say: a shadow read
 // back from its bytes compares equal and answers every question the same, the
-// same shadow gives the same bytes, bytes that do not fit are refused and
-// change nothing, and a routine's values run from a restored shadow come out as
-// they do from a copy.
+// same shadow gives the same bytes, and bytes that do not fit are refused and
+// change nothing. A routine's values run from a restored shadow are
+// `tests/rom/enumerate_test.cpp`'s, through the snapshot as a run keeps it.
 
 #include <gtest/gtest.h>
 
@@ -1666,50 +1666,6 @@ TEST(Provenance, BytesOfAnotherImageOrCapOrCutShortAreRefusedAndChangeNothing) {
   EXPECT_FALSE(Provenance::fromBytes(otherVersion, into));
   EXPECT_TRUE(into == fresh);
   EXPECT_TRUE(Provenance::fromBytes(bytes, into)) << "the whole bytes read back";
-}
-
-TEST(Provenance, AValueRunFromARestoredShadowIsTheValueRunFromTheCopy) {
-  ShadowedRun run;
-  run.run(Address{0x008100u});
-  ASSERT_EQ(run.step.diverged, 0u);
-  const SnesState& state = run.machine.state();
-  ASSERT_EQ((static_cast<Address>(state.cpu.pbr) << 16) | state.cpu.pc, 0x008100u) << "the run entered the routine";
-
-  Provenance restored{run.board, run.rom.size(), 64};
-  ASSERT_TRUE(Provenance::fromBytes(run.shadow.bytes(), restored));
-  const auto valuesFrom = [&](const Provenance& shadow, std::vector<std::string>& notes) {
-    dd::Planned planned;
-    planned.routine = disasm::PlannedRoutine{
-        .address = 0x008100u,
-        .label = "sub_008100",
-        .inputs = {disasm::EnumerationInput{.reg = disasm::InputRegister::X, .bits = 16, .values = {0, 4, 8}}}};
-    planned.longest = kSecond;
-    planned.footprint.assign(0x20000u, true);
-    for (std::uint16_t r = 0x2100u; r <= 0x43FFu; ++r) planned.registers.insert(r);
-    Provenance held = shadow;
-    held.carries = nullptr;
-    planned.snapshot = std::make_shared<const dd::Snapshot>(dd::Snapshot{.state = state,
-                                                                         .shadow = std::move(held),
-                                                                         .returnTo = 0x00804Du,
-                                                                         .enteredFrom = 0x00804Au,
-                                                                         .entryS = state.cpu.s,
-                                                                         .frame = run.frame,
-                                                                         .spent = run.spent});
-    const disasm::InputScript none;
-    dd::ScriptPads pads{none};
-    disasm::RunObservation observation;
-    dd::runValues(observation, std::span<const dd::Planned>(&planned, 1), nullptr, {}, run.rom, run.board, pads, notes,
-                  {});
-    return observation;
-  };
-  std::vector<std::string> copiedNotes;
-  std::vector<std::string> restoredNotes;
-  const disasm::RunObservation copied = valuesFrom(run.shadow, copiedNotes);
-  const disasm::RunObservation fromBytes = valuesFrom(restored, restoredNotes);
-  ASSERT_FALSE(copied.enumerated.empty()) << (copiedNotes.empty() ? std::string() : copiedNotes.back());
-  EXPECT_EQ(copied.variantsRun, 3u);
-  EXPECT_TRUE(fromBytes == copied);
-  EXPECT_EQ(restoredNotes, copiedNotes);
 }
 
 }  // namespace snaggletooth::ir

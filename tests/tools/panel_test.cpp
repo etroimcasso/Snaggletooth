@@ -20,7 +20,8 @@ constexpr std::uint64_t kGigabyte = 1'000'000'000u;
 constexpr std::uint64_t kMegabyte = 1'000'000u;
 
 // A stop at the ceilings: 6.0 GB held of 1.0 GB of RAM and 10.0 GB of files, the
-// resume level at half of the two, 5.5 GB.
+// resume level at half of the two, 5.5 GB, and 1.2 GB of snapshot files against
+// their 10.0 GB.
 LiveStatus atTheCeilings() {
   LiveStatus status;
   status.buffer.held = 6u * kGigabyte;
@@ -29,6 +30,8 @@ LiveStatus atTheCeilings() {
   status.buffer.memoryLevel = 500u * kMegabyte;
   status.buffer.diskUsed = 5u * kGigabyte;
   status.buffer.diskBytes = 10u * kGigabyte;
+  status.buffer.snapshotFileBytes = 1'200'000'000u;
+  status.buffer.snapshotBytes = 10u * kGigabyte;
   status.atLimit = true;
   status.stopped = Stopped::AtLimit;
   status.ceiling = 11u * kGigabyte;
@@ -77,7 +80,7 @@ TEST(PlayerPanel, AStopAtTheCeilingsWithItsRatesSaysEveryPart) {
   EXPECT_EQ(model.heading, "Stopped: the buffer is at its ceilings");
   EXPECT_EQ(model.summary, "The game resumes at 5.5 GB, in about 1 s.");
   EXPECT_EQ(model.meter, "6.0 GB of 11.0 GB");
-  EXPECT_EQ(model.parts, "RAM 1.0 GB of 1.0 GB · files 5.0 GB of 10.0 GB");
+  EXPECT_EQ(model.parts, "RAM 1.0 GB of 1.0 GB · files 5.0 GB of 10.0 GB · snapshots 1.2 GB of 10.0 GB");
   const std::vector<std::string> notes{
       "Draining at 610 MB a second; empty in about 10 s.",
       "The last stretch of play filled it at 120 MB a second: from 5.5 GB the game plays about 46 s before it "
@@ -92,7 +95,23 @@ TEST(PlayerPanel, AStopAtTheCeilingsWithItsRatesSaysEveryPart) {
   EXPECT_EQ(model.chord, "Cmd+P");
   EXPECT_EQ(model.memoryBytes, kGigabyte);
   EXPECT_EQ(model.diskBytes, 10u * kGigabyte);
+  EXPECT_EQ(model.snapshotBytes, 10u * kGigabyte);
   EXPECT_EQ(model.pause, (PauseSettings{.resumePercent = 50, .hold = false}));
+}
+
+// The snapshot files against their ceiling are the parts' last, in every stop
+// whose parts are the buffer's.
+TEST(PlayerPanel, AStopSaysTheSnapshotFilesAgainstTheirCeiling) {
+  LiveStatus status = atTheCeilings();
+  status.buffer.snapshotFileBytes = 0u;
+  status.buffer.snapshotBytes = 500u * kMegabyte;
+  EXPECT_EQ(panelOf(status, "Cmd+P").parts, "RAM 1.0 GB of 1.0 GB · files 5.0 GB of 10.0 GB · snapshots 0 MB of 500 MB");
+  status.stopped = Stopped::ByHand;
+  status.buffer.snapshotFileBytes = 2'500'000'000u;
+  status.buffer.snapshotBytes = 3u * kGigabyte;
+  const PanelModel byHand = panelOf(status, "Cmd+P");
+  EXPECT_EQ(byHand.parts, "RAM 1.0 GB of 1.0 GB · files 5.0 GB of 10.0 GB · snapshots 2.5 GB of 3.0 GB");
+  EXPECT_EQ(byHand.snapshotBytes, 3u * kGigabyte);
 }
 
 TEST(PlayerPanel, AStopAtTheCeilingsBeforeAnyRateSaysTheLevelAlone) {
@@ -241,7 +260,7 @@ TEST(PlayerPanel, AnEmptyBufferHasNoTimeToEmpty) {
   status.secondsToEmpty = 0.0;
   const PanelModel model = panelOf(status, "Cmd+P");
   EXPECT_EQ(model.meter, "0 MB of 11.0 GB");
-  EXPECT_EQ(model.parts, "RAM 0 MB of 1.0 GB · files 0 MB of 10.0 GB");
+  EXPECT_EQ(model.parts, "RAM 0 MB of 1.0 GB · files 0 MB of 10.0 GB · snapshots 1.2 GB of 10.0 GB");
   EXPECT_TRUE(model.notes.empty());
 }
 
@@ -487,14 +506,15 @@ TEST(PlayerPanel, TheDrawingHoldsThePanelAndEveryControl) {
   const PanelModel model = panelOf(atTheCeilingsWithRates(), "Cmd+P");
   const PanelLayout layout = context.layoutOf(model, edits);
   EXPECT_GT(ImGui::GetDrawData()->TotalVtxCount, 0);
-  for (const PanelRect& rect : {layout.bar, layout.resumeAt, layout.hold, layout.memory, layout.disk, layout.apply,
-                                layout.resume}) {
+  for (const PanelRect& rect : {layout.bar, layout.resumeAt, layout.hold, layout.memory, layout.disk, layout.snapshots,
+                                layout.apply, layout.resume}) {
     EXPECT_TRUE(rect.drawn());
   }
   // The fields take the model's ceilings at the first drawing.
   EXPECT_TRUE(edits.seeded);
   EXPECT_EQ(edits.memory, "1");
   EXPECT_EQ(edits.disk, "10");
+  EXPECT_EQ(edits.snapshots, "10");
 }
 
 // The opening's sheet is drawn with its meter and Resume alone: neither of the
@@ -646,7 +666,7 @@ TEST(PlayerPanel, TheSliderAnswersTheLevelWhereItIsClicked) {
 
 TEST(PlayerPanel, ApplyAnswersTheTwoSizesExactAndNothingForASizeThatDoesNotRead) {
   Context context;
-  PanelEdits edits{.memory = "2", .disk = "0.5", .seeded = true};
+  PanelEdits edits{.memory = "2", .disk = "0.5", .snapshots = "10", .seeded = true, .preparingHeight = 0.0f};
   const PanelModel model = panelOf(atTheCeilings(), "Cmd+P");
   PanelLayout layout = context.layoutOf(model, edits);
   PanelActions did = context.click(model, edits, layout.apply);
@@ -654,22 +674,61 @@ TEST(PlayerPanel, ApplyAnswersTheTwoSizesExactAndNothingForASizeThatDoesNotRead)
   EXPECT_EQ(did.limits->memoryBytes, 2u * kGigabyte);
   EXPECT_EQ(did.limits->diskBytes, 500u * kMegabyte);
 
-  edits = PanelEdits{.memory = "abc", .disk = "0.5", .seeded = true, .preparingHeight = 0.0f};
+  edits = PanelEdits{.memory = "abc", .disk = "0.5", .snapshots = "10", .seeded = true, .preparingHeight = 0.0f};
   layout = context.layoutOf(model, edits);
   did = context.click(model, edits, layout.apply);
   EXPECT_FALSE(did.limits);
   EXPECT_EQ(edits.memory, "abc");
 
-  edits = PanelEdits{.memory = "2", .disk = "0.5.1", .seeded = true, .preparingHeight = 0.0f};
+  edits = PanelEdits{.memory = "2", .disk = "0.5.1", .snapshots = "10", .seeded = true, .preparingHeight = 0.0f};
   layout = context.layoutOf(model, edits);
   did = context.click(model, edits, layout.apply);
   EXPECT_FALSE(did.limits);
 
   // The ceilings as they stand: nothing to apply.
-  edits = PanelEdits{.memory = "1", .disk = "10", .seeded = true, .preparingHeight = 0.0f};
+  edits = PanelEdits{.memory = "1", .disk = "10", .snapshots = "10", .seeded = true, .preparingHeight = 0.0f};
   layout = context.layoutOf(model, edits);
   did = context.click(model, edits, layout.apply);
   EXPECT_FALSE(did.limits);
+}
+
+// The snapshot files' ceiling is a third field on the ceilings' line, inside the
+// panel and before Apply: applied with the two exact, applied alone when it is
+// the one that changed, and, when it does not read, nothing applied and a line
+// under the ceilings that the two readable fields do not draw.
+TEST(PlayerPanel, TheThirdSizeFieldReadsBackAndAppliesWithTheTwo) {
+  Context context;
+  const PanelModel model = panelOf(atTheCeilings(), "Cmd+P");
+  PanelEdits edits{.memory = "2", .disk = "0.5", .snapshots = "1.25", .seeded = true, .preparingHeight = 0.0f};
+  PanelLayout layout = context.layoutOf(model, edits);
+  ASSERT_TRUE(layout.snapshots.drawn());
+  EXPECT_LT(layout.disk.right, layout.snapshots.left) << "after the files' field";
+  EXPECT_LT(layout.snapshots.right, layout.apply.left) << "before Apply";
+  EXPECT_LE(layout.apply.right, layout.window.right) << "inside the panel";
+  EXPECT_LT(layout.snapshots.top, layout.disk.bottom) << "on the files' line";
+  EXPECT_GT(layout.snapshots.bottom, layout.disk.top) << "on the files' line";
+  PanelActions did = context.click(model, edits, layout.apply);
+  ASSERT_TRUE(did.limits);
+  EXPECT_EQ(did.limits->memoryBytes, 2u * kGigabyte);
+  EXPECT_EQ(did.limits->diskBytes, 500u * kMegabyte);
+  EXPECT_EQ(did.limits->snapshotBytes, 1'250'000'000u);
+
+  // The snapshots' ceiling alone changed.
+  edits = PanelEdits{.memory = "1", .disk = "10", .snapshots = "0.5", .seeded = true, .preparingHeight = 0.0f};
+  layout = context.layoutOf(model, edits);
+  did = context.click(model, edits, layout.apply);
+  ASSERT_TRUE(did.limits);
+  EXPECT_EQ(did.limits->memoryBytes, kGigabyte);
+  EXPECT_EQ(did.limits->diskBytes, 10u * kGigabyte);
+  EXPECT_EQ(did.limits->snapshotBytes, 500u * kMegabyte);
+  const float readableHeight = layout.window.bottom - layout.window.top;
+
+  edits = PanelEdits{.memory = "2", .disk = "0.5", .snapshots = "lots", .seeded = true, .preparingHeight = 0.0f};
+  layout = context.layoutOf(model, edits);
+  did = context.click(model, edits, layout.apply);
+  EXPECT_FALSE(did.limits);
+  EXPECT_EQ(edits.snapshots, "lots");
+  EXPECT_GT(layout.window.bottom - layout.window.top, readableHeight) << "the red line under the ceilings";
 }
 
 // Every vertex the frame drew, as positions in order.

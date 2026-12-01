@@ -103,7 +103,8 @@ struct LiveOptions {
   std::filesystem::path bufferDirectory;      // where the buffer's files go; empty: `buffer` under the tree's directory
   std::uint64_t memoryBytes = 1'000'000'000;  // the buffer's RAM ceiling
   std::uint64_t diskBytes = 10'000'000'000;   // the buffer's files' ceiling
-  unsigned threads = 0;                       // `BufferedRunOptions::threads`
+  std::uint64_t snapshotBytes = 10'000'000'000;  // the snapshot files' ceiling
+  unsigned threads = 0;                      // `BufferedRunOptions::threads`
   PauseSettings pause;  // the resume percent is the buffer's RAM level too (`BufferedRunOptions::memoryLevelPercent`)
   std::filesystem::path commands;             // the directory `snes_render` and `snes_verify` are in; empty: neither is run
   std::filesystem::path image;                // the image's path, as `snes_verify` is handed it
@@ -213,11 +214,13 @@ class TreeSteps {
 };
 
 // The session in one line, for the close: the most the buffer held beside its
-// two ceilings, the bytes that went through its files, and how often and how
-// long the game stopped.
+// two ceilings, the bytes that went through its files, the snapshots the run
+// took and how much of their ceiling their files took, with those kept in RAM
+// where there are any, and how often and how long the game stopped. A session
+// that took no snapshot says nothing of them.
 //
 //   the buffer held at most 412 MB against 1.0 GB of RAM and 10.0 GB of files; 0 MB went through its files; the game never stopped
-//   the buffer held at most 4.1 GB against 4.0 GB of RAM and 10.0 GB of files; 2.6 GB went through its files; the game stopped 2 times for 1 min 40 s
+//   the buffer held at most 4.1 GB against 4.0 GB of RAM and 10.0 GB of files; 2.6 GB went through its files; 38 snapshots, 1.2 GB in files against 10.0 GB; the game stopped 2 times for 1 min 40 s
 [[nodiscard]] std::string sessionText(const LiveStatus& status);
 
 // The characters of `text` as a title shows them: its UTF-8 code points.
@@ -229,8 +232,9 @@ class TreeSteps {
 [[nodiscard]] std::size_t titleRoom(double points, double characterPoints, std::string_view name) noexcept;
 
 // What the window's title says after the game's name while a run disassembles
-// as it plays. It has three parts, in this order: the lead, the buffer's RAM
-// against its ceiling, and its files against theirs. The lead is the host's
+// as it plays. It has four parts, in this order: the lead, the buffer's RAM
+// against its ceiling, its files against theirs, and the snapshot files against
+// theirs. The lead is the host's
 // while the game runs or is stopped — its rate, the stop's phrase — and the
 // close's progress while the disassembly closes:
 //
@@ -249,7 +253,7 @@ class TreeSteps {
 // or it has run out, it says how long the stage has run, as the stages after
 // it do.
 //
-// Where `room` characters hold the three parts, the text is all of them, joined
+// Where `room` characters hold the four parts, the text is all of them, joined
 // by dashes. Where they do not, it is a page: as many parts in order as `room`
 // holds, one at least, each page shown for four seconds and the first following
 // the last. The lead's page is shown at once when the game stops or resumes,
@@ -258,16 +262,16 @@ class TreeSteps {
 // Every text ends in a spinner that turns one step a call while the disassembly
 // is working — its threads playing the buffer, the buffer moving, a tree being
 // made or checked — and stands still when none of that changes, so a stall
-// shows as a spinner that has stopped. The two sizes are taken every two
+// shows as a spinner that has stopped. The three sizes are taken every two
 // seconds.
 //
 //   player::LiveTitle title;
 //   const std::size_t room = player::titleRoom(barPoints, 7.0, game);
 //   const std::string text = game + " — " + title.text("60.1 fps", live.status(), nowNanos, room);
-//   // "Game — 60.1 fps — RAM 412 MB of 1.0 GB — files 0 MB of 10.0 GB", then a braille dot
+//   // "Game — 60.1 fps — RAM 412 MB of 1.0 GB — files 0 MB of 10.0 GB — snapshots 1.2 GB of 10.0 GB", then a braille dot
 class LiveTitle {
  public:
-  static constexpr std::uint64_t kRefreshNanos = 2'000'000'000;  // how often the two sizes are taken again
+  static constexpr std::uint64_t kRefreshNanos = 2'000'000'000;  // how often the three sizes are taken again
   static constexpr std::uint64_t kPageNanos = 4'000'000'000;     // how long a page is shown
   // The text at `nanos` on the host's steady clock, for a title with `room`
   // characters after the game's name. `lead` is left out when it is empty, and
@@ -280,6 +284,7 @@ class LiveTitle {
 
   std::string ram_;
   std::string files_;
+  std::string snapshots_;
   std::uint64_t sizesAt_ = 0;
   bool begun_ = false;
   std::uint64_t played_ = 0;
@@ -341,8 +346,9 @@ class LiveDisassembly {
   // level the buffer's RAM is kept to as well
   // (`disasm::BufferedRun::setMemoryLevel`), until the close begins.
   void setPauseSettings(PauseSettings settings);
-  // New ceilings for the buffer, for the rest of the session.
-  void setLimits(std::uint64_t memoryBytes, std::uint64_t diskBytes);
+  // New ceilings for the buffer and for the snapshot files, for the rest of the
+  // session; a snapshot already in a file stays there.
+  void setLimits(std::uint64_t memoryBytes, std::uint64_t diskBytes, std::uint64_t snapshotBytes);
 
   // Any thread.
   [[nodiscard]] LiveStatus status() const;

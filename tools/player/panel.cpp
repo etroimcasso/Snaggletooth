@@ -296,12 +296,14 @@ PanelModel panelOf(const LiveStatus& status, std::string_view chord, std::uint64
   model.pause = status.pause;
   model.memoryBytes = buffer.memoryBytes;
   model.diskBytes = buffer.diskBytes;
+  model.snapshotBytes = buffer.snapshotBytes;
   model.chord = std::string(chord);
   model.fill = share(buffer.held, status.ceiling);
   model.resumeAt = share(status.resumeLevel, status.ceiling);
   model.meter = sizeText(buffer.held) + " of " + sizeText(status.ceiling);
   model.parts = "RAM " + sizeText(buffer.memoryUsed) + " of " + sizeText(buffer.memoryBytes) + " · files " +
-                sizeText(buffer.diskUsed) + " of " + sizeText(buffer.diskBytes);
+                sizeText(buffer.diskUsed) + " of " + sizeText(buffer.diskBytes) + " · snapshots " +
+                sizeText(buffer.snapshotFileBytes) + " of " + sizeText(buffer.snapshotBytes);
 
   if (status.closing) {
     closeOf(status, closeMost, model);
@@ -427,6 +429,7 @@ PanelActions drawPanel(const PanelModel& model, PanelEdits& edits, PanelLayout* 
   if (!edits.seeded) {
     edits.memory = gigabytesText(model.memoryBytes);
     edits.disk = gigabytesText(model.diskBytes);
+    edits.snapshots = gigabytesText(model.snapshotBytes);
     edits.seeded = true;
   }
 
@@ -526,30 +529,37 @@ PanelActions drawPanel(const PanelModel& model, PanelEdits& edits, PanelLayout* 
         ImGui::EndTable();
       }
 
-      // The two ceilings on one line, Apply at its end.
+      // The three ceilings on one line, Apply at its end.
       ImGui::SeparatorText("Buffer ceilings");
       PanelRect memoryRect;
       PanelRect diskRect;
-      const std::optional<std::uint64_t> memory = sizeField("RAM", "##memory", edits.memory, em * 4.5f, memoryRect);
-      ImGui::SameLine(0.0f, em * 1.5f);
-      const std::optional<std::uint64_t> disk = sizeField("Files", "##disk", edits.disk, em * 4.5f, diskRect);
+      PanelRect snapshotsRect;
+      const std::optional<std::uint64_t> memory = sizeField("RAM", "##memory", edits.memory, em * 3.5f, memoryRect);
+      ImGui::SameLine(0.0f, em * 1.2f);
+      const std::optional<std::uint64_t> disk = sizeField("Files", "##disk", edits.disk, em * 3.5f, diskRect);
+      ImGui::SameLine(0.0f, em * 1.2f);
+      const std::optional<std::uint64_t> snapshots =
+          sizeField("Snapshots", "##snapshots", edits.snapshots, em * 3.5f, snapshotsRect);
       const float applyWidth = ImGui::CalcTextSize("Apply").x + style.FramePadding.x * 2.0f;
       ImGui::SameLine(0.0f, 0.0f);
       ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX() + style.ItemSpacing.x,
                                     ImGui::GetWindowContentRegionMax().x - applyWidth));
-      const bool ready = memory && disk && (*memory != model.memoryBytes || *disk != model.diskBytes);
+      const bool ready = memory && disk && snapshots &&
+                         (*memory != model.memoryBytes || *disk != model.diskBytes || *snapshots != model.snapshotBytes);
       ImGui::BeginDisabled(!ready);
       if (ImGui::Button("Apply") && ready) {
-        did.limits = PanelLimits{.memoryBytes = *memory, .diskBytes = *disk};
+        did.limits = PanelLimits{.memoryBytes = *memory, .diskBytes = *disk, .snapshotBytes = *snapshots};
       }
       ImGui::EndDisabled();
       if (layout != nullptr) {
         layout->memory = memoryRect;
         layout->disk = diskRect;
+        layout->snapshots = snapshotsRect;
         layout->apply = lastItem();
       }
       if (!memory) line("RAM: a size in GB, such as 1 or 0.5", &red);
       if (!disk) line("Files: a size in GB, such as 10 or 0.5", &red);
+      if (!snapshots) line("Snapshots: a size in GB, such as 10 or 0.5", &red);
     }
 
     // Resume, on the right, with the pause chord before it.

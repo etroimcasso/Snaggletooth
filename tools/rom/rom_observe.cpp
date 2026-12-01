@@ -3,12 +3,17 @@
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <map>
 #include <memory>
 #include <optional>
 #include <set>
+#include <span>
 #include <stdexcept>
+#include <string>
 #include <tuple>
+#include <vector>
 
 #include "ir/spc700_lift.h"
 #include "rom/rom_observe_internal.h"
@@ -58,9 +63,186 @@ void enumerate(RunObservation& observation, const Enumerating& enumerating, std:
   runValues(observation, enumerating.planned, nullptr, recordedClasses, rom, board, pads, notes, progress);
 }
 
+// `value` little-endian in `width` bytes.
+void putLittle(std::vector<std::uint8_t>& out, std::uint64_t value, std::size_t width) {
+  for (std::size_t i = 0; i < width; ++i) out.push_back(static_cast<std::uint8_t>(value >> (8u * i)));
+}
+
+// Reads little-endian integers and runs of bytes from the front of `in`; once
+// a read passes the end, `ok` is false and every read after answers 0 or an
+// empty span.
+struct LittleReader {
+  std::span<const std::uint8_t> in;
+  std::size_t at = 0;
+  bool ok = true;
+
+  std::uint64_t take(std::size_t width) {
+    if (!ok || in.size() - at < width) {
+      ok = false;
+      return 0;
+    }
+    std::uint64_t value = 0;
+    for (std::size_t i = 0; i < width; ++i) value |= static_cast<std::uint64_t>(in[at + i]) << (8u * i);
+    at += width;
+    return value;
+  }
+
+  std::span<const std::uint8_t> run(std::uint64_t count) {
+    if (!ok || in.size() - at < count) {
+      ok = false;
+      return {};
+    }
+    const std::span<const std::uint8_t> out = in.subspan(at, static_cast<std::size_t>(count));
+    at += static_cast<std::size_t>(count);
+    return out;
+  }
+};
+
+// The whole of `file`, when it holds exactly `size` bytes.
+std::optional<std::vector<std::uint8_t>> readExactly(const std::filesystem::path& file, std::uint64_t size) {
+  std::ifstream in(file, std::ios::binary);
+  if (!in) return std::nullopt;
+  std::vector<std::uint8_t> bytes(static_cast<std::size_t>(size));
+  in.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+  if (static_cast<std::uint64_t>(in.gcount()) != size) return std::nullopt;
+  if (in.peek() != std::ifstream::traits_type::eof()) return std::nullopt;
+  return bytes;
+}
+
 }  // namespace
 
 namespace detail {
+
+std::vector<std::uint8_t> snapshotBytes(const Snapshot& snapshot) {
+  const std::vector<std::uint8_t> state = snapshot.state.asBytes();
+  const std::vector<std::uint8_t> shadow = snapshot.shadow.bytes();
+  std::vector<std::uint8_t> out;
+  out.reserve(22u + 16u + state.size() + shadow.size());
+  putLittle(out, snapshot.returnTo, sizeof(snapshot.returnTo));
+  putLittle(out, snapshot.enteredFrom, sizeof(snapshot.enteredFrom));
+  putLittle(out, snapshot.entryS, sizeof(snapshot.entryS));
+  putLittle(out, snapshot.frame, sizeof(snapshot.frame));
+  putLittle(out, snapshot.spent, sizeof(snapshot.spent));
+  putLittle(out, state.size(), 8u);
+  out.insert(out.end(), state.begin(), state.end());
+  putLittle(out, shadow.size(), 8u);
+  out.insert(out.end(), shadow.begin(), shadow.end());
+  return out;
+}
+
+std::optional<Snapshot> snapshotFromBytes(std::span<const std::uint8_t> bytes, const CartridgeBoard& board,
+                                          std::span<const std::uint8_t> rom) {
+  LittleReader in{.in = bytes, .at = 0, .ok = true};
+  const auto returnTo = static_cast<Address>(in.take(sizeof(Address)));
+  const auto enteredFrom = static_cast<Address>(in.take(sizeof(Address)));
+  const auto entryS = static_cast<std::uint16_t>(in.take(sizeof(std::uint16_t)));
+  const auto frame = static_cast<std::uint32_t>(in.take(sizeof(std::uint32_t)));
+  const std::uint64_t spent = in.take(sizeof(std::uint64_t));
+  const std::span<const std::uint8_t> stateBytes = in.run(in.take(8u));
+  const std::span<const std::uint8_t> shadowBytes = in.run(in.take(8u));
+  if (!in.ok || in.at != bytes.size()) return std::nullopt;
+  std::optional<SnesState> state = SnesState::fromBytes(stateBytes);
+  if (!state) return std::nullopt;
+  ir::Provenance shadow{board, rom.size(), kOriginCap};
+  if (!ir::Provenance::fromBytes(shadowBytes, shadow)) return std::nullopt;
+  return Snapshot{.state = std::move(*state),
+                  .shadow = std::move(shadow),
+                  .returnTo = returnTo,
+                  .enteredFrom = enteredFrom,
+                  .entryS = entryS,
+                  .frame = frame,
+                  .spent = spent};
+}
+
+KeptSnapshot::KeptSnapshot(std::shared_ptr<const Snapshot> held) : held_(std::move(held)) {}
+
+KeptSnapshot::KeptSnapshot(std::filesystem::path file, std::uint64_t bytes, const CartridgeBoard& board,
+                           std::span<const std::uint8_t> rom)
+    : file_(std::move(file)), bytes_(bytes), board_(board), rom_(rom) {}
+
+std::shared_ptr<const Snapshot> KeptSnapshot::load(std::string& why) const {
+  if (held_) return held_;
+  const std::optional<std::vector<std::uint8_t>> bytes = readExactly(file_, bytes_);
+  if (!bytes) {
+    why = file_.string() + " cannot be read as the " + std::to_string(bytes_) + " bytes written to it";
+    return nullptr;
+  }
+  std::optional<Snapshot> snapshot = snapshotFromBytes(*bytes, board_, rom_);
+  if (!snapshot) {
+    why = file_.string() + " does not read back as a snapshot";
+    return nullptr;
+  }
+  return std::make_shared<const Snapshot>(std::move(*snapshot));
+}
+
+bool KeptSnapshot::inFile() const noexcept { return !held_; }
+
+std::uint64_t KeptSnapshot::fileBytes() const noexcept { return held_ ? 0u : bytes_; }
+
+SnapshotStore::SnapshotStore(std::filesystem::path directory, std::uint64_t ceilingBytes, const CartridgeBoard& board,
+                             std::span<const std::uint8_t> rom)
+    : directory_(std::move(directory)), board_(board), rom_(rom), ceiling_(ceilingBytes) {
+  std::error_code error;
+  std::filesystem::create_directories(directory_, error);
+  if (error || !std::filesystem::is_directory(directory_)) {
+    throw std::runtime_error("the run's snapshot directory " + directory_.string() + " cannot be created");
+  }
+  for (const std::filesystem::directory_entry& entry : std::filesystem::directory_iterator(directory_, error)) {
+    if (entry.path().extension() == ".snagsnap") std::filesystem::remove(entry.path(), error);
+  }
+}
+
+SnapshotStore::~SnapshotStore() {
+  std::error_code ignored;
+  for (const std::filesystem::path& file : written_) std::filesystem::remove(file, ignored);
+  if (std::filesystem::is_empty(directory_, ignored)) std::filesystem::remove(directory_, ignored);
+}
+
+std::shared_ptr<const KeptSnapshot> SnapshotStore::keep(Snapshot&& snapshot) {
+  const std::vector<std::uint8_t> bytes = snapshotBytes(snapshot);
+  const auto size = static_cast<std::uint64_t>(bytes.size());
+  const auto inMemory = [&] {
+    inRam_.fetch_add(1u, std::memory_order_relaxed);
+    return std::make_shared<const KeptSnapshot>(std::make_shared<const Snapshot>(std::move(snapshot)));
+  };
+  const std::uint64_t held = fileBytes_.load(std::memory_order_relaxed);
+  if (held > ceiling_.load(std::memory_order_relaxed) || ceiling_.load(std::memory_order_relaxed) - held < size) {
+    return inMemory();
+  }
+  const std::filesystem::path file = directory_ / (std::to_string(next_++) + ".snagsnap");
+  bool kept = false;
+  {
+    std::ofstream out(file, std::ios::binary | std::ios::trunc);
+    if (out) {
+      out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+      out.close();
+      kept = !out.fail();
+    }
+  }
+  if (kept) {
+    const std::optional<std::vector<std::uint8_t>> back = readExactly(file, size);
+    kept = back && *back == bytes;
+  }
+  if (!kept) {
+    std::error_code ignored;
+    std::filesystem::remove(file, ignored);
+    return inMemory();
+  }
+  written_.push_back(file);
+  files_.fetch_add(1u, std::memory_order_relaxed);
+  fileBytes_.fetch_add(size, std::memory_order_relaxed);
+  return std::make_shared<const KeptSnapshot>(file, size, board_, rom_);
+}
+
+void SnapshotStore::setCeiling(std::uint64_t bytes) noexcept { ceiling_.store(bytes, std::memory_order_relaxed); }
+
+std::uint64_t SnapshotStore::ceiling() const noexcept { return ceiling_.load(std::memory_order_relaxed); }
+
+std::uint64_t SnapshotStore::fileBytes() const noexcept { return fileBytes_.load(std::memory_order_relaxed); }
+
+std::uint64_t SnapshotStore::files() const noexcept { return files_.load(std::memory_order_relaxed); }
+
+std::uint64_t SnapshotStore::inRam() const noexcept { return inRam_.load(std::memory_order_relaxed); }
 
 void runValues(RunObservation& observation, std::span<const Planned> planned, const EnumerationPlan* inputs,
                std::span<const std::uint16_t> recordedClasses, std::span<const std::uint8_t> rom,
@@ -80,7 +262,14 @@ void runValues(RunObservation& observation, std::span<const Planned> planned, co
       for (const EnumerationInput& in : routine->inputs) observation.variantsPlanned += in.values.size();
       continue;
     }
-    const Snapshot& snapshot = *entry.snapshot;
+    std::string why;
+    const std::shared_ptr<const Snapshot> loaded = entry.snapshot->load(why);
+    if (!loaded) {
+      notes.push_back("enumerate " + routine->label + ": its snapshot could not be read back: " + why + "; nothing run");
+      for (const EnumerationInput& in : routine->inputs) observation.variantsPlanned += in.values.size();
+      continue;
+    }
+    const Snapshot& snapshot = *loaded;
     std::vector<bool> scratch(0x20000u, false);
     std::uint64_t wroteScratch = 0;
     for (const EnumerationInput& in : routine->inputs) {
@@ -450,15 +639,15 @@ RunObservation observeRun(std::span<const std::uint8_t> rom, std::uint64_t maste
     if (run.enumerating && run.lockstep.snapshotDue) {
       const SnesState& after = machine.state();
       Planned& due = run.enumerating->planned[*run.lockstep.snapshotDue];
-      auto snapshot = std::make_shared<Snapshot>(Snapshot{.state = after,
-                                                          .shadow = run.shadow,
-                                                          .returnTo = run.enumerating->dueReturn,
-                                                          .enteredFrom = run.enumerating->dueSite,
-                                                          .entryS = after.cpu.s,
-                                                          .frame = frame,
-                                                          .spent = spent});
-      snapshot->shadow.carries = nullptr;
-      due.snapshot = std::move(snapshot);
+      Snapshot snapshot{.state = after,
+                        .shadow = run.shadow,
+                        .returnTo = run.enumerating->dueReturn,
+                        .enteredFrom = run.enumerating->dueSite,
+                        .entryS = after.cpu.s,
+                        .frame = frame,
+                        .spent = spent};
+      snapshot.shadow.carries = nullptr;
+      due.snapshot = run.enumerating->keep(std::move(snapshot));
       run.lockstep.snapshotDue.reset();
     }
   }

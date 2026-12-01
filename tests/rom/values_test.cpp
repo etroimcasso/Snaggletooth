@@ -50,9 +50,12 @@ class RomValues : public ::testing::Test {
   std::filesystem::path dir_;
 };
 
+// A run's options. The snapshot files' ceiling holds two of the `enumerating`
+// example's snapshots, so its values run from snapshots in files and in RAM both.
 BufferedRunOptions waiting(bool awaitPlan) {
   return BufferedRunOptions{.memoryBytes = 1'000'000'000,
                             .diskBytes = 64'000'000'000,
+                            .snapshotBytes = 5'000'000,
                             .threads = 2,
                             .atLimit = AtLimit::Refuse,
                             .memoryLevelPercent = 100,

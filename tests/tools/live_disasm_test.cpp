@@ -437,6 +437,7 @@ LiveOptions quiet(std::uint64_t memoryBytes = 1'000'000'000, std::uint64_t diskB
   return LiveOptions{.bufferDirectory = {},
                      .memoryBytes = memoryBytes,
                      .diskBytes = diskBytes,
+                     .snapshotBytes = 10'000'000'000,
                      .threads = 2,
                      .pause = pause,
                      .commands = {},
@@ -598,7 +599,7 @@ TEST_F(PlayerLiveDisassembly, LargerCeilingsResumeAStopAndSmallerOnesStopPlay) {
       // At 8 MB the stop comes past 4.85 MB held, over the 4 MB level; at
       // 1 GB the level is 500 MB, and the next look resumes the game.
       raised = true;
-      live.setLimits(1'000'000'000, 0);
+      live.setLimits(1'000'000'000, 0, 10'000'000'000);
     }
     if (raised && !lowered) ++raisedStopPasses;
     if (lowered && pass == 0u) ++stopsAfterLowered;
@@ -606,7 +607,7 @@ TEST_F(PlayerLiveDisassembly, LargerCeilingsResumeAStopAndSmallerOnesStopPlay) {
   plan.afterEachRun = [&](LiveDisassembly& live, std::uint64_t master) {
     if (raised && !lowered && master >= 8u * kFrame) {
       lowered = true;
-      live.setLimits(3'000'000, 0);
+      live.setLimits(3'000'000, 0, 10'000'000'000);
     }
   };
   Lines lines;
@@ -772,8 +773,10 @@ TEST_F(PlayerLiveDisassembly, TheResumePercentIsTheLevelTheBuffersRamIsKeptTo) {
     EXPECT_EQ(live.status().buffer.memoryLevel, 500'000'000u) << "50 % of 1 GB";
     live.setPauseSettings({.resumePercent = 80, .hold = false});
     EXPECT_EQ(live.status().buffer.memoryLevel, 800'000'000u) << "a new resume percent is a new level";
-    live.setLimits(2'000'000'000, 64'000'000'000);
+    EXPECT_EQ(live.status().buffer.snapshotBytes, 10'000'000'000u) << "the snapshot files' ceiling the options set";
+    live.setLimits(2'000'000'000, 64'000'000'000, 3'000'000'000);
     EXPECT_EQ(live.status().buffer.memoryLevel, 1'600'000'000u) << "the level follows the RAM ceiling";
+    EXPECT_EQ(live.status().buffer.snapshotBytes, 3'000'000'000u) << "the snapshot files' ceiling reaches the run";
   };
   plan.afterClose = [&](LiveDisassembly& live) {
     EXPECT_NO_THROW(live.setPauseSettings({.resumePercent = 10, .hold = false}));
@@ -801,7 +804,7 @@ TEST_F(PlayerLiveDisassembly, AStopForRamEndsAtTheNextLookOnceRamIsAtItsLevel) {
       // With no RAM the level is 0; at 1 GB it is 500 MB, which RAM stands under.
       raised = true;
       counting = true;
-      live.setLimits(1'000'000'000, 64'000'000);
+      live.setLimits(1'000'000'000, 64'000'000, 10'000'000'000);
     }
     if (counting) ++passes;
   };
@@ -825,9 +828,11 @@ TEST_F(PlayerLiveDisassembly, TheTitleSaysTheBuffersSizesAndTurnsWhileTheWorkMov
   s.buffer.memoryBytes = 1'000'000'000u;
   s.buffer.diskUsed = 0u;
   s.buffer.diskBytes = 64'000'000'000u;
+  s.buffer.snapshotBytes = 10'000'000'000u;
   s.buffer.playedMaster = 1000u;
   LiveTitle title;
-  const std::string sizes = "RAM 412 MB of 1.0 GB" + kDash + "files 0 MB of 64.0 GB ";
+  const std::string sizes =
+      "RAM 412 MB of 1.0 GB" + kDash + "files 0 MB of 64.0 GB" + kDash + "snapshots 0 MB of 10.0 GB ";
   EXPECT_EQ(title.text("", s, 0u, kWide), sizes + frames[0]) << "the first frame";
   EXPECT_EQ(title.text("", s, kSecond / 2u, kWide), sizes + frames[0]) << "nothing moved: the spinner stands";
   s.buffer.playedMaster = 2000u;
@@ -842,12 +847,15 @@ TEST_F(PlayerLiveDisassembly, TheTitleSaysTheBuffersSizesAndTurnsWhileTheWorkMov
   s.work = Work::Watching;
   s.buffer.memoryUsed = 999'000'000u;
   s.buffer.diskUsed = 2'500'000'000u;
+  s.buffer.snapshotFileBytes = 1'200'000'000u;
   EXPECT_EQ(title.text("", s, kSecond + kSecond / 2u, kWide), sizes + frames[5]) << "the sizes stand for two seconds";
   EXPECT_EQ(title.text("", s, 2u * kSecond, kWide),
-            "RAM 999 MB of 1.0 GB" + kDash + "files 2.5 GB of 64.0 GB " + frames[5])
+            "RAM 999 MB of 1.0 GB" + kDash + "files 2.5 GB of 64.0 GB" + kDash + "snapshots 1.2 GB of 10.0 GB " +
+                frames[5])
       << "and are taken again after them";
   EXPECT_EQ(title.text("60.1 fps", s, 2u * kSecond, kWide),
-            "60.1 fps" + kDash + "RAM 999 MB of 1.0 GB" + kDash + "files 2.5 GB of 64.0 GB " + frames[5])
+            "60.1 fps" + kDash + "RAM 999 MB of 1.0 GB" + kDash + "files 2.5 GB of 64.0 GB" + kDash +
+                "snapshots 1.2 GB of 10.0 GB " + frames[5])
       << "the lead comes first";
   for (unsigned step = 6; step < 12; ++step) {
     ++s.buffer.playedMaster;
@@ -892,23 +900,35 @@ TEST_F(PlayerLiveDisassembly, TheTitleIsAPageAtATimeWhereTheRoomDoesNotHoldIt) {
   s.buffer.memoryUsed = 412'000'000u;
   s.buffer.memoryBytes = 1'000'000'000u;
   s.buffer.diskBytes = 64'000'000'000u;
-  const std::string lead = "60.1 fps";            // 8 characters
-  const std::string ram = "RAM 412 MB of 1.0 GB";  // 20
-  const std::string files = "files 0 MB of 64.0 GB";  // 21
-  // The three, two dashes of three and the spinner's two: 57 characters.
+  s.buffer.snapshotBytes = 10'000'000'000u;
+  const std::string lead = "60.1 fps";                    // 8 characters
+  const std::string ram = "RAM 412 MB of 1.0 GB";          // 20
+  const std::string files = "files 0 MB of 64.0 GB";       // 21
+  const std::string snapshots = "snapshots 0 MB of 10.0 GB";  // 25
+  // The four, three dashes of three and the spinner's two: 85 characters.
   {
     LiveTitle title;
-    const std::string whole = lead + kDash + ram + kDash + files + dot;
-    EXPECT_EQ(title.text(lead, s, 0u, 57u), whole) << "room for all of it";
-    EXPECT_EQ(title.text(lead, s, 4u * kSecond, 57u), whole) << "one page is every page";
-    EXPECT_EQ(title.text(lead, s, 8u * kSecond, 57u), whole);
+    const std::string whole = lead + kDash + ram + kDash + files + kDash + snapshots + dot;
+    EXPECT_EQ(title.text(lead, s, 0u, 85u), whole) << "room for all of it";
+    EXPECT_EQ(title.text(lead, s, 4u * kSecond, 85u), whole) << "one page is every page";
+    EXPECT_EQ(title.text(lead, s, 8u * kSecond, 85u), whole);
   }
   {
     LiveTitle title;
-    EXPECT_EQ(title.text(lead, s, 0u, 56u), lead + kDash + ram + dot) << "one character short: the files wait";
+    EXPECT_EQ(title.text(lead, s, 0u, 84u), lead + kDash + ram + kDash + files + dot)
+        << "one character short: the snapshots wait";
+    EXPECT_EQ(title.text(lead, s, 4u * kSecond, 84u), snapshots + dot) << "then the next";
+    EXPECT_EQ(title.text(lead, s, 8u * kSecond, 84u), lead + kDash + ram + kDash + files + dot)
+        << "the first follows the last";
+  }
+  {
+    // The lead, a dash, the RAM and the spinner: 33 characters, then the files
+    // and the snapshots: 51.
+    LiveTitle title;
+    EXPECT_EQ(title.text(lead, s, 0u, 56u), lead + kDash + ram + dot) << "short of the files: they wait";
     EXPECT_EQ(title.text(lead, s, 4u * kSecond - 1u, 56u), lead + kDash + ram + dot) << "a page lasts four seconds";
-    EXPECT_EQ(title.text(lead, s, 4u * kSecond, 56u), files + dot) << "then the next";
-    EXPECT_EQ(title.text(lead, s, 8u * kSecond - 1u, 56u), files + dot);
+    EXPECT_EQ(title.text(lead, s, 4u * kSecond, 56u), files + kDash + snapshots + dot) << "then the next";
+    EXPECT_EQ(title.text(lead, s, 8u * kSecond - 1u, 56u), files + kDash + snapshots + dot);
     EXPECT_EQ(title.text(lead, s, 8u * kSecond, 56u), lead + kDash + ram + dot) << "the first follows the last";
   }
   {
@@ -919,20 +939,23 @@ TEST_F(PlayerLiveDisassembly, TheTitleIsAPageAtATimeWhereTheRoomDoesNotHoldIt) {
     EXPECT_EQ(title.text(lead, s, 0u, 32u), lead + dot) << "one character short of two parts";
     EXPECT_EQ(title.text(lead, s, 4u * kSecond, 32u), ram + dot);
     EXPECT_EQ(title.text(lead, s, 8u * kSecond, 32u), files + dot);
-    EXPECT_EQ(title.text(lead, s, 12u * kSecond, 32u), lead + dot);
+    EXPECT_EQ(title.text(lead, s, 12u * kSecond, 32u), snapshots + dot);
+    EXPECT_EQ(title.text(lead, s, 16u * kSecond, 32u), lead + dot);
   }
   {
     LiveTitle title;
     EXPECT_EQ(title.text(lead, s, 0u, 0u), lead + dot) << "a page holds one part however little room there is";
     EXPECT_EQ(title.text(lead, s, 4u * kSecond, 0u), ram + dot);
     EXPECT_EQ(title.text(lead, s, 8u * kSecond, 0u), files + dot);
-    EXPECT_EQ(title.text("", s, 9u * kSecond, 0u), ram + dot) << "a lead gone from the last page leaves the first";
+    EXPECT_EQ(title.text(lead, s, 12u * kSecond, 0u), snapshots + dot);
+    EXPECT_EQ(title.text("", s, 13u * kSecond, 0u), ram + dot) << "a lead gone from the last page leaves the first";
   }
   {
     LiveTitle title;
     EXPECT_EQ(title.text("", s, 0u, 0u), ram + dot) << "no lead: the RAM is the first page";
     EXPECT_EQ(title.text("", s, 4u * kSecond, 0u), files + dot);
-    EXPECT_EQ(title.text("", s, 8u * kSecond, 0u), ram + dot);
+    EXPECT_EQ(title.text("", s, 8u * kSecond, 0u), snapshots + dot);
+    EXPECT_EQ(title.text("", s, 12u * kSecond, 0u), ram + dot);
   }
   {
     // Eight characters of two bytes each take the room of eight.
@@ -1109,6 +1132,25 @@ TEST_F(PlayerLiveDisassembly, TheSessionIsCountedAndSaidInOneLine) {
   s.stoppedNanos = 100'000'000'000u;
   EXPECT_EQ(sessionText(s), "the buffer held at most 4.1 GB against 4.0 GB of RAM and 64.0 GB of files; 2.6 GB went "
                             "through its files; the game stopped 2 times for 1 min 40 s");
+  // The snapshots a run of values took, before the stops, those kept in RAM
+  // said where there are any.
+  s.buffer.snapshotsTaken = 38u;
+  s.buffer.snapshotFiles = 38u;
+  s.buffer.snapshotFileBytes = 1'200'000'000u;
+  s.buffer.snapshotBytes = 10'000'000'000u;
+  EXPECT_EQ(sessionText(s), "the buffer held at most 4.1 GB against 4.0 GB of RAM and 64.0 GB of files; 2.6 GB went "
+                            "through its files; 38 snapshots, 1.2 GB in files against 10.0 GB; the game stopped 2 "
+                            "times for 1 min 40 s");
+  s.buffer.snapshotsTaken = 1u;
+  s.buffer.snapshotFiles = 0u;
+  s.buffer.snapshotFileBytes = 0u;
+  s.buffer.snapshotsInRam = 1u;
+  s.buffer.snapshotBytes = 0u;
+  EXPECT_EQ(sessionText(s), "the buffer held at most 4.1 GB against 4.0 GB of RAM and 64.0 GB of files; 2.6 GB went "
+                            "through its files; 1 snapshot, 0 MB in files against 0 MB, 1 kept in RAM; the game "
+                            "stopped 2 times for 1 min 40 s");
+  s.buffer.snapshotsTaken = 0u;
+  s.buffer.snapshotsInRam = 0u;
 
   // A session that stops at ceilings of five megabytes of RAM and no files.
   // With the blocks being written counted, the buffer holds more than 1.8 MB
@@ -1839,7 +1881,8 @@ TEST_F(PlayerLiveDisassembly, ASecondSessionsTreeIsTheToolkitsTree) {
 // Before a second session's first tree the tree's thread makes the plan: the
 // status says `Plan`, the step hook is told the disassembly's steps from
 // `tracing`, and the title names the planning; a tree from the middle of the
-// session holds the values run from the play.
+// session holds the values run from the play, from the snapshots in files under the buffer's
+// directory, which are gone once the session closes.
 TEST_F(PlayerLiveDisassembly, TheSessionPlansBeforeItsFirstTreeAndItsTreesRunTheValues) {
   const std::vector<std::uint8_t> rom = examples::enumeratingImage();
   const std::uint64_t cycles = 12u * kFrame;
@@ -1867,13 +1910,20 @@ TEST_F(PlayerLiveDisassembly, TheSessionPlansBeforeItsFirstTreeAndItsTreesRunThe
   LiveOptions options = quiet();
   options.treeIntervalNanos = 1'000'000u;
   std::string middle;
+  disasm::BufferedRun::Progress atTree;
+  bool snapshotFilesThere = false;
   const Played second = steppedPlay(rom, root_ / "live", options, hooksInto(lines, {}, step), cycles, &bound,
                                     [&](LiveDisassembly& live) {
                                       const auto deadline = std::chrono::steady_clock::now() + std::chrono::minutes(2);
                                       while (std::chrono::steady_clock::now() < deadline) {
                                         if (live.status().trees != 0u) {
                                           middle = manifestOf(root_ / "live");
-                                          if (enumeratedLines(middle) != 0u) break;
+                                          if (enumeratedLines(middle) != 0u) {
+                                            atTree = live.status().buffer;
+                                            snapshotFilesThere = std::filesystem::exists(
+                                                root_ / "live" / "buffer" / "snapshots" / "1.snagsnap");
+                                            break;
+                                          }
                                         }
                                         std::this_thread::sleep_for(std::chrono::milliseconds(5));
                                       }
@@ -1898,6 +1948,13 @@ TEST_F(PlayerLiveDisassembly, TheSessionPlansBeforeItsFirstTreeAndItsTreesRunThe
   }
   EXPECT_NE(std::find(steps.begin(), steps.end(), "lifting the files"), steps.end()) << "the plan reaches the lift";
   EXPECT_GT(enumeratedLines(middle), 0u) << "a tree from the middle of the session runs the values";
+  EXPECT_GT(atTree.snapshotFiles, 0u) << "the snapshots the tree ran from are in files";
+  EXPECT_EQ(atTree.snapshotsInRam, 0u);
+  EXPECT_GT(atTree.snapshotFileBytes, 0u);
+  EXPECT_EQ(atTree.snapshotBytes, options.snapshotBytes);
+  EXPECT_TRUE(snapshotFilesThere);
+  EXPECT_EQ(second.last.buffer.snapshotFiles, second.last.buffer.snapshotsTaken);
+  EXPECT_FALSE(std::filesystem::exists(root_ / "live" / "buffer" / "snapshots")) << "the files went at the close";
 }
 
 // A directory the session cannot read hands the run an empty plan: the game's
