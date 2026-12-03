@@ -461,6 +461,41 @@ bool sameContent(const CarriedContent& a, const CarriedContent& b) {
   return a.bytes == b.bytes && a.cls == b.cls && a.kind == b.kind && a.unit == b.unit && a.indirect == b.indirect;
 }
 
+bool sameStaged(const std::vector<StagedRange>& a, const OriginTable& ta, const std::vector<StagedRange>& b,
+                const OriginTable& tb) {
+  if (a.size() != b.size()) return false;
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    const StagedRange& x = a[i];
+    const StagedRange& y = b[i];
+    if (x.memory != y.memory || x.bytes != y.bytes || x.origin != y.origin || x.writers != y.writers ||
+        x.contents.size() != y.contents.size()) {
+      return false;
+    }
+    for (std::size_t c = 0; c < x.contents.size(); ++c) {
+      const CarriedContent& p = x.contents[c];
+      const CarriedContent& q = y.contents[c];
+      if (!sameContent(p, q) || p.origin != q.origin || p.landing != q.landing || p.order != q.order ||
+          !same(p.byteOrigins, ta, q.byteOrigins, tb)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+bool operator==(const RunObservation& a, const RunObservation& b) {
+  return a.reached == b.reached && a.moved == b.moved && a.landed == b.landed && a.walked == b.walked &&
+         a.palettes == b.palettes && a.ran == b.ran && a.seen == b.seen &&
+         sameStaged(a.staged, a.origins, b.staged, b.origins) && a.streamed == b.streamed &&
+         a.samples == b.samples && a.instructions == b.instructions && a.interrupts == b.interrupts &&
+         a.nodes == b.nodes && a.divergences == b.divergences && a.spc700Instructions == b.spc700Instructions &&
+         a.spc700Nodes == b.spc700Nodes && a.spc700Divergences == b.spc700Divergences &&
+         a.originSets == b.originSets && a.originCap == b.originCap && a.enumerated == b.enumerated &&
+         a.variantsPlanned == b.variantsPlanned && a.variantsRun == b.variantsRun &&
+         a.variantsReturned == b.variantsReturned && a.variantsConfined == b.variantsConfined &&
+         a.enumerationCycles == b.enumerationCycles;
+}
+
 bool sameSample(const KeyedSample& a, const KeyedSample& b) { return a.start == b.start && a.bytes == b.bytes; }
 
 unsigned hdmaUnitOf(std::uint8_t pattern) {

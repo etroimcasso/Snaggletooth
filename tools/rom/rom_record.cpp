@@ -847,9 +847,9 @@ std::string renderRecord(const RunRecord& record, std::size_t imageBytes, std::o
              std::to_string(content.order) + " bytes " + bytesText(content.bytes) + " at " +
              (content.landing ? landingText(*content.landing) : std::string("none")) + " origin " +
              originText(content.origin) + "\n";
-      for (const ContentOrigin& run : content.byteOrigins) {
-        out += "    from " + std::to_string(run.bytes) + " origin " + originText(run.origin) + "\n";
-      }
+      content.byteOrigins.each(o.origins, [&](std::uint32_t bytes, const ir::OriginSet& set) {
+        out += "    from " + std::to_string(bytes) + " origin " + originText(set) + "\n";
+      });
     }
   }
   if (!o.streamed.empty()) out += "\n";
@@ -1104,11 +1104,10 @@ std::optional<RunRecord> parseRecord(std::string_view text, std::string& error) 
       if (block != "staged" || o.staged.back().contents.empty()) {
         return fail(number, "a from line follows a content line");
       }
-      ContentOrigin run;
-      run.bytes = f.count32();
+      const std::uint32_t bytes = f.count32();
       f.expect("origin");
-      run.origin = f.origin();
-      if (f.complete()) o.staged.back().contents.back().byteOrigins.push_back(std::move(run));
+      const ir::OriginSet set = f.origin();
+      if (f.complete()) o.staged.back().contents.back().byteOrigins.add(bytes, set, o.origins);
     } else if (kind == "streamed") {
       shape = "a streamed line is the site, the register, `offset`, `bytes`, `times`, `source`, `memory` and an "
               "address or `none`, and `at` and a landing or `none`";
@@ -1330,6 +1329,7 @@ void joinObservation(RunObservation& into, const RunObservation& from) {
     const auto carried = [&](CarriedContent content) {
       content.order = static_cast<std::uint32_t>(content.order + base);
       content.landing = placed(content.landing);
+      content.byteOrigins = content.byteOrigins.over(from.origins, into.origins);
       return content;
     };
     std::map<std::pair<Address, std::uint32_t>, std::size_t> index;
@@ -1403,7 +1403,8 @@ RunCounts countsOf(const RunObservation& observation) noexcept {
 
 bool sameRun(const RunObservation& a, const RunObservation& b) {
   return a.reached == b.reached && a.moved == b.moved && a.landed == b.landed && a.walked == b.walked &&
-         a.palettes == b.palettes && a.ran == b.ran && a.seen == b.seen && a.staged == b.staged &&
+         a.palettes == b.palettes && a.ran == b.ran && a.seen == b.seen &&
+         sameStaged(a.staged, a.origins, b.staged, b.origins) &&
          a.streamed == b.streamed && a.samples == b.samples && a.instructions == b.instructions &&
          a.interrupts == b.interrupts && a.nodes == b.nodes && a.divergences == b.divergences &&
          a.spc700Instructions == b.spc700Instructions && a.spc700Nodes == b.spc700Nodes &&

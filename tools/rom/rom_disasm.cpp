@@ -1134,18 +1134,19 @@ std::optional<std::size_t> supplierOf(const ir::OriginSet& origin, Suppliers& su
 // content's bytes, each byte counted for the file its own origin names, and
 // the first in address order among equals — and only when that file supplied
 // more of the bytes than no file did. A content the routine made more of than
-// any source did is the routine's, and belongs to no file.
-std::optional<std::size_t> sourceOf(const CarriedContent& content, Suppliers& suppliers) {
+// any source did is the routine's, and belongs to no file. The content's byte
+// origins are read over `origins`, the table that holds their sets.
+std::optional<std::size_t> sourceOf(const CarriedContent& content, const OriginTable& origins, Suppliers& suppliers) {
   const std::vector<StagedSpan>& spans = suppliers.spans;
   std::map<std::size_t, std::uint32_t> supplied;  // by span, so ascending is address order
   std::uint32_t own = 0;
-  for (const ContentOrigin& run : content.byteOrigins) {
-    if (const std::optional<std::size_t> supplier = supplierOf(run.origin, suppliers)) {
-      supplied[*supplier] += run.bytes;
+  content.byteOrigins.each(origins, [&](std::uint32_t bytes, const ir::OriginSet& set) {
+    if (const std::optional<std::size_t> supplier = supplierOf(set, suppliers)) {
+      supplied[*supplier] += bytes;
     } else {
-      own += run.bytes;
+      own += bytes;
     }
-  }
+  });
   std::optional<std::size_t> best;
   std::uint32_t most = 0;
   for (const auto& [span, bytes] : supplied) {
@@ -1231,7 +1232,7 @@ void writePreviews(CartridgeDisassembly& out, const std::vector<FormFacts>& fact
   for (const StagedRange& range : out.staged) {
     if (tell()) return;
     for (const CarriedContent& content : range.contents) {
-      const std::optional<std::size_t> source = sourceOf(content, suppliers);
+      const std::optional<std::size_t> source = sourceOf(content, out.origins, suppliers);
       if (!source) continue;
       std::optional<ContentForm> form = formOfContent(out, content);
       if (!form) continue;
@@ -2486,6 +2487,7 @@ CartridgeDisassembly disassembleCartridge(const CartridgeRequest& request) {
     }
     out.seen = std::move(observation.seen);
     out.staged = std::move(observation.staged);
+    out.origins = std::move(observation.origins);
     out.streamed = std::move(observation.streamed);
     out.landed = std::move(observation.landed);
     out.walked = std::move(observation.walked);

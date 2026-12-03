@@ -482,6 +482,10 @@ struct Recorder final : BusObserver, ir::CarrySink {
   };
   std::map<std::uint32_t, Carry> carries;
 
+  // The table the contents' byte origins are added over; the observation takes a
+  // copy with the contents.
+  OriginTable origins;
+
   Recorder(MachineView m, ir::Provenance& p) : machine(m), shadow(p) {}
 
   // A step begins: what the CPU did last step is cleared, and so are the port
@@ -559,6 +563,13 @@ struct Recorder final : BusObserver, ir::CarrySink {
       return;
     }
     runs.push_back(ContentOrigin{.bytes = 1, .origin = std::move(set)});
+  }
+
+  // A content's runs as `ByteOrigins`, each added over `origins`.
+  ByteOrigins encoded(const std::vector<ContentOrigin>& runs) {
+    ByteOrigins out;
+    for (const ContentOrigin& run : runs) out.add(run.bytes, run.origin, origins);
+    return out;
   }
 
   // The origin of every byte the writers wrote, together.
@@ -639,7 +650,7 @@ struct Recorder final : BusObserver, ir::CarrySink {
                                .landing = open->landing,
                                .unit = open->unit,
                                .indirect = open->indirect,
-                               .byteOrigins = std::move(byteOrigins),
+                               .byteOrigins = encoded(byteOrigins),
                                .order = 0},
                 open->unread);
       }
@@ -829,7 +840,7 @@ struct Recorder final : BusObserver, ir::CarrySink {
                                .landing = landing,
                                .unit = 1,
                                .indirect = false,
-                               .byteOrigins = carry.byteOrigins,
+                               .byteOrigins = encoded(carry.byteOrigins),
                                .order = 0},
                 landing && !landing->shown);
       }
@@ -2497,6 +2508,7 @@ struct ObservedRun::Impl final : InstructionObserver {
       });
       observation.staged.push_back(std::move(range));
     }
+    observation.origins = recorder.origins;
     // What the CPU streamed: each distinct stream and landing once with its
     // count, as the recorder took them from the shadow's closings; the source
     // is the shadow's, which stands as the widest run it found.

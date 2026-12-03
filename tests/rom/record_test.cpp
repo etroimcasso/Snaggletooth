@@ -181,13 +181,30 @@ RunRecord everyKind() {
                                       .areas = kAreaTiles1,
                                       .depths = kDepth4,
                                       .palette = 0};
-  landedContent.byteOrigins = {ContentOrigin{.bytes = 3, .origin = imageOrigin(0x100, 0x102)},
-                               ContentOrigin{.bytes = 1, .origin = {}}};
+  landedContent.byteOrigins.add(3, imageOrigin(0x100, 0x102), o.origins);
+  landedContent.byteOrigins.add(1, {}, o.origins);
   CarriedContent bare = content({}, 5);
   bare.cls = RegisterClass::Oam;
   bare.kind = MovedKind::Stream;
   bare.unit = 2;
   bare.indirect = true;
+  // Runs of every form the byte origins hold: three one-byte runs whose
+  // intervals step up by one, two two-byte runs whose intervals step down by
+  // two, a run of two intervals, a run of a register, and a run of nothing.
+  CarriedContent stepped = content({1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, 6);
+  for (std::size_t i = 0; i < 3; ++i) stepped.byteOrigins.add(1, imageOrigin(0x300 + i, 0x300 + i), o.origins);
+  stepped.byteOrigins.add(2, imageOrigin(0x320, 0x321), o.origins);
+  stepped.byteOrigins.add(2, imageOrigin(0x31E, 0x31F), o.origins);
+  stepped.byteOrigins.add(1,
+                          ir::OriginSet{.image = {ir::OriginInterval{.first = 0x340, .last = 0x341},
+                                                  ir::OriginInterval{.first = 0x350, .last = 0x350}},
+                                        .registers = {},
+                                        .save = false,
+                                        .approximate = false},
+                          o.origins);
+  stepped.byteOrigins.add(1, ir::OriginSet{.image = {}, .registers = {0x4214}, .save = false, .approximate = false},
+                          o.origins);
+  stepped.byteOrigins.add(1, {}, o.origins);
   o.staged = {StagedRange{.memory = 0x7E2000,
                           .bytes = 64,
                           .origin = ir::OriginSet{.image = {ir::OriginInterval{.first = 0x100, .last = 0x13B},
@@ -210,7 +227,7 @@ RunRecord everyKind() {
                                                    .bytes = 4,
                                                    .origin = {},
                                                    .sources = {}}},
-                          .contents = {landedContent, bare}},
+                          .contents = {landedContent, bare, stepped}},
               StagedRange{.memory = 0x7E3000, .bytes = 32, .origin = {}, .writers = {}, .contents = {}}};
   o.streamed = {named(StreamedRange{.site = 0x0080A0,
                                     .registerAddress = 0x002118,
@@ -336,6 +353,10 @@ TEST(RomRecord, ARecordOfEveryKindReadsBackEqualAndRendersAgainToItsOwnText) {
   EXPECT_EQ(text.rfind("snagrun 1\nimage " + std::to_string(rom.size()) + " checksum " + checksum + "\n", 0), 0u);
   EXPECT_EQ(read->observation.moved[0].registerName, "VMDATAL");
   EXPECT_EQ(read->observation.streamed[1].registerName, "APUIO0");
+  // The stepped content reads back as its two progressions and its three runs
+  // with a set from the table.
+  EXPECT_EQ(read->observation.staged[0].contents[2].byteOrigins.runs(), 8u);
+  EXPECT_EQ(read->observation.staged[0].contents[2].byteOrigins.segments(), 5u);
   EXPECT_NE(text.find("\nnote run: a note; with a semicolon\n"), std::string::npos);
   EXPECT_NE(text.find("\nenumeration-note enumerate sub_0080C0: 2 values wrote $7E:0000-$7E:0001, extents the run "
                       "never carried; not lifted\n"),
@@ -499,6 +520,8 @@ TEST(RomRecord, EachKindJoinsByTheIdentityTheRunKeepsItUnder) {
   // its sources united, a content both hold is once and `from`'s others follow
   // `into`'s in their order of carries.
   CarriedContent same = content({1, 2}, 4);
+  same.byteOrigins.add(2, ir::OriginSet{.image = {}, .registers = {0x2137}, .save = false, .approximate = false},
+                       into.origins);
   CarriedContent earlier = content({3, 4}, 2);
   into.staged = {StagedRange{.memory = 0x7E2000,
                              .bytes = 64,
@@ -511,6 +534,17 @@ TEST(RomRecord, EachKindJoinsByTheIdentityTheRunKeepsItUnder) {
                              .contents = {same, earlier}}};
   CarriedContent sameAgain = content({1, 2}, 0);
   sameAgain.landing = PortLanding{};
+  // `from`'s contents name their sets in `from`'s table, where the set of two
+  // intervals stands at the index `into`'s register set stands at in `into`'s.
+  const ir::OriginSet twoIntervals{.image = {ir::OriginInterval{.first = 0x130, .last = 0x131},
+                                            ir::OriginInterval{.first = 0x140, .last = 0x140}},
+                                   .registers = {},
+                                   .save = false,
+                                   .approximate = false};
+  CarriedContent fromTwo = content({5}, 3);
+  fromTwo.byteOrigins.add(1, twoIntervals, from.origins);
+  CarriedContent fromPlain = content({6}, 1);
+  fromPlain.byteOrigins.add(1, imageOrigin(0x150, 0x150), from.origins);
   from.staged = {StagedRange{.memory = 0x7E2000,
                              .bytes = 64,
                              .origin = imageOrigin(0x110, 0x11F),
@@ -524,7 +558,7 @@ TEST(RomRecord, EachKindJoinsByTheIdentityTheRunKeepsItUnder) {
                                                       .bytes = 20,
                                                       .origin = {},
                                                       .sources = {}}},
-                             .contents = {content({5}, 3), sameAgain, content({6}, 1)}},
+                             .contents = {fromTwo, sameAgain, fromPlain}},
                  StagedRange{.memory = 0x7E1000,
                              .bytes = 8,
                              .origin = {},
@@ -619,6 +653,13 @@ TEST(RomRecord, EachKindJoinsByTheIdentityTheRunKeepsItUnder) {
   EXPECT_EQ(joined.contents[2].order, 6u);
   EXPECT_EQ(joined.contents[3].bytes, (std::vector<std::uint8_t>{5}));
   EXPECT_EQ(joined.contents[3].order, 8u);
+  // The contents taken from `from` read over `into`'s table as the runs they
+  // read as over `from`'s, and `into`'s table holds the set of two intervals;
+  // the content `into` held keeps its own.
+  EXPECT_EQ(joined.contents[3].byteOrigins.decoded(into.origins), fromTwo.byteOrigins.decoded(from.origins));
+  EXPECT_EQ(joined.contents[2].byteOrigins.decoded(into.origins), fromPlain.byteOrigins.decoded(from.origins));
+  EXPECT_TRUE(into.origins.find(twoIntervals).has_value());
+  EXPECT_EQ(joined.contents[0].byteOrigins.decoded(into.origins), same.byteOrigins.decoded(into.origins));
 
   ASSERT_EQ(into.enumerated.size(), 2u);
   EXPECT_EQ(into.enumerated[0].values, (std::vector<std::uint32_t>{0, 1, 4}));
@@ -638,6 +679,53 @@ TEST(RomRecord, EachKindJoinsByTheIdentityTheRunKeepsItUnder) {
   EXPECT_EQ(into.spc700Nodes, 9u);
   EXPECT_EQ(into.originSets, 70u);
   EXPECT_EQ(into.originCap, 128u);
+}
+
+TEST(RomRecord, TwoObservationsWithTablesInAnotherOrderCompareEqual) {
+  // The same contents added to two observations in two orders, so each table
+  // holds the two sets at the indices the other holds them in reverse.
+  const ir::OriginSet registers{.image = {}, .registers = {0x2137}, .save = false, .approximate = false};
+  const ir::OriginSet twoIntervals{.image = {ir::OriginInterval{.first = 0x130, .last = 0x131},
+                                            ir::OriginInterval{.first = 0x140, .last = 0x140}},
+                                   .registers = {},
+                                   .save = false,
+                                   .approximate = false};
+  const auto build = [&](RunObservation& o, bool registersFirst) {
+    CarriedContent one = content({1}, 0);
+    CarriedContent two = content({2}, 1);
+    if (registersFirst) {
+      one.byteOrigins.add(1, registers, o.origins);
+      two.byteOrigins.add(1, twoIntervals, o.origins);
+    } else {
+      two.byteOrigins.add(1, twoIntervals, o.origins);
+      one.byteOrigins.add(1, registers, o.origins);
+    }
+    o.staged = {StagedRange{.memory = 0x7E2000, .bytes = 2, .origin = {}, .writers = {}, .contents = {one, two}}};
+  };
+  RunObservation a;
+  build(a, true);
+  RunObservation b;
+  build(b, false);
+  ASSERT_NE(a.origins.find(registers), b.origins.find(registers));
+  EXPECT_TRUE(a == b);
+  EXPECT_TRUE(sameRun(a, b));
+
+  // A content's origin, or its place in the order of carries, changed: neither
+  // holds.
+  RunObservation otherOrigin = b;
+  otherOrigin.staged[0].contents[0].origin = twoIntervals;
+  EXPECT_FALSE(a == otherOrigin);
+  EXPECT_FALSE(sameRun(a, otherOrigin));
+  RunObservation otherOrder = b;
+  otherOrder.staged[0].contents[1].order = 7;
+  EXPECT_FALSE(a == otherOrder);
+  EXPECT_FALSE(sameRun(a, otherOrder));
+
+  // One run's set changed: neither holds.
+  b.staged[0].contents[1].byteOrigins = ByteOrigins{};
+  b.staged[0].contents[1].byteOrigins.add(1, registers, b.origins);
+  EXPECT_FALSE(a == b);
+  EXPECT_FALSE(sameRun(a, b));
 }
 
 TEST(RomRecord, RecordsOfOneRunCountItsSightingsOnceAndJoinTheirOutcomes) {
@@ -754,10 +842,10 @@ TEST(RomRecord, RecordsAreNumberedFilesUnderTheTreesRunsAndATextIsWrittenOnce) {
   EXPECT_LT(packed.size(), renderRecord(first, rom).size()) << "compressed";
   // The parameters — level 19, the long window, one thread — give this record
   // exactly this file, on every platform.
-  EXPECT_EQ(packed.size(), 1679u) << "the record's file";
+  EXPECT_EQ(packed.size(), 1731u) << "the record's file";
   std::uint64_t hash = 0xCBF29CE484222325u;  // FNV-1a over the file's bytes
   for (const char c : packed) hash = (hash ^ static_cast<std::uint8_t>(c)) * 0x100000001B3u;
-  EXPECT_EQ(hash, 7592184046074743795u) << "the record's file, byte for byte";
+  EXPECT_EQ(hash, 14619569832678393629u) << "the record's file, byte for byte";
 
   // Past four digits a number takes as many as it needs, and the records stand
   // in the order of their numbers.

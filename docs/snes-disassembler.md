@@ -848,7 +848,7 @@ snaggletooth::disasm::renderTree("cartridge", rendered, error);  // the bank fil
 | `observeRun` | [run the cartridge](#running-the-cartridge) and trace from what the run saw | `false`; `snes_disasm` sets it unless `--no-run` |
 | `runMasterCycles` | the bound on the run, in master cycles | sixty seconds of the master clock |
 | `input` | the [`InputScript`](input-script.md#6-library) replayed into the controller ports during the run | empty: the ports stay empty |
-| `observed`, `observedNotes` | a host's run (`ObservedRun` or `BufferedRun`) and its notes, in place of a run of the disassembly's own; set, the cartridge is not booted for a run and `observeRun`, `runMasterCycles` and `input` are not read | none |
+| `observed`, `observedNotes` | a host's run (`ObservedRun` or `BufferedRun`) and its notes, which the disassembly takes as its own run; set, the cartridge is not booted for a run and `observeRun`, `runMasterCycles` and `input` are not read | none |
 | `enumerate` | with `observed` set, how the plan's values are run: given the `EnumerationPlan`, the notes and the progress, it answers a `RunObservation` whose `enumerated` and five enumeration counts are the outcomes and counts of the values it ran, with the values' notes in the order made; the rest of the answer is not read. Not read for a run of the disassembly's own. | none: a host's run runs no routine again |
 | `records` | the [run records](run-record.md) the tree holds, folded as `treeRequest` reads them; the tree is made from the fold and this run together, a run a record already holds counted once | none |
 | `recordRun` | keep this disassembly's own run as `CartridgeDisassembly::record` | `true` |
@@ -872,7 +872,7 @@ The library prints nothing; `ProgressPrinter` in `rom/progress.h` is what `snes_
 | `stops` | the `TraceStop`s: an `address` and the `reason` the trace stopped there |
 | `notes` | what the disassembly could not do, in words |
 | `accesses`, `dmas`, `routines`, `states` | [what the code reaches](#what-the-code-reaches) and what every path proves, below |
-| `reached`, `ran`, `seen`, `moved`, `landed`, `walked`, `palettes`, `staged`, `streamed` | what this run and every record found, as [the run's observation](#the-runs-observation) holds them; `reached` and `ran` carry the `name` the tree gives each target |
+| `reached`, `ran`, `seen`, `moved`, `landed`, `walked`, `palettes`, `staged`, `streamed`, `origins` | what this run and every record found, as [the run's observation](#the-runs-observation) holds them, the staged contents' byte origins read over `origins`; `reached` and `ran` carry the `name` the tree gives each target |
 | `derived` | the destinations the bytes prove the indirect jumps take, below |
 | `assets`, `previews`, `samples` | the lifted files, the previews beside them and the samples' listening copies, below |
 | `plan` | the `EnumerationPlan` of the routines the toolkit runs, made from the staged extents, the routines and the proven program whenever the request has a run or a record, before the files are lifted, so a request stopped as the lift begins carries it; empty without a run or a record |
@@ -914,7 +914,7 @@ A `PreviewFile` is a `file` written beside the lifted file it is `of`, its `form
 | `palettes` | the palette RAM, 512 bytes, at each drawn frame a landing was read at, each distinct copy once; a landing names one by index |
 | `ran` | one `Landing` per place the CPU arrived that the instruction before did not name, in site order, then target |
 | `seen` | one `SeenState` per site executed in the image, in address order |
-| `staged` | one `StagedRange` per extent of work RAM carried to a register, in address order, then count |
+| `staged`, `origins` | one `StagedRange` per extent of work RAM carried to a register, in address order, then count, and the `OriginTable` its contents' byte origins name their sets in |
 | `streamed` | one `StreamedRange` per stream the CPU carried a store at a time |
 | `samples` | one `KeyedSample` per distinct sample a key-on named, in start order |
 | `instructions`, `interrupts`, `nodes`, `divergences` | the steps the interpreter ran a node for and checked, the hardware sequences run and checked, the distinct nodes lifted from the fetches, and the steps a node disagreed with the machine on, each site once in the notes |
@@ -933,9 +933,10 @@ The records it is made of:
 | `LandedRange` | the `site`, `channel`, `memory`, `bytes` and `kind` of its range, the `landing` and `times` | `landedBefore` |
 | `PortLanding` | the `memory` (a `PortMemory`: `Vram`, `Cgram`, `Oam`), the `lowest` and `highest` address the port put a byte at, whether it was `shown` at a drawn frame, its `areas` (`kAreaTilemap1`–`kAreaTilemap4`, `kAreaTiles1`–`kAreaTiles4`, `kAreaSprites`, `kAreaMode7`, `kAreaPalette`, `kAreaOam`), its `depths` (`kDepth2`, `kDepth4`, `kDepth8`) and the `palette` index of the first drawn frame that read a VRAM landing | `areaText`, `landingDepth`, `depthText`, `portAddressText` |
 | `WalkedRange` | the fields of its range, the `unit`, whether it is `indirect`, and `times` | `walkedBefore`, `hdmaUnitOf` |
-| `StagedRange` | `memory`, `bytes`, the `origin` of every byte together (an `ir::OriginSet`), the `writers` and the `contents` | `sameExtent` |
+| `StagedRange` | `memory`, `bytes`, the `origin` of every byte together (an `ir::OriginSet`), the `writers` and the `contents`, each a `CarriedContent` | `sameExtent`, `sameStaged` |
 | `StagedWriter` | the `writer` site or engine, whether its bytes were `unwritten`, how many `bytes` it wrote, their `origin` and their `sources` | |
-| `CarriedContent` | the `bytes`, their `origin`, the `cls` and `kind` of the carry, its `landing`, a table's `unit` and `indirect`, the `byteOrigins` — runs of consecutive bytes with one origin, each a `ContentOrigin` — and its `order` among the run's carries | `sameContent` |
+| `CarriedContent` | the `bytes`, their `origin`, the `cls` and `kind` of the carry, its `landing`, a table's `unit` and `indirect`, the `byteOrigins` — the origin of each of its bytes as runs of consecutive bytes with one origin, a `ByteOrigins` read over the observation's `origins` — and its `order` among the run's carries | `sameContent` |
+| `ByteOrigins`, `OriginTable`, `ContentOrigin` | a content's runs as bytes — a run of one plain image interval with its interval, runs that continue one another once with their step and count, any other run with its set's index — over the table that holds each set that is not one plain interval once; `add` appends a run, `each` and `decoded` read the runs back as `ContentOrigin`s, each its `bytes` and its `origin` set, `over` writes the runs over another table, and a table may stand on a base whose sets it answers through | `same` |
 | `StreamedRange` | `site`, `registerAddress` with `registerName` and `registerClass`, `romOffset`, `bytes`, `times`, the `source` run it is lifted as, the `memory` of a buffer carried from work RAM, and its `landing` where the register is a video data port | `sameStream` |
 | `KeyedSample` | the `start` and `loop` addresses, the `bytes`, and `times` | `sameSample` |
 

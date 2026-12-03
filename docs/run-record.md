@@ -267,12 +267,12 @@ if (!records) {
 const RunRecord& all = records->folded;  // every run the tree holds, as one
 ```
 
-- `RunRecord` — `observation`, a `RunObservation`; `notes`, the run's notes in the order made; and `enumerationNotes`, the notes of the toolkit's runs of the routines in the order made. Two records compare equal field for field.
+- `RunRecord` — `observation`, a `RunObservation`; `notes`, the run's notes in the order made; and `enumerationNotes`, the notes of the toolkit's runs of the routines in the order made. Two records compare equal field for field, their contents' byte origins run for run through the tables they name.
 - `renderRecord(record, rom)` — the record's text, its head naming `rom`.
 - `renderRecord(record, imageBytes, checksum)` — the same text for an image known by its size and the checksum its header names, `std::nullopt` for an image with no header, as a disassembly holds them (`CartridgeDisassembly::imageBytes`, `header.checksum`).
 - `parseRecord(text, error)` — the record a text holds, or nothing with `error` set to `line <n>: ` and what the line was expected to be. A register's name and class are those of its address, and a destination's and a landing's names are empty, as a run reports them. Reading what `renderRecord` wrote gives the record back, and rendering that gives the same text.
 - `recordMismatch(text, rom)` — why the record cannot be read over `rom`, its size or its checksum, or an empty string when it can.
-- `joinObservation(into, from)` — `from` joined into `into` in place, by the rules of §4, every list standing afterward in the order the observation states for it.
+- `joinObservation(into, from)` — `from` joined into `into` in place, by the rules of §4, every list standing afterward in the order the observation states for it, each content taken from `from` written over `into`'s table of origin sets.
 - `sameRun(a, b)` — whether two observations agree in everything but their `enumerated` outcomes and the enumeration's counts: two records of one run.
 - `RunCounts` and `countsOf(observation)` — the nine counts of a run that `sameRun` compares, as the record's `counts` line carries them: `instructions`, `interrupts`, `nodes`, `divergences`, `spc700Instructions`, `spc700Nodes`, `spc700Divergences`, `originSets` and `originCap`. Two records whose counts differ are two runs. Two counts compare equal field for field.
 - `RecordHead` — one record of a tree as the fold keeps it: `file`, its path; `counts`, its `RunCounts`; and `distinct`, true for a run no earlier record holds, which a later record of the same counts is compared against.

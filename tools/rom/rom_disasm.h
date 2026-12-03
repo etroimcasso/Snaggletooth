@@ -321,6 +321,9 @@ struct CartridgeDisassembly {
   // buffer the CPU carried out, as the buffer's source.
   std::vector<StagedRange> staged;
   std::vector<StreamedRange> streamed;
+  // The table the staged contents' byte origins name their sets in; see
+  // `rom/rom_byte_origins.h`.
+  OriginTable origins;
   // The outcomes of the values the toolkit ran each planned routine for and
   // kept — see `rom/rom_enumerate.h` and `rom/rom_observe.h` — those this
   // disassembly ran — its second run's, or the host's through
@@ -395,7 +398,7 @@ struct CartridgeRequest {
   // should not pay it. `snes_disasm` asks for it unless told `--no-run`.
   bool observeRun = false;
   std::uint64_t runMasterCycles = 60u * 21'477'272u;
-  // A run a host made (`ObservedRun`), in place of one the disassembly makes:
+  // A run a host made (`ObservedRun`), which the disassembly takes as its own:
   // set, the cartridge is not booted for a run, `observeRun`,
   // `runMasterCycles` and `input` are not read, and `observedNotes` join the
   // notes where the run's own notes would. The tree is the one the disassembly
@@ -439,7 +442,7 @@ struct CartridgeRequest {
   // way the first run is told and `enumerating` once a value, then `lifting
   // the files` and `drawing the previews` (`rom/progress.h`). Over a host's
   // run with `enumerate`, `enumerating` is told as the host's function tells
-  // it, in place of the second run's stages. Nothing is
+  // it, and the second run's stages are not told. Nothing is
   // printed by the library; `snes_disasm` prints these to standard error
   // unless `--quiet`.
   ProgressSink progress;

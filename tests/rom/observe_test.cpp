@@ -1915,34 +1915,37 @@ TEST(RomStaged, AnExtentKeepsEachContentItWasCarriedOutWith) {
   EXPECT_EQ(buffer->contents[2].origin.image[0].first, 0x2561u);
   EXPECT_EQ(buffer->contents[2].origin.image[1].first, 0x2581u);
   EXPECT_EQ(buffer->contents[2].origin.image[3].first, 0x2585u);
-  ASSERT_EQ(buffer->contents[2].byteOrigins.size(), 4u);
-  EXPECT_EQ(buffer->contents[2].byteOrigins[0].bytes, 8u);
-  ASSERT_EQ(buffer->contents[2].byteOrigins[0].origin.image.size(), 1u);
-  EXPECT_EQ(buffer->contents[2].byteOrigins[0].origin.image[0].first, 0x2581u);
-  EXPECT_EQ(buffer->contents[2].byteOrigins[2].origin.image[0].first, 0x2585u);
-  EXPECT_EQ(buffer->contents[2].byteOrigins[3].bytes, 8u);
-  EXPECT_EQ(buffer->contents[2].byteOrigins[3].origin.image[0].first, 0x2561u);
+  const std::vector<ContentOrigin> combed = buffer->contents[2].byteOrigins.decoded(run.origins);
+  ASSERT_EQ(combed.size(), 4u);
+  EXPECT_EQ(combed[0].bytes, 8u);
+  ASSERT_EQ(combed[0].origin.image.size(), 1u);
+  EXPECT_EQ(combed[0].origin.image[0].first, 0x2581u);
+  EXPECT_EQ(combed[2].origin.image[0].first, 0x2585u);
+  EXPECT_EQ(combed[3].bytes, 8u);
+  EXPECT_EQ(combed[3].origin.image[0].first, 0x2561u);
   // The twenty-four the routine cleared have no origin; the eight after them
   // are the blob at $A5E0's.
   const CarriedContent& cleared = buffer->contents[6];
   EXPECT_EQ(cleared.bytes[0], 0u);
   EXPECT_EQ(cleared.bytes[24], 0xC3u);
-  ASSERT_EQ(cleared.byteOrigins.size(), 2u);
-  EXPECT_EQ(cleared.byteOrigins[0].bytes, 24u);
-  EXPECT_TRUE(cleared.byteOrigins[0].origin.empty());
-  EXPECT_EQ(cleared.byteOrigins[1].bytes, 8u);
-  ASSERT_EQ(cleared.byteOrigins[1].origin.image.size(), 1u);
-  EXPECT_EQ(cleared.byteOrigins[1].origin.image[0].first, 0x25E1u);
+  const std::vector<ContentOrigin> clearedRuns = cleared.byteOrigins.decoded(run.origins);
+  ASSERT_EQ(clearedRuns.size(), 2u);
+  EXPECT_EQ(clearedRuns[0].bytes, 24u);
+  EXPECT_TRUE(clearedRuns[0].origin.empty());
+  EXPECT_EQ(clearedRuns[1].bytes, 8u);
+  ASSERT_EQ(clearedRuns[1].origin.image.size(), 1u);
+  EXPECT_EQ(clearedRuns[1].origin.image[0].first, 0x25E1u);
   // Every summed byte adds two bytes of the blob at $A5E8 to one of the blob
   // at $A5F4: its own origin is three image bytes, and no two bytes share one.
   const CarriedContent& summed = buffer->contents[7];
   EXPECT_EQ(summed.bytes[0], 0x03u);
   EXPECT_EQ(summed.bytes[7], 0x88u);
-  ASSERT_EQ(summed.byteOrigins.size(), 32u);
-  EXPECT_EQ(summed.byteOrigins[0].bytes, 1u);
-  EXPECT_EQ(summed.byteOrigins[0].origin.imageBytes(), 3u);
-  EXPECT_EQ(summed.byteOrigins[0].origin.image.front().first, 0x25E8u);
-  EXPECT_EQ(summed.byteOrigins[0].origin.image.back().first, 0x25F4u);
+  const std::vector<ContentOrigin> summedRuns = summed.byteOrigins.decoded(run.origins);
+  ASSERT_EQ(summedRuns.size(), 32u);
+  EXPECT_EQ(summedRuns[0].bytes, 1u);
+  EXPECT_EQ(summedRuns[0].origin.imageBytes(), 3u);
+  EXPECT_EQ(summedRuns[0].origin.image.front().first, 0x25E8u);
+  EXPECT_EQ(summedRuns[0].origin.image.back().first, 0x25F4u);
   // The tiles: four runs of eight, sent to VRAM, landing in BG1's name base
   // at four bits; built from the blob at $A500.
   const CarriedContent& tiles = buffer->contents[8];
@@ -1959,6 +1962,16 @@ TEST(RomStaged, AnExtentKeepsEachContentItWasCarriedOutWith) {
   EXPECT_EQ(tiles.landing->areas, kAreaTiles1 | kAreaTiles2);
   EXPECT_EQ(landingDepth(*tiles.landing), 4u);
   EXPECT_TRUE(tiles.landing->palette.has_value());
+  // The run's table holds the summed bytes' set of three image bytes, and none
+  // of the tiles' sets of one image byte, which each run holds itself.
+  EXPECT_TRUE(run.origins.find(summedRuns[0].origin).has_value());
+  const std::vector<ContentOrigin> tileRuns = tiles.byteOrigins.decoded(run.origins);
+  ASSERT_FALSE(tileRuns.empty());
+  for (const ContentOrigin& tileRun : tileRuns) {
+    ASSERT_EQ(tileRun.origin.image.size(), 1u);
+    EXPECT_EQ(tileRun.origin.imageBytes(), 1u);
+    EXPECT_FALSE(run.origins.find(tileRun.origin).has_value());
+  }
   // Built from the first blob: its four value bytes, a comb.
   ASSERT_EQ(tiles.origin.image.size(), 4u);
   EXPECT_EQ(tiles.origin.image.front().first, 0x2501u);
