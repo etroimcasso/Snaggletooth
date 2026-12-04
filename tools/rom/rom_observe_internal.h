@@ -570,9 +570,9 @@ struct Recorder final : BusObserver, ir::CarrySink {
 
   // A content's runs as `ByteOrigins`, each added over `origins`.
   ByteOrigins encoded(const std::vector<ContentOrigin>& runs) {
-    ByteOrigins out;
-    for (const ContentOrigin& run : runs) out.add(run.bytes, run.origin, origins);
-    return out;
+    ByteOrigins written;
+    for (const ContentOrigin& run : runs) written.add(run.bytes, run.origin, origins);
+    return written;
   }
 
   // The origin of every byte the writers wrote, together.
