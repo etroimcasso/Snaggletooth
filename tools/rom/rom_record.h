@@ -22,6 +22,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -167,6 +168,13 @@ void joinObservation(RunObservation& into, const RunObservation& from);
 // the enumeration's notes apart from them, are joined each once, in the order
 // first made.
 [[nodiscard]] RunRecord foldRecords(std::span<const RunRecord> records);
+
+// An observation to make a tree from over a fold: every list the fold's, its
+// contents shared with the fold, and a table standing on the fold's
+// (`OriginTable`), which holds only the sets a run joined after adds and
+// answers the fold's through its base. The fold is kept alive by `records`
+// for as long as the answer stands on it.
+[[nodiscard]] RunObservation observationOver(const std::shared_ptr<const FoldedRecords>& records);
 
 // Writes `record` as the next file under `<directory>/runs/`, numbered one past
 // the highest there, four digits or more, from `0001`, named `.snagrun.zst`:

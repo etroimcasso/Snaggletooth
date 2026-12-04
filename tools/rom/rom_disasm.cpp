@@ -1231,12 +1231,12 @@ void writePreviews(CartridgeDisassembly& out, const std::vector<FormFacts>& fact
   std::vector<SourceContent> contents;
   for (const StagedRange& range : out.staged) {
     if (tell()) return;
-    for (const CarriedContent& content : range.contents) {
-      const std::optional<std::size_t> source = sourceOf(content, out.origins, suppliers);
+    for (const std::shared_ptr<const CarriedContent>& content : range.contents) {
+      const std::optional<std::size_t> source = sourceOf(*content, out.origins, suppliers);
       if (!source) continue;
-      std::optional<ContentForm> form = formOfContent(out, content);
+      std::optional<ContentForm> form = formOfContent(out, *content);
       if (!form) continue;
-      contents.push_back(SourceContent{.source = *source, .content = &content, .form = std::move(*form)});
+      contents.push_back(SourceContent{.source = *source, .content = content.get(), .form = std::move(*form)});
     }
   }
   std::stable_sort(contents.begin(), contents.end(), [](const SourceContent& a, const SourceContent& b) {
@@ -1318,10 +1318,11 @@ void writePreviews(CartridgeDisassembly& out, const std::vector<FormFacts>& fact
       for (const StagedRange& range : out.staged) {
         const std::optional<std::size_t> at = ir::Provenance::workRamIndex(range.memory);
         if (!from || !at || *at >= *from + extent.bytes || *from >= *at + range.bytes) continue;
-        const auto found = std::find_if(range.contents.begin(), range.contents.end(),
-                                        [&](const CarriedContent& c) { return formOfContent(out, c).has_value(); });
+        const auto found = std::find_if(
+            range.contents.begin(), range.contents.end(),
+            [&](const std::shared_ptr<const CarriedContent>& c) { return formOfContent(out, *c).has_value(); });
         if (found != range.contents.end()) {
-          shaped = &*found;
+          shaped = found->get();
           break;
         }
       }
@@ -2435,18 +2436,19 @@ CartridgeDisassembly disassembleCartridge(const CartridgeRequest& request) {
       firstDivergences = own->observation.divergences;
     }
     sayRunNotes(&RunRecord::notes, own ? &own->notes : nullptr);
-    // What the tree is made from: the records' fold, and this run joined to it
-    // — unless it is a run a record already holds, which is not counted twice
-    // (`foldRecords`): a distinct record whose counts equal the run's is read
-    // again and compared whole, and a match joins the run's outcomes and its
-    // enumeration's counts alone.
+    // What the tree is made from: an observation over the records' fold, its
+    // contents the fold's own, and this run joined to it — unless it is a run
+    // a record already holds, which is not counted twice (`foldRecords`): a
+    // distinct record whose counts equal the run's is read again and compared
+    // whole, and a match joins the run's outcomes and its enumeration's counts
+    // alone.
     RunObservation observation;
     if (records == nullptr) {
       observation = request.recordRun ? own->observation : std::move(own->observation);
     } else if (!own) {
-      observation = records->folded.observation;
+      observation = observationOver(request.records);
     } else {
-      observation = records->folded.observation;
+      observation = observationOver(request.records);
       const RunCounts counts = countsOf(own->observation);
       bool held = false;
       for (const RecordHead& head : records->heads) {

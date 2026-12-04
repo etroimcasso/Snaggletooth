@@ -470,6 +470,9 @@ struct Recorder final : BusObserver, ir::CarrySink {
 
   // The staged extents, each accumulating over every range with that extent.
   std::map<std::pair<Address, std::uint32_t>, StagedRange> staged;
+  // The contents each staged extent holds, by extent, for finding a content
+  // one already holds in one lookup.
+  std::map<std::pair<Address, std::uint32_t>, ContentSet> stagedContents;
 
   // A buffer the CPU is carrying out to a data register, by register: where
   // it begins, how many bytes so far, and who wrote them.
@@ -584,9 +587,10 @@ struct Recorder final : BusObserver, ir::CarrySink {
     StagedRange& range = staged[pending.extent];
     range.memory = pending.extent.first;
     range.bytes = pending.extent.second;
-    const bool known = std::any_of(range.contents.begin(), range.contents.end(),
-                                   [&](const CarriedContent& c) { return sameContent(c, pending.content); });
-    if (!known) range.contents.push_back(pending.content);
+    ContentSet& holds = stagedContents[pending.extent];
+    if (holds.contains(&pending.content)) return;
+    range.contents.push_back(std::make_shared<const CarriedContent>(pending.content));
+    holds.insert(range.contents.back().get());
   }
 
   // A content whose landing is read, or has none, is resolved now; one whose

@@ -41,7 +41,8 @@ constexpr OriginIndex kEmptyOrigin = 0;
 // (`ByteOrigins`). A table may stand on a base: the indices below the base's
 // count are the base's sets, this table holds only the sets interned past
 // them, and the base is read and never changed. The table is the
-// observation's (`RunObservation::origins`).
+// observation's (`RunObservation::origins`); a tree over a fold stands its
+// table on the fold's (`observationOver`).
 class OriginTable {
  public:
   OriginTable();

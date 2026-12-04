@@ -6,10 +6,12 @@
 // before it held on its own, and every set that is not one plain image
 // interval named from the table; only those sets enter the table; equal runs
 // over one table are equal bytes and other runs are not; runs written over
-// another table are the same runs; and a byte-by-byte copy is one segment.
+// another table are the same runs; a byte-by-byte copy is one segment; and a
+// table standing on a base answers the base's sets and holds only its own.
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <vector>
 
@@ -159,6 +161,52 @@ TEST(RomByteOrigins, ABytewiseCopyIsOneSegment) {
   EXPECT_EQ(origins.bytes(), 544u);
   EXPECT_EQ(origins.decoded(table), runs);
   EXPECT_EQ(table.size(), 1u);
+}
+
+TEST(RomByteOrigins, ATableOnABaseAnswersTheBasesSetsAndHoldsOnlyItsOwn) {
+  // A base of three sets: the empty set, registers alone and the save.
+  const auto base = std::make_shared<OriginTable>();
+  ASSERT_EQ(base->intern(registersSet()), 1u);
+  ASSERT_EQ(base->intern(saveSet()), 2u);
+  OriginTable table(base);
+  EXPECT_EQ(table.size(), 3u);
+  EXPECT_EQ(table.own(), 0u);
+  EXPECT_EQ(table.base().get(), base.get());
+  EXPECT_EQ(table.of(1), registersSet());
+  EXPECT_EQ(table.of(2), saveSet());
+
+  // A base set answers the base's index and adds nothing; a new set lands
+  // first past the base, in this table alone.
+  EXPECT_EQ(table.intern(saveSet()), 2u);
+  EXPECT_EQ(table.own(), 0u);
+  EXPECT_EQ(table.intern(threeIntervals()), 3u);
+  EXPECT_EQ(table.size(), 4u);
+  EXPECT_EQ(table.own(), 1u);
+  EXPECT_EQ(table.find(registersSet()), std::optional<OriginIndex>(1u));
+  EXPECT_EQ(table.find(threeIntervals()), std::optional<OriginIndex>(3u));
+  EXPECT_EQ(table.of(3), threeIntervals());
+  EXPECT_EQ(base->size(), 3u);
+  EXPECT_FALSE(base->find(threeIntervals()).has_value());
+
+  // Equal to a table that interned the same sets with no base.
+  OriginTable flat;
+  ASSERT_EQ(flat.intern(registersSet()), 1u);
+  ASSERT_EQ(flat.intern(saveSet()), 2u);
+  ASSERT_EQ(flat.intern(threeIntervals()), 3u);
+  EXPECT_TRUE(table == flat);
+  ASSERT_EQ(flat.intern(approximateSet()), 4u);
+  EXPECT_FALSE(table == flat);
+
+  // Runs added over the base read the same over the table standing on it, and
+  // runs added over the table naming the base's sets are the same runs.
+  const std::vector<ContentOrigin> runs = {ContentOrigin{.bytes = 2, .origin = registersSet()},
+                                           ContentOrigin{.bytes = 1, .origin = saveSet()}};
+  const ByteOrigins onBase = added(runs, *base);
+  EXPECT_EQ(onBase.decoded(table), runs);
+  const ByteOrigins onTable = added(runs, table);
+  EXPECT_TRUE(onTable == onBase);
+  EXPECT_TRUE(same(onBase, *base, onTable, table));
+  EXPECT_EQ(table.own(), 1u);
 }
 
 }  // namespace

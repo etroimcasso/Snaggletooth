@@ -1896,26 +1896,26 @@ TEST(RomStaged, AnExtentKeepsEachContentItWasCarriedOutWith) {
   // with eight from a blob, the sums of two blobs, then the blob sent to the
   // tiles and the blob sent to the palette.
   ASSERT_EQ(buffer->contents.size(), 10u);
-  for (std::size_t i = 0; i < 10; ++i) EXPECT_EQ(buffer->contents[i].order, i) << "carried in this order";
-  EXPECT_EQ(buffer->contents[0].bytes[0], 0x12u);
-  EXPECT_EQ(buffer->contents[1].bytes[0], 0x9Au);
-  EXPECT_EQ(buffer->contents[2].bytes[0], 0x21u);
-  EXPECT_EQ(buffer->contents[2].bytes[24], 0x87u);
-  EXPECT_EQ(buffer->contents[3].bytes[0], 0xA9u);
-  EXPECT_EQ(buffer->contents[3].bytes[16], 0xEDu);
-  EXPECT_EQ(buffer->contents[4].bytes[0], 0x0Au);
-  EXPECT_EQ(landingDepth(*buffer->contents[4].landing), 2u) << "BG3's name base";
-  EXPECT_EQ(buffer->contents[5].bytes[0], 0x1Eu);
-  EXPECT_EQ(landingDepth(*buffer->contents[5].landing), 4u) << "BG1's";
+  for (std::size_t i = 0; i < 10; ++i) EXPECT_EQ(buffer->contents[i]->order, i) << "carried in this order";
+  EXPECT_EQ(buffer->contents[0]->bytes[0], 0x12u);
+  EXPECT_EQ(buffer->contents[1]->bytes[0], 0x9Au);
+  EXPECT_EQ(buffer->contents[2]->bytes[0], 0x21u);
+  EXPECT_EQ(buffer->contents[2]->bytes[24], 0x87u);
+  EXPECT_EQ(buffer->contents[3]->bytes[0], 0xA9u);
+  EXPECT_EQ(buffer->contents[3]->bytes[16], 0xEDu);
+  EXPECT_EQ(buffer->contents[4]->bytes[0], 0x0Au);
+  EXPECT_EQ(landingDepth(*buffer->contents[4]->landing), 2u) << "BG3's name base";
+  EXPECT_EQ(buffer->contents[5]->bytes[0], 0x1Eu);
+  EXPECT_EQ(landingDepth(*buffer->contents[5]->landing), 4u) << "BG1's";
   // The twenty-four-and-eight was built from two blobs: one value byte of the
   // blob at $A560 and three of the blob at $A580, a comb of four — and byte
   // by byte, three runs of eight from the one blob then a run of eight from
   // the other.
-  ASSERT_EQ(buffer->contents[2].origin.image.size(), 4u);
-  EXPECT_EQ(buffer->contents[2].origin.image[0].first, 0x2561u);
-  EXPECT_EQ(buffer->contents[2].origin.image[1].first, 0x2581u);
-  EXPECT_EQ(buffer->contents[2].origin.image[3].first, 0x2585u);
-  const std::vector<ContentOrigin> combed = buffer->contents[2].byteOrigins.decoded(run.origins);
+  ASSERT_EQ(buffer->contents[2]->origin.image.size(), 4u);
+  EXPECT_EQ(buffer->contents[2]->origin.image[0].first, 0x2561u);
+  EXPECT_EQ(buffer->contents[2]->origin.image[1].first, 0x2581u);
+  EXPECT_EQ(buffer->contents[2]->origin.image[3].first, 0x2585u);
+  const std::vector<ContentOrigin> combed = buffer->contents[2]->byteOrigins.decoded(run.origins);
   ASSERT_EQ(combed.size(), 4u);
   EXPECT_EQ(combed[0].bytes, 8u);
   ASSERT_EQ(combed[0].origin.image.size(), 1u);
@@ -1925,7 +1925,7 @@ TEST(RomStaged, AnExtentKeepsEachContentItWasCarriedOutWith) {
   EXPECT_EQ(combed[3].origin.image[0].first, 0x2561u);
   // The twenty-four the routine cleared have no origin; the eight after them
   // are the blob at $A5E0's.
-  const CarriedContent& cleared = buffer->contents[6];
+  const CarriedContent& cleared = *buffer->contents[6];
   EXPECT_EQ(cleared.bytes[0], 0u);
   EXPECT_EQ(cleared.bytes[24], 0xC3u);
   const std::vector<ContentOrigin> clearedRuns = cleared.byteOrigins.decoded(run.origins);
@@ -1937,7 +1937,7 @@ TEST(RomStaged, AnExtentKeepsEachContentItWasCarriedOutWith) {
   EXPECT_EQ(clearedRuns[1].origin.image[0].first, 0x25E1u);
   // Every summed byte adds two bytes of the blob at $A5E8 to one of the blob
   // at $A5F4: its own origin is three image bytes, and no two bytes share one.
-  const CarriedContent& summed = buffer->contents[7];
+  const CarriedContent& summed = *buffer->contents[7];
   EXPECT_EQ(summed.bytes[0], 0x03u);
   EXPECT_EQ(summed.bytes[7], 0x88u);
   const std::vector<ContentOrigin> summedRuns = summed.byteOrigins.decoded(run.origins);
@@ -1948,7 +1948,7 @@ TEST(RomStaged, AnExtentKeepsEachContentItWasCarriedOutWith) {
   EXPECT_EQ(summedRuns[0].origin.image.back().first, 0x25F4u);
   // The tiles: four runs of eight, sent to VRAM, landing in BG1's name base
   // at four bits; built from the blob at $A500.
-  const CarriedContent& tiles = buffer->contents[8];
+  const CarriedContent& tiles = *buffer->contents[8];
   std::vector<std::uint8_t> expected;
   const std::uint8_t runs[4] = {0x11u, 0x22u, 0x33u, 0x44u};
   for (const std::uint8_t value : runs) {
@@ -1977,7 +1977,7 @@ TEST(RomStaged, AnExtentKeepsEachContentItWasCarriedOutWith) {
   EXPECT_EQ(tiles.origin.image.front().first, 0x2501u);
   EXPECT_EQ(tiles.origin.image.back().first, 0x2507u);
   // Then the palette, built from the blob at $A520 into the same bytes.
-  const CarriedContent& palette = buffer->contents[9];
+  const CarriedContent& palette = *buffer->contents[9];
   EXPECT_EQ(palette.bytes.size(), 32u);
   EXPECT_EQ(palette.bytes[0], 0x1Fu);
   EXPECT_EQ(palette.bytes[31], 0x55u);
@@ -1994,7 +1994,7 @@ TEST(RomStaged, ABufferTheCpuCarriesOutKeepsItsContent) {
   const StagedRange* buffer = stagedAt(run.staged, 0x7F0800u, 16);
   ASSERT_NE(buffer, nullptr);
   ASSERT_EQ(buffer->contents.size(), 1u);
-  const CarriedContent& content = buffer->contents.front();
+  const CarriedContent& content = *buffer->contents.front();
   EXPECT_EQ(content.kind, MovedKind::Stream);
   EXPECT_EQ(content.cls, RegisterClass::Vram);
   ASSERT_EQ(content.bytes.size(), 16u);
@@ -2008,7 +2008,7 @@ TEST(RomStaged, ATableWalkedEveryFrameFromOneBufferIsOneContent) {
   const StagedRange* table = stagedAt(run.staged, 0x7F0600u, 3);
   ASSERT_NE(table, nullptr);
   ASSERT_EQ(table->contents.size(), 1u);
-  const CarriedContent& content = table->contents.front();
+  const CarriedContent& content = *table->contents.front();
   EXPECT_EQ(content.kind, MovedKind::Table);
   EXPECT_EQ(content.bytes, (std::vector<std::uint8_t>{0x01u, 0x0Fu, 0x00u}));
   EXPECT_EQ(content.unit, 1u);
@@ -2023,7 +2023,7 @@ TEST(RomStaged, TwoRunsSeeTheSameContentsAndWalks) {
   for (std::size_t i = 0; i < first.staged.size(); ++i) {
     ASSERT_EQ(first.staged[i].contents.size(), second.staged[i].contents.size());
     for (std::size_t c = 0; c < first.staged[i].contents.size(); ++c) {
-      EXPECT_TRUE(sameContent(first.staged[i].contents[c], second.staged[i].contents[c]));
+      EXPECT_TRUE(sameContent(*first.staged[i].contents[c], *second.staged[i].contents[c]));
     }
   }
   ASSERT_EQ(first.walked.size(), second.walked.size());
@@ -2032,6 +2032,59 @@ TEST(RomStaged, TwoRunsSeeTheSameContentsAndWalks) {
     EXPECT_EQ(first.walked[i].times, second.walked[i].times);
   }
   EXPECT_EQ(first.palettes, second.palettes);
+}
+
+TEST(RomStaged, AContentSetHoldsEachContentOnceAsSameContentJudgesIt) {
+  const CarriedContent base{.bytes = std::vector<std::uint8_t>(4, 0x11u),
+                            .origin = {},
+                            .cls = RegisterClass::Vram,
+                            .kind = MovedKind::Dma,
+                            .landing = std::nullopt,
+                            .unit = 1,
+                            .indirect = false,
+                            .byteOrigins = {},
+                            .order = 0};
+  // The same bytes, class, kind, unit and form, with another origin, landing,
+  // byte origins and order: the same content, hashed alike.
+  CarriedContent again = base;
+  again.origin = ir::OriginSet{.image = {ir::OriginInterval{.first = 0x100, .last = 0x103}},
+                               .registers = {},
+                               .save = false,
+                               .approximate = false};
+  again.landing = PortLanding{};
+  OriginTable table;
+  again.byteOrigins.add(4, again.origin, table);
+  again.order = 9;
+  ASSERT_TRUE(sameContent(base, again));
+  EXPECT_EQ(contentHash(base), contentHash(again));
+
+  // Each field `sameContent` reads, changed alone: another content.
+  CarriedContent otherBytes = base;
+  otherBytes.bytes[3] = 0x12u;
+  CarriedContent otherClass = base;
+  otherClass.cls = RegisterClass::Cgram;
+  CarriedContent otherKind = base;
+  otherKind.kind = MovedKind::Stream;
+  CarriedContent otherUnit = base;
+  otherUnit.unit = 2;
+  CarriedContent otherForm = base;
+  otherForm.indirect = true;
+
+  // The set's equality is `sameContent`'s, whatever the hash already parts.
+  EXPECT_TRUE(ContentEqual{}(&base, &again));
+  for (const CarriedContent* other : {&otherBytes, &otherClass, &otherKind, &otherUnit, &otherForm}) {
+    EXPECT_FALSE(ContentEqual{}(&base, other));
+  }
+
+  ContentSet set;
+  EXPECT_TRUE(set.insert(&base).second);
+  EXPECT_FALSE(set.insert(&again).second) << "the same content is one member";
+  EXPECT_TRUE(set.contains(&again));
+  for (const CarriedContent* other : {&otherBytes, &otherClass, &otherKind, &otherUnit, &otherForm}) {
+    EXPECT_FALSE(set.contains(other));
+    EXPECT_TRUE(set.insert(other).second);
+  }
+  EXPECT_EQ(set.size(), 6u);
 }
 
 namespace {
@@ -2074,7 +2127,7 @@ TEST(RomStaged, ADecrementingCarryKeepsItsContentInAddressOrder) {
   const StagedRange* buffer = stagedAt(run.staged, 0x7E0100u, 16);
   ASSERT_NE(buffer, nullptr);
   ASSERT_EQ(buffer->contents.size(), 1u);
-  const CarriedContent& content = buffer->contents.front();
+  const CarriedContent& content = *buffer->contents.front();
   EXPECT_EQ(content.cls, RegisterClass::Cgram);
   ASSERT_EQ(content.bytes.size(), 16u);
   // Read from $010F down to $0100, kept as the bytes lie in memory.

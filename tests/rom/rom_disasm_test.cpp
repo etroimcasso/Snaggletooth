@@ -4092,6 +4092,74 @@ TEST(RomRecords, ATreeOverTheFoldAndItsOwnRunIsTheTreeOverEveryRecordAndTheRun) 
   std::filesystem::remove_all(dir, ec);
 }
 
+TEST(RomRecords, ATreeSharesTheFoldsContents) {
+  const std::filesystem::path dir = std::filesystem::temp_directory_path() / "snaggletooth-records-shared-test";
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+  const std::vector<std::uint8_t> rom = examples::enumeratingImage();
+  intoTree(rom, dir, InputScript{}, 3u);
+  intoTree(rom, dir, InputScript{});
+  ASSERT_EQ(recordsUnder(dir), 2u);
+
+  // The tree's request over its fold, and the same request over the records
+  // read one by one, held as values and folded with `foldRecords`; each with a
+  // run of its own that no record holds, so the run is joined whole.
+  bool found = false;
+  std::string error;
+  std::optional<CartridgeRequest> folded = treeRequest(rom, dir, found, error);
+  ASSERT_TRUE(folded.has_value()) << error;
+  ASSERT_TRUE(folded->records != nullptr);
+  std::vector<RunRecord> each;
+  for (const RecordHead& head : folded->records->heads) {
+    std::optional<RunRecord> one = readRecord(head.file, rom, error);
+    ASSERT_TRUE(one.has_value()) << error;
+    each.push_back(std::move(*one));
+  }
+  CartridgeRequest byHand = *folded;
+  byHand.records = std::make_shared<const FoldedRecords>(
+      FoldedRecords{.folded = foldRecords(each), .heads = folded->records->heads});
+  for (CartridgeRequest* request : {&*folded, &byHand}) {
+    request->bootMasterCycles = 20u * kRunFrame;
+    request->observeRun = true;
+    request->runMasterCycles = 6u * kRunFrame;
+    request->input = InputScript{};
+  }
+  const CartridgeDisassembly tree = disassembleCartridge(*folded);
+  const CartridgeDisassembly overValues = disassembleCartridge(byHand);
+  ASSERT_TRUE(tree.record.has_value());
+  for (const RunRecord& record : each) EXPECT_FALSE(sameRun(tree.record->observation, record.observation));
+
+  // Every content the fold holds is the tree's by handle, in its place in its
+  // extent; a content the run adds follows them.
+  const RunObservation& fold = folded->records->folded.observation;
+  ASSERT_FALSE(fold.staged.empty());
+  std::size_t shared = 0;
+  for (const StagedRange& range : fold.staged) {
+    const auto held = std::find_if(tree.staged.begin(), tree.staged.end(), [&](const StagedRange& r) {
+      return r.memory == range.memory && r.bytes == range.bytes;
+    });
+    ASSERT_NE(held, tree.staged.end()) << range.memory;
+    ASSERT_GE(held->contents.size(), range.contents.size()) << range.memory;
+    for (std::size_t c = 0; c < range.contents.size(); ++c) {
+      EXPECT_EQ(held->contents[c].get(), range.contents[c].get()) << range.memory << " " << c;
+      ++shared;
+    }
+  }
+  EXPECT_GT(shared, 0u);
+  EXPECT_EQ(tree.origins.base().get(), &fold.origins);
+
+  // The tree is the tree over the records as values.
+  EXPECT_EQ(renderManifest(tree), renderManifest(overValues));
+  ASSERT_EQ(tree.previews.size(), overValues.previews.size());
+  ASSERT_FALSE(tree.previews.empty());
+  for (std::size_t i = 0; i < tree.previews.size(); ++i) {
+    EXPECT_EQ(tree.previews[i].file, overValues.previews[i].file) << i;
+    EXPECT_EQ(tree.previews[i].contents, overValues.previews[i].contents) << i;
+    EXPECT_EQ(tree.previews[i].written, overValues.previews[i].written) << i;
+  }
+  std::filesystem::remove_all(dir, ec);
+}
+
 TEST(RomRecords, ARunARecordAlreadyHoldsIsCountedOnce) {
   const std::filesystem::path dir = std::filesystem::temp_directory_path() / "snaggletooth-records-once-test";
   std::error_code ec;

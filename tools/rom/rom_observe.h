@@ -87,6 +87,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <vector>
 
 #include "cpu65816/cpu65816_disasm.h"
@@ -342,19 +343,35 @@ struct CarriedContent {
 // same way, under the same unit and form for a table.
 [[nodiscard]] bool sameContent(const CarriedContent& a, const CarriedContent& b);
 
+// A hash of what `sameContent` compares — the bytes, the class, the kind, the
+// unit and the form — so two contents that are the same hash alike.
+[[nodiscard]] std::size_t contentHash(const CarriedContent& content) noexcept;
+
+// Contents by address, two that are the same (`sameContent`) one member: what
+// finds whether an extent already holds a content in one lookup. The set
+// owns none of them; each must outlive its place in the set.
+struct ContentHash {
+  std::size_t operator()(const CarriedContent* content) const noexcept { return contentHash(*content); }
+};
+struct ContentEqual {
+  bool operator()(const CarriedContent* a, const CarriedContent* b) const { return sameContent(*a, *b); }
+};
+using ContentSet = std::unordered_set<const CarriedContent*, ContentHash, ContentEqual>;
+
 // One extent of work RAM carried to a register — by an engine, or by the CPU
 // a store at a time — and where its bytes came from: the lowest address and
 // the count, the origin of every byte together over every sighting of every
 // range and stream with that extent, the writers, most bytes first, and the
 // contents the extent was carried out with, in the order the run first
-// carried each. An extent whose origin is empty was built from constants
-// alone.
+// carried each, each content made once and shared by handle: a copy of a
+// range, an observation or a fold copies the handles. An extent whose origin
+// is empty was built from constants alone.
 struct StagedRange {
   Address memory = 0;
   std::uint32_t bytes = 0;
   ir::OriginSet origin;
   std::vector<StagedWriter> writers;
-  std::vector<CarriedContent> contents;
+  std::vector<std::shared_ptr<const CarriedContent>> contents;
 };
 
 // Two staged ranges are the same extent when they begin at the same address

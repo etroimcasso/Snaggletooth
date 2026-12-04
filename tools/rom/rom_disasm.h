@@ -418,10 +418,11 @@ struct CartridgeRequest {
                                const ProgressSink& progress)>
       enumerate;
   // The records the tree holds (`rom/rom_record.h`), folded as `treeRequest`
-  // reads them: the disassembly starts from the fold and joins its own run to
-  // it, a run a record already holds counted once, so the tree holds what every
-  // run over it found. A disassembly without a run of its own is made from the
-  // fold alone. Its own run is compared whole with each distinct record whose
+  // reads them: the disassembly starts from an observation over the fold
+  // (`observationOver`), its contents shared with the fold, and joins its own
+  // run to that, a run a record already holds counted once, so the tree holds
+  // what every run over it found and the fold is left as it was read. A
+  // disassembly without a run of its own is made from the fold alone. Its own run is compared whole with each distinct record whose
   // counts equal its own, that record read again from its file;
   // `disassembleCartridge` throws `std::runtime_error`, with the file's path,
   // `": "` and what is wrong, when one does not read.

@@ -841,7 +841,8 @@ std::string renderRecord(const RunRecord& record, std::size_t imageBytes, std::o
              (writer.unwritten ? " unwritten" : " written") + " bytes " + std::to_string(writer.bytes) +
              " sources " + intervalsText(writer.sources) + " origin " + originText(writer.origin) + "\n";
     }
-    for (const CarriedContent& content : range.contents) {
+    for (const std::shared_ptr<const CarriedContent>& held : range.contents) {
+      const CarriedContent& content = *held;
       out += "  content " + classText(content.cls) + " as " + std::string(movedKindName(content.kind)) + " unit " +
              std::to_string(content.unit) + (content.indirect ? " indirect" : " direct") + " order " +
              std::to_string(content.order) + " bytes " + bytesText(content.bytes) + " at " +
@@ -901,6 +902,15 @@ std::optional<RunRecord> parseRecord(std::string_view text, std::string& error) 
   RunObservation& o = record.observation;
   bool counted = false;
   std::string_view block;  // the kind of the last line at the left margin
+  // The last content line's content, given each from line that belongs to it
+  // — a blank line or a writer line between them changes nothing — and joined
+  // to its extent, shared, at the next line of any other kind or the text's end.
+  std::optional<CarriedContent> building;
+  const auto seal = [&] {
+    if (!building) return;
+    o.staged.back().contents.push_back(std::make_shared<const CarriedContent>(std::move(*building)));
+    building.reset();
+  };
   for (std::size_t i = 2; i < lines.size(); ++i) {
     const std::size_t number = i + 1u;
     const std::string_view line = lines[i];
@@ -908,17 +918,20 @@ std::optional<RunRecord> parseRecord(std::string_view text, std::string& error) 
     if (first == std::string_view::npos) continue;
     const std::string_view body = line.substr(first);
     if (body == "note" || body.rfind("note ", 0) == 0) {
+      seal();
       record.notes.emplace_back(body.size() > 5u ? body.substr(5) : std::string_view{});
       block = "note";
       continue;
     }
     if (body == "enumeration-note" || body.rfind("enumeration-note ", 0) == 0) {
+      seal();
       record.enumerationNotes.emplace_back(body.size() > 17u ? body.substr(17) : std::string_view{});
       block = "note";
       continue;
     }
     const std::vector<std::string> words = tokens(body);
     const std::string& kind = words[0];
+    if (kind != "from" && kind != "writer") seal();
     Fields f(words, o.palettes.size());
     std::string shape;
 
@@ -1098,16 +1111,14 @@ std::optional<RunRecord> parseRecord(std::string_view text, std::string& error) 
       content.landing = f.optionalLanding();
       f.expect("origin");
       content.origin = f.origin();
-      if (f.complete()) o.staged.back().contents.push_back(std::move(content));
+      if (f.complete()) building = std::move(content);
     } else if (kind == "from") {
       shape = "a from line is the count of bytes and `origin` and an origin";
-      if (block != "staged" || o.staged.back().contents.empty()) {
-        return fail(number, "a from line follows a content line");
-      }
+      if (block != "staged" || !building) return fail(number, "a from line follows a content line");
       const std::uint32_t bytes = f.count32();
       f.expect("origin");
       const ir::OriginSet set = f.origin();
-      if (f.complete()) o.staged.back().contents.back().byteOrigins.add(bytes, set, o.origins);
+      if (f.complete()) building->byteOrigins.add(bytes, set, o.origins);
     } else if (kind == "streamed") {
       shape = "a streamed line is the site, the register, `offset`, `bytes`, `times`, `source`, `memory` and an "
               "address or `none`, and `at` and a landing or `none`";
@@ -1200,6 +1211,7 @@ std::optional<RunRecord> parseRecord(std::string_view text, std::string& error) 
       block = "other";
     }
   }
+  seal();
   if (!counted) return fail(lines.size(), "a record has a counts line");
   return record;
 }
@@ -1322,8 +1334,8 @@ void joinObservation(RunObservation& into, const RunObservation& from) {
   {
     std::uint64_t base = 0;
     for (const StagedRange& range : into.staged) {
-      for (const CarriedContent& content : range.contents) {
-        base = std::max(base, static_cast<std::uint64_t>(content.order) + 1u);
+      for (const std::shared_ptr<const CarriedContent>& content : range.contents) {
+        base = std::max(base, static_cast<std::uint64_t>(content->order) + 1u);
       }
     }
     const auto carried = [&](CarriedContent content) {
@@ -1340,7 +1352,9 @@ void joinObservation(RunObservation& into, const RunObservation& from) {
       const auto found = index.find({range.memory, range.bytes});
       if (found == index.end()) {
         StagedRange added = range;
-        for (CarriedContent& content : added.contents) content = carried(content);
+        for (std::shared_ptr<const CarriedContent>& content : added.contents) {
+          content = std::make_shared<const CarriedContent>(carried(*content));
+        }
         index.emplace(std::pair{range.memory, range.bytes}, into.staged.size());
         into.staged.push_back(std::move(added));
         continue;
@@ -1360,15 +1374,18 @@ void joinObservation(RunObservation& into, const RunObservation& from) {
         both->sources = unite(both->sources, writer.sources);
       }
       std::stable_sort(held.writers.begin(), held.writers.end(), writerBefore);
+      ContentSet holds;
+      holds.reserve(held.contents.size());
+      for (const std::shared_ptr<const CarriedContent>& content : held.contents) holds.insert(content.get());
       std::vector<CarriedContent> added;
-      for (const CarriedContent& content : range.contents) {
-        const bool known = std::any_of(held.contents.begin(), held.contents.end(),
-                                       [&](const CarriedContent& c) { return sameContent(c, content); });
-        if (!known) added.push_back(carried(content));
+      for (const std::shared_ptr<const CarriedContent>& content : range.contents) {
+        if (!holds.contains(content.get())) added.push_back(carried(*content));
       }
       std::stable_sort(added.begin(), added.end(),
                        [](const CarriedContent& a, const CarriedContent& b) { return a.order < b.order; });
-      for (CarriedContent& content : added) held.contents.push_back(std::move(content));
+      for (CarriedContent& content : added) {
+        held.contents.push_back(std::make_shared<const CarriedContent>(std::move(content)));
+      }
     }
     std::stable_sort(into.staged.begin(), into.staged.end(), [](const StagedRange& a, const StagedRange& b) {
       return std::pair{a.memory, a.bytes} < std::pair{b.memory, b.bytes};
@@ -1570,6 +1587,36 @@ RunRecord foldRecords(std::span<const RunRecord> records) {
     }
   }
   return out;
+}
+
+RunObservation observationOver(const std::shared_ptr<const FoldedRecords>& records) {
+  const RunObservation& fold = records->folded.observation;
+  return RunObservation{.reached = fold.reached,
+                        .moved = fold.moved,
+                        .landed = fold.landed,
+                        .walked = fold.walked,
+                        .palettes = fold.palettes,
+                        .ran = fold.ran,
+                        .seen = fold.seen,
+                        .staged = fold.staged,
+                        .origins = OriginTable(std::shared_ptr<const OriginTable>(records, &fold.origins)),
+                        .streamed = fold.streamed,
+                        .samples = fold.samples,
+                        .instructions = fold.instructions,
+                        .interrupts = fold.interrupts,
+                        .nodes = fold.nodes,
+                        .divergences = fold.divergences,
+                        .spc700Instructions = fold.spc700Instructions,
+                        .spc700Nodes = fold.spc700Nodes,
+                        .spc700Divergences = fold.spc700Divergences,
+                        .originSets = fold.originSets,
+                        .originCap = fold.originCap,
+                        .enumerated = fold.enumerated,
+                        .variantsPlanned = fold.variantsPlanned,
+                        .variantsRun = fold.variantsRun,
+                        .variantsReturned = fold.variantsReturned,
+                        .variantsConfined = fold.variantsConfined,
+                        .enumerationCycles = fold.enumerationCycles};
 }
 
 bool writeRecord(const RunRecord& record, std::span<const std::uint8_t> rom, const std::filesystem::path& directory,

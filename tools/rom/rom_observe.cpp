@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -12,6 +13,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <vector>
 
@@ -461,6 +463,17 @@ bool sameContent(const CarriedContent& a, const CarriedContent& b) {
   return a.bytes == b.bytes && a.cls == b.cls && a.kind == b.kind && a.unit == b.unit && a.indirect == b.indirect;
 }
 
+std::size_t contentHash(const CarriedContent& content) noexcept {
+  std::size_t h = std::hash<std::string_view>{}(
+      std::string_view(reinterpret_cast<const char*>(content.bytes.data()), content.bytes.size()));
+  const auto mix = [&](std::size_t v) { h ^= v + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2); };
+  mix(static_cast<std::size_t>(content.cls));
+  mix(static_cast<std::size_t>(content.kind));
+  mix(content.unit);
+  mix(content.indirect ? 1u : 0u);
+  return h;
+}
+
 bool sameStaged(const std::vector<StagedRange>& a, const OriginTable& ta, const std::vector<StagedRange>& b,
                 const OriginTable& tb) {
   if (a.size() != b.size()) return false;
@@ -472,8 +485,8 @@ bool sameStaged(const std::vector<StagedRange>& a, const OriginTable& ta, const 
       return false;
     }
     for (std::size_t c = 0; c < x.contents.size(); ++c) {
-      const CarriedContent& p = x.contents[c];
-      const CarriedContent& q = y.contents[c];
+      const CarriedContent& p = *x.contents[c];
+      const CarriedContent& q = *y.contents[c];
       if (!sameContent(p, q) || p.origin != q.origin || p.landing != q.landing || p.order != q.order ||
           !same(p.byteOrigins, ta, q.byteOrigins, tb)) {
         return false;

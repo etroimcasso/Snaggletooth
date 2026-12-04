@@ -84,8 +84,8 @@ inline void expectSameObservation(const RunObservation& a, const RunObservation&
     }
     ASSERT_EQ(x.contents.size(), y.contents.size()) << what << " staged " << i;
     for (std::size_t c = 0; c < x.contents.size(); ++c) {
-      const CarriedContent& p = x.contents[c];
-      const CarriedContent& q = y.contents[c];
+      const CarriedContent& p = *x.contents[c];
+      const CarriedContent& q = *y.contents[c];
       EXPECT_TRUE(sameContent(p, q)) << what << " staged " << i << " content " << c;
       EXPECT_EQ(p.origin, q.origin) << what << " staged " << i << " content " << c;
       ASSERT_EQ(p.landing.has_value(), q.landing.has_value()) << what;
