@@ -1262,7 +1262,9 @@ TEST_F(PlayerLiveDisassembly, ATreeBegunInTheMiddleIsGivenUpAtTheClose) {
   plan.eachClosePass = [&](LiveDisassembly& live) {
     if (std::exchange(asked, true)) return;
     EXPECT_EQ(live.status().step, "tracing") << "the status says the step the tree is at";
-    EXPECT_EQ(live.status().stepsDone, 0u) << "the close counts no step of a tree from the middle of the session";
+    EXPECT_EQ(live.status().stepNumber, 1u)
+        << "the close is at its first step, playing the buffer, and counts no step of a tree from the middle of the "
+           "session";
     release = true;
   };
   Lines lines;
@@ -2250,7 +2252,8 @@ TEST_F(PlayerLiveDisassembly, TheRunsEndIsTheLastTreesFirstStep) {
 
 // The preparation counts three steps and the close the steps of the last tree
 // the session wrote with the buffer, the run's end, the record and the buffer's
-// close around them; each count only rises, and the close's ends whole.
+// close around them; each count is the step in progress, from 1, and only
+// rises, and the close's ends whole.
 TEST_F(PlayerLiveDisassembly, ThePreparationAndTheCloseCountTheirSteps) {
   const std::vector<std::uint8_t> rom = examples::enumeratingImage();
   Lines lines;
@@ -2260,21 +2263,32 @@ TEST_F(PlayerLiveDisassembly, ThePreparationAndTheCloseCountTheirSteps) {
   std::vector<std::pair<std::size_t, std::size_t>> preparing;
   std::vector<std::pair<std::size_t, std::size_t>> closing;
   std::atomic<LiveDisassembly*> bound{nullptr};
+  std::atomic<bool> everBound{false};
   const auto step = [&](std::string_view) {
+    // The tree's thread waits at its first step until the host's first look has
+    // bound the session, so every step of the preparation is counted.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::minutes(2);
+    while (!everBound.load() && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
     LiveDisassembly* const live = bound.load();
     if (live == nullptr) return;
     const LiveStatus status = live->status();
     if (status.stepsTotal == 0u) return;
     std::lock_guard lock(mutex);
-    (status.closing ? closing : preparing).emplace_back(status.stepsDone, status.stepsTotal);
+    (status.closing ? closing : preparing).emplace_back(status.stepNumber, status.stepsTotal);
   };
   LiveOptions options = quiet();
   options.treeIntervalNanos = 1'000'000u;
   Plan plan;
-  plan.eachStopPass = [&](LiveDisassembly& live, Stopped, unsigned) { bound = &live; };
+  plan.eachStopPass = [&](LiveDisassembly& live, Stopped, unsigned) {
+    bound = &live;
+    everBound = true;
+  };
   bool waited = false;
   plan.afterEachRun = [&](LiveDisassembly& live, std::uint64_t) {
     bound = &live;
+    everBound = true;
     if (std::exchange(waited, true)) return;
     // A tree from the middle of the session gives the close its steps.
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::minutes(2);
@@ -2291,8 +2305,17 @@ TEST_F(PlayerLiveDisassembly, ThePreparationAndTheCloseCountTheirSteps) {
   ASSERT_TRUE(second.closing.has_value()) << second.error;
   std::lock_guard lock(mutex);
   ASSERT_FALSE(preparing.empty());
+  EXPECT_EQ(preparing.front().first, 1u) << "reading the records is the first step";
+  const auto counted = [&](std::size_t number) {
+    return std::any_of(preparing.begin(), preparing.end(),
+                       [&](const std::pair<std::size_t, std::size_t>& p) { return p.first == number; });
+  };
+  EXPECT_TRUE(counted(2u)) << "the trace is the second";
+  EXPECT_TRUE(counted(3u)) << "the proof is the third";
   for (std::size_t i = 0; i < preparing.size(); ++i) {
     EXPECT_EQ(preparing[i].second, 3u);
+    EXPECT_GE(preparing[i].first, 1u) << "a step in progress counts from 1";
+    EXPECT_LE(preparing[i].first, 3u);
     if (i != 0u) {
       EXPECT_GE(preparing[i].first, preparing[i - 1u].first) << "the preparation's count only rises";
     }
@@ -2300,6 +2323,7 @@ TEST_F(PlayerLiveDisassembly, ThePreparationAndTheCloseCountTheirSteps) {
   ASSERT_FALSE(closing.empty());
   const std::size_t total = closing.front().second;
   EXPECT_GE(total, 9u) << "the buffer, the run's end, the tree's steps, the record and the buffer's close";
+  EXPECT_GE(closing.front().first, 1u) << "a step in progress counts from 1";
   for (std::size_t i = 1; i < closing.size(); ++i) {
     EXPECT_GE(closing[i].first, closing[i - 1u].first) << "the close's count only rises";
     EXPECT_GE(closing[i].second, total) << "a step joins the list, none leaves it";
@@ -2307,7 +2331,7 @@ TEST_F(PlayerLiveDisassembly, ThePreparationAndTheCloseCountTheirSteps) {
   EXPECT_TRUE(std::any_of(closing.begin(), closing.end(),
                           [](const std::pair<std::size_t, std::size_t>& c) { return c.first > 1u && c.first < c.second; }))
       << "the last tree's steps are counted as they begin";
-  EXPECT_EQ(last.stepsDone, last.stepsTotal) << "the close ends whole";
+  EXPECT_EQ(last.stepNumber, last.stepsTotal) << "the close ends whole";
   EXPECT_GE(last.stepsTotal, total);
 }
 

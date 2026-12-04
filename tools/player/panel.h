@@ -49,14 +49,23 @@
 //   Snaggletooth reads the sessions you've already played, so the disassembly can
 //   build on them as you play. The game starts automatically when it's ready.
 //   [meter]  3 of 14
-//   Reading earlier sessions…                   (then: Analyzing earlier sessions…)
+//   [step bar]  1/3
+//   Reading earlier sessions…
 //   If you play now, everything you play is saved to the buffer until preparation
 //   finishes. If the buffer fills, the game pauses until the disassembly catches up.
 //                                                          [Cmd+P] [Run in Background]
 //
-// While the sessions are read the meter fills with them; while they are
-// analyzed, which has no known end, it is a stripe that moves. `Run in
+// The step bar counts the step in progress: 1/3 while the sessions are read,
+// 2/3 while the program is traced (`Tracing the program…`), 3/3 while what
+// every path reaches is worked out (`Working out what every path reaches…`).
+// While the sessions are read the meter fills with them; through the other
+// two, which have no known end, it is a stripe that moves. `Run in
 // Background` plays on.
+//
+// Every meter moves while it is filled — the loading sheet's, the close's and
+// a stop's: the fill glides to each new value, most of the way in a third of a
+// second, and a soft highlight sweeps across the filled part every 1.6 seconds
+// with the fill drawn whole beneath it.
 //
 // A stop while the disassembly is still preparing — the person's, or at the
 // ceilings, after `Run in Background` — is the stop's own panel with its one
@@ -100,16 +109,18 @@ enum class PanelKind : std::uint8_t {
   Closing,         // the disassembly is finishing
 };
 
-// The disassembly's preparation — the earlier sessions read, then analyzed —
-// as progress alone: a title, a meter with its figure beside it, and the stage
-// under it.
+// The disassembly's preparation — the earlier sessions read, the program
+// traced, what every path reaches worked out — as progress alone: a title, a
+// meter with its figure beside it, the step bar and the stage under it.
 struct PanelProgress {
   std::string heading;  // "Preparing Disassembly"
   std::string meter;    // beside the meter: "3 of 14", or empty
-  std::string stage;    // under it: "Reading earlier sessions…", "Analyzing earlier sessions…"
+  // under it, the step in progress: "Reading earlier sessions…", "Tracing the
+  // program…", "Working out what every path reaches…"
+  std::string stage;
   float fill = 0.0f;    // the sessions read over those there are, 0 to 1
-  bool indeterminate = false;  // the meter moves with no fill: the analysis has no known end
-  std::size_t stepsDone = 0;   // the step bar under the meter: the steps finished
+  bool indeterminate = false;  // the meter moves with no fill: the trace and the proof have no known end
+  std::size_t stepNumber = 0;  // the step bar under the meter: the step in progress, from 1
   std::size_t stepsTotal = 0;  // of those there are
 };
 
@@ -125,9 +136,10 @@ struct PanelModel {
   bool mark = true;                // false while closing: the meter has no resume level
   bool indeterminate = false;      // the meter moves with no fill: a stage of the close with no known end
   // The step bar under the meter: one track with a slot a step inside it and a
-  // margin between each two, the finished slots filled, and `<done>/<total>`
-  // beside it; the opening's or the close's steps; no bar at 0.
-  std::size_t stepsDone = 0;
+  // margin between each two, the slots up to the step in progress filled, and
+  // `<number>/<total>` beside it; the opening's or the close's steps, counted
+  // from 1; no bar at 0.
+  std::size_t stepNumber = 0;
   std::size_t stepsTotal = 0;
   bool controls = true;            // false while closing: nothing is left to choose
   bool settings = true;            // the pause's two sections; false at the opening, which offers its button alone
@@ -194,7 +206,11 @@ struct PanelRect {
 struct PanelLayout {
   PanelRect window;  // the panel's own window
   PanelRect bar;
-  PanelRect preparingBar;  // the progress window's meter, where it is drawn
+  PanelRect barFill;         // the meter's fill as drawn, where it has one
+  PanelRect barSweep;        // the highlight sweeping over that fill, where it shows
+  PanelRect preparingBar;    // the progress window's meter, where it is drawn
+  PanelRect preparingFill;   // its fill as drawn
+  PanelRect preparingSweep;  // the highlight over it
   PanelRect steps;           // the step bar, where it is drawn
   PanelRect preparingSteps;  // the progress window's step bar
   PanelRect resumeAt;

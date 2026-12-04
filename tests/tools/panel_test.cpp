@@ -157,21 +157,32 @@ TEST(PlayerPanel, TheOpeningIsASheetOfItsOwn) {
   EXPECT_TRUE(reading.canResume);
   EXPECT_EQ(reading.chord, "Cmd+P");
 
+  // The stage names the step in progress in the person's words, as the count has it.
   status.work = Work::Plan;
+  status.step = "tracing";
+  status.stepNumber = 2;
+  status.stepsTotal = 3;
+  const PanelModel tracing = panelOf(status, "Cmd+P");
+  EXPECT_EQ(tracing.kind, PanelKind::Opening);
+  EXPECT_TRUE(tracing.indeterminate);
+  EXPECT_EQ(tracing.parts, "Tracing the program\xE2\x80\xA6");
+  EXPECT_EQ(tracing.stepNumber, 2u);
+
   status.step = "proving what every path reaches";
+  status.stepNumber = 3;
   const PanelModel planning = panelOf(status, "Cmd+P");
   EXPECT_EQ(planning.kind, PanelKind::Opening);
   EXPECT_EQ(planning.heading, "Preparing Disassembly");
   EXPECT_TRUE(planning.indeterminate);
   EXPECT_TRUE(planning.meter.empty());
-  EXPECT_EQ(planning.parts, "Analyzing earlier sessions\xE2\x80\xA6") << "the engine's step is not the person's";
+  EXPECT_EQ(planning.parts, "Working out what every path reaches\xE2\x80\xA6");
   EXPECT_EQ(planning.notes, cost);
   EXPECT_TRUE(planning.canResume);
 
-  // Between the plan's end and the host's next look, the sheet still says the analysis.
+  // Between the plan's end and the host's next look, the sheet still names the last step.
   status.work = Work::Watching;
   status.step.clear();
-  EXPECT_EQ(panelOf(status, "").parts, "Analyzing earlier sessions\xE2\x80\xA6");
+  EXPECT_EQ(panelOf(status, "").parts, "Working out what every path reaches\xE2\x80\xA6");
 }
 
 // A stop while the disassembly is still preparing is the pause's panel, with
@@ -181,6 +192,8 @@ TEST(PlayerPanel, AStopWhileTheDisassemblyPreparesShowsItsProgressAbove) {
   LiveStatus status = atTheCeilingsWithRates();
   status.work = Work::Plan;
   status.step = "proving what every path reaches";
+  status.stepNumber = 3;
+  status.stepsTotal = 3;
   const PanelModel planning = panelOf(status, "Cmd+P");
   EXPECT_EQ(planning.kind, PanelKind::AtCeilings) << "the pause's panel";
   EXPECT_EQ(planning.heading, "Stopped: the buffer is at its ceilings");
@@ -192,7 +205,7 @@ TEST(PlayerPanel, AStopWhileTheDisassemblyPreparesShowsItsProgressAbove) {
   EXPECT_EQ(planning.preparing->heading, "Preparing Disassembly");
   EXPECT_TRUE(planning.preparing->indeterminate);
   EXPECT_TRUE(planning.preparing->meter.empty());
-  EXPECT_EQ(planning.preparing->stage, "Analyzing earlier sessions\xE2\x80\xA6");
+  EXPECT_EQ(planning.preparing->stage, "Working out what every path reaches\xE2\x80\xA6");
 
   status.stopped = Stopped::ByHand;
   status.work = Work::Records;
@@ -577,10 +590,10 @@ TEST(PlayerPanel, TheStepBarIsDrawnWhereThereAreSteps) {
   LiveStatus status = atTheCeilingsWithRates();
   status.stopped = Stopped::Opening;
   status.work = Work::Plan;
-  status.stepsDone = 2;
+  status.stepNumber = 2;
   status.stepsTotal = 3;
   const PanelModel opening = panelOf(status, "Cmd+P");
-  EXPECT_EQ(opening.stepsDone, 2u);
+  EXPECT_EQ(opening.stepNumber, 2u);
   EXPECT_EQ(opening.stepsTotal, 3u);
   Context context;
   PanelEdits edits;
@@ -590,10 +603,10 @@ TEST(PlayerPanel, TheStepBarIsDrawnWhereThereAreSteps) {
 
   LiveStatus closing = closingAt(Work::Tree);
   closing.buffer.held = 0u;
-  closing.stepsDone = 9;
+  closing.stepNumber = 9;
   closing.stepsTotal = 13;
   const PanelModel close = panelOf(closing, "Cmd+P");
-  EXPECT_EQ(close.stepsDone, 9u);
+  EXPECT_EQ(close.stepNumber, 9u);
   EXPECT_EQ(close.stepsTotal, 13u);
   // The close's meter has no figure; the count still fits inside the sheet,
   // and the meter and the bar end at one edge.
@@ -609,7 +622,7 @@ TEST(PlayerPanel, TheStepBarIsDrawnWhereThereAreSteps) {
   status.stopped = Stopped::ByHand;
   const PanelModel paused = panelOf(status, "Cmd+P");
   ASSERT_TRUE(paused.preparing.has_value());
-  EXPECT_EQ(paused.preparing->stepsDone, 2u);
+  EXPECT_EQ(paused.preparing->stepNumber, 2u);
   EXPECT_EQ(paused.preparing->stepsTotal, 3u);
   EXPECT_EQ(paused.stepsTotal, 0u) << "the pause's own panel has no steps";
   PanelEdits pausedEdits;
@@ -756,12 +769,82 @@ TEST(PlayerPanel, AStageOfTheCloseWithNoKnownEndMovesItsMeterWithTheClock) {
   ImGui::GetIO().DeltaTime = 0.4f;
   static_cast<void>(context.frame(model, edits));
   EXPECT_NE(drawnVertices(), before);
-  // A meter with a fill stands still.
-  const PanelModel steady = panelOf(closingAt(Work::Watching), "Cmd+P", 16'400'000'000u);
-  static_cast<void>(context.layoutOf(steady, edits));
-  const std::vector<float> still = drawnVertices();
-  static_cast<void>(context.frame(steady, edits));
-  EXPECT_EQ(drawnVertices(), still);
+  // The close's meter with a fill moves too: its highlight sweeps with the clock.
+  const PanelModel filled = panelOf(closingAt(Work::Watching), "Cmd+P", 16'400'000'000u);
+  ASSERT_FALSE(filled.indeterminate);
+  static_cast<void>(context.layoutOf(filled, edits));
+  const std::vector<float> then = drawnVertices();
+  static_cast<void>(context.frame(filled, edits));
+  EXPECT_NE(drawnVertices(), then);
+  // So does a stop's.
+  const PanelModel level = panelOf(atTheCeilingsWithRates(), "Cmd+P");
+  static_cast<void>(context.layoutOf(level, edits));
+  const std::vector<float> levelThen = drawnVertices();
+  static_cast<void>(context.frame(level, edits));
+  EXPECT_NE(drawnVertices(), levelThen);
+}
+
+// The loading sheet's meter glides to each new figure and sweeps a highlight
+// across its fill, the fill drawn whole beneath it; the progress window over
+// a stop and the stop's own meter do the same.
+TEST(PlayerPanel, AProgressMeterGlidesToEachFigureAndSweepsAHighlightOverItsFill) {
+  Context context;
+  PanelEdits edits;
+  ImGui::GetIO().DeltaTime = 1.0f / 60.0f;
+  LiveStatus status = atTheCeilingsWithRates();
+  status.stopped = Stopped::Opening;
+  status.work = Work::Records;
+  status.records = 10;
+  status.recordsRead = 2;
+  const PanelLayout first = context.layoutOf(panelOf(status, "Cmd+P"), edits);
+  const float track = first.bar.right - first.bar.left;
+  ASSERT_TRUE(first.barFill.drawn());
+  EXPECT_NEAR(first.barFill.right - first.barFill.left, track * 0.2f, 0.5f)
+      << "the first look draws the figure as it stands";
+  ASSERT_TRUE(first.barSweep.drawn());
+  EXPECT_GE(first.barSweep.left, first.barFill.left) << "the highlight lies over the fill";
+  EXPECT_FLOAT_EQ(first.barSweep.left, first.barFill.left) << "and runs into its rounded end";
+  EXPECT_LE(first.barSweep.right, first.barFill.right);
+
+  // The next figure: the fill is on its way after a frame, most of the way
+  // after a third of a second, and there within a second.
+  status.recordsRead = 6;
+  const PanelModel six = panelOf(status, "Cmd+P");
+  PanelLayout next;
+  static_cast<void>(context.frame(six, edits, &next));
+  const auto drawnFill = [&](const PanelLayout& at) { return (at.barFill.right - at.barFill.left) / track; };
+  EXPECT_GT(drawnFill(next), 0.21f) << "on its way";
+  EXPECT_LT(drawnFill(next), 0.59f) << "not there at once";
+  for (int i = 0; i < 19; ++i) static_cast<void>(context.frame(six, edits, &next));
+  EXPECT_GT(drawnFill(next), 0.2f + 0.4f * 0.9f) << "most of the way in a third of a second";
+  for (int i = 0; i < 40; ++i) static_cast<void>(context.frame(six, edits, &next));
+  EXPECT_NEAR(drawnFill(next), 0.6f, 0.5f / track) << "there";
+
+  // The highlight moves with the clock, over the fill, which stays whole.
+  const float sweptFrom = next.barSweep.left;
+  ImGui::GetIO().DeltaTime = 0.4f;
+  PanelLayout later;
+  static_cast<void>(context.frame(six, edits, &later));
+  ASSERT_TRUE(later.barSweep.drawn());
+  EXPECT_NE(later.barSweep.left, sweptFrom);
+  EXPECT_GE(later.barSweep.left, later.barFill.left);
+  EXPECT_LE(later.barSweep.right, later.barFill.right);
+  EXPECT_NEAR(drawnFill(later), 0.6f, 0.5f / track) << "the fill drawn whole beneath the highlight";
+
+  // The progress window over a stop sweeps its fill the same way.
+  ImGui::GetIO().DeltaTime = 1.0f / 60.0f;
+  status.stopped = Stopped::ByHand;
+  const PanelLayout paused = context.layoutOf(panelOf(status, "Cmd+P"), edits);
+  ASSERT_TRUE(paused.preparingFill.drawn());
+  ASSERT_TRUE(paused.preparingSweep.drawn());
+  EXPECT_GE(paused.preparingSweep.left, paused.preparingFill.left);
+  EXPECT_LE(paused.preparingSweep.right, paused.preparingFill.right);
+
+  // And so does the stop's own meter, the buffer's level.
+  ASSERT_TRUE(paused.barFill.drawn());
+  ASSERT_TRUE(paused.barSweep.drawn());
+  EXPECT_GE(paused.barSweep.left, paused.barFill.left);
+  EXPECT_LE(paused.barSweep.right, paused.barFill.right);
 }
 
 TEST(PlayerPanel, WhileClosingTheTextAndTheMeterAreDrawnAndNoControl) {

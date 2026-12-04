@@ -243,7 +243,7 @@ struct LiveDisassembly::Impl {
   // many of them are finished; a step the list did not foresee joins it as it begins.
   mutable std::vector<std::string> closeSteps;
   mutable std::size_t closeDone = 0;
-  mutable std::size_t preparedDone = 0;  // the preparation's steps finished, which only rise
+  mutable std::size_t preparedStep = 0;  // the preparation's step in progress, from 1, which only rises
   // The close's own work has begun: until then a tree or a command running is
   // one from the middle of the session, and the close is playing the buffer.
   bool lastTreeBegun = false;
@@ -813,24 +813,23 @@ struct LiveDisassembly::Impl {
     wake.notify_all();
   }
 
-  // The preparation's three steps — the earlier sessions read, then the plan's
-  // trace and its proof — and the close's, into `s`, under `mutex`.
+  // The step in progress, from 1, of the preparation's three — the earlier
+  // sessions read, then the plan's trace, then its proof and what follows it
+  // to the lift — or of the close's, into `s`, under `mutex`.
   void countSteps(LiveStatus& s) const {
     const bool closingNow = closing.load(std::memory_order_acquire);
     if (!closingNow) {
       const bool preparing = s.work == Work::Records || s.work == Work::Plan ||
                              stopped.load(std::memory_order_acquire) == Stopped::Opening;
       if (!preparing) return;
-      std::size_t done = 3;
+      std::size_t number = 3;
       if (s.work == Work::Records) {
-        done = 0;
+        number = 1;
       } else if (s.work == Work::Plan && (s.step.empty() || s.step == "tracing")) {
-        done = 1;
-      } else if (s.work == Work::Plan && s.step == "proving what every path reaches") {
-        done = 2;
+        number = 2;
       }
-      preparedDone = std::max(preparedDone, done);
-      s.stepsDone = preparedDone;
+      preparedStep = std::max(preparedStep, number);
+      s.stepNumber = preparedStep;
       s.stepsTotal = 3;
       return;
     }
@@ -883,7 +882,7 @@ struct LiveDisassembly::Impl {
     }
     if (now && *now > closeDone) closeDone = *now;
     if (closedFlag.load(std::memory_order_acquire)) closeDone = closeSteps.size();
-    s.stepsDone = closeDone;
+    s.stepNumber = std::min(closeDone + 1u, closeSteps.size());
     s.stepsTotal = closeSteps.size();
   }
 

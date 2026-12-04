@@ -149,10 +149,11 @@ struct LiveStatus {
   std::optional<double> treeSecondsLeft;          // what that tree has left (`TreeSteps::secondsLeft`)
   std::size_t records = 0;                        // the run records the tree held when the session began
   std::size_t recordsRead = 0;                    // of those, the ones read so far
-  // The steps of the disassembly's preparation, or of its close: those finished
-  // and how many there are, the close's counted from the steps of the last tree
-  // the session wrote. Both 0 outside the two.
-  std::size_t stepsDone = 0;
+  // The steps of the disassembly's preparation, or of its close: the one in
+  // progress, from 1, and how many there are, the close's counted from the
+  // steps of the last tree the session wrote; the last when the close is done.
+  // Both 0 outside the two.
+  std::size_t stepNumber = 0;
   std::size_t stepsTotal = 0;
   std::size_t trees = 0;                          // trees written so far
   std::uint64_t ceiling = 0;                      // the two ceilings together
