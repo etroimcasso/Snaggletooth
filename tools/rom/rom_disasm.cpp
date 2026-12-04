@@ -837,7 +837,7 @@ bool ownRun(const CartridgeRequest& r) { return r.observeRun || r.observed != nu
 
 // Whether the disassembly is made from any run: its own, or one a record the
 // tree holds kept.
-bool hasRun(const CartridgeRequest& r) { return ownRun(r) || (r.records && !r.records->empty()); }
+bool hasRun(const CartridgeRequest& r) { return ownRun(r) || (r.records && !r.records->heads.empty()); }
 
 // The depth and the palette of a tile sheet, read from the file on disk, or
 // the reason it cannot be: false with `reason` set.
@@ -1134,18 +1134,19 @@ std::optional<std::size_t> supplierOf(const ir::OriginSet& origin, Suppliers& su
 // content's bytes, each byte counted for the file its own origin names, and
 // the first in address order among equals — and only when that file supplied
 // more of the bytes than no file did. A content the routine made more of than
-// any source did is the routine's, and belongs to no file.
-std::optional<std::size_t> sourceOf(const CarriedContent& content, Suppliers& suppliers) {
+// any source did is the routine's, and belongs to no file. The content's byte
+// origins are read over `origins`, the table that holds their sets.
+std::optional<std::size_t> sourceOf(const CarriedContent& content, const OriginTable& origins, Suppliers& suppliers) {
   const std::vector<StagedSpan>& spans = suppliers.spans;
   std::map<std::size_t, std::uint32_t> supplied;  // by span, so ascending is address order
   std::uint32_t own = 0;
-  for (const ContentOrigin& run : content.byteOrigins) {
-    if (const std::optional<std::size_t> supplier = supplierOf(run.origin, suppliers)) {
-      supplied[*supplier] += run.bytes;
+  content.byteOrigins.each(origins, [&](std::uint32_t bytes, const ir::OriginSet& set) {
+    if (const std::optional<std::size_t> supplier = supplierOf(set, suppliers)) {
+      supplied[*supplier] += bytes;
     } else {
-      own += run.bytes;
+      own += bytes;
     }
-  }
+  });
   std::optional<std::size_t> best;
   std::uint32_t most = 0;
   for (const auto& [span, bytes] : supplied) {
@@ -1230,12 +1231,12 @@ void writePreviews(CartridgeDisassembly& out, const std::vector<FormFacts>& fact
   std::vector<SourceContent> contents;
   for (const StagedRange& range : out.staged) {
     if (tell()) return;
-    for (const CarriedContent& content : range.contents) {
-      const std::optional<std::size_t> source = sourceOf(content, suppliers);
+    for (const std::shared_ptr<const CarriedContent>& content : range.contents) {
+      const std::optional<std::size_t> source = sourceOf(*content, out.origins, suppliers);
       if (!source) continue;
-      std::optional<ContentForm> form = formOfContent(out, content);
+      std::optional<ContentForm> form = formOfContent(out, *content);
       if (!form) continue;
-      contents.push_back(SourceContent{.source = *source, .content = &content, .form = std::move(*form)});
+      contents.push_back(SourceContent{.source = *source, .content = content.get(), .form = std::move(*form)});
     }
   }
   std::stable_sort(contents.begin(), contents.end(), [](const SourceContent& a, const SourceContent& b) {
@@ -1317,10 +1318,11 @@ void writePreviews(CartridgeDisassembly& out, const std::vector<FormFacts>& fact
       for (const StagedRange& range : out.staged) {
         const std::optional<std::size_t> at = ir::Provenance::workRamIndex(range.memory);
         if (!from || !at || *at >= *from + extent.bytes || *from >= *at + range.bytes) continue;
-        const auto found = std::find_if(range.contents.begin(), range.contents.end(),
-                                        [&](const CarriedContent& c) { return formOfContent(out, c).has_value(); });
+        const auto found = std::find_if(
+            range.contents.begin(), range.contents.end(),
+            [&](const std::shared_ptr<const CarriedContent>& c) { return formOfContent(out, *c).has_value(); });
         if (found != range.contents.end()) {
-          shaped = &*found;
+          shaped = found->get();
           break;
         }
       }
@@ -2402,10 +2404,11 @@ CartridgeDisassembly disassembleCartridge(const CartridgeRequest& request) {
   // observation and notes, and later the second run's outcomes, counts and
   // notes. Empty without a run of its own.
   std::optional<RunRecord> own;
-  // The notes every run over the tree made, the records' in order and then
-  // this run's: each run's as it made them, without a note an earlier run made.
-  const std::span<const RunRecord> records =
-      request.records ? std::span<const RunRecord>(*request.records) : std::span<const RunRecord>();
+  // The notes every run over the tree made, the records' as the fold holds
+  // them and then this run's: each run's as it made them, without a note an
+  // earlier run made.
+  const FoldedRecords* const records =
+      request.records && !request.records->heads.empty() ? request.records.get() : nullptr;
   const auto sayRunNotes = [&](std::vector<std::string> RunRecord::*kind, const std::vector<std::string>* last) {
     std::set<std::string> earlier;
     const auto say = [&](const std::vector<std::string>& notes) {
@@ -2414,7 +2417,7 @@ CartridgeDisassembly disassembleCartridge(const CartridgeRequest& request) {
       }
       earlier.insert(notes.begin(), notes.end());
     };
-    for (const RunRecord& record : records) say(record.*kind);
+    if (records != nullptr) say(records->folded.*kind);
     if (last != nullptr) say(*last);
   };
   if (hasRun(request)) {
@@ -2433,18 +2436,43 @@ CartridgeDisassembly disassembleCartridge(const CartridgeRequest& request) {
       firstDivergences = own->observation.divergences;
     }
     sayRunNotes(&RunRecord::notes, own ? &own->notes : nullptr);
-    // What the tree is made from: every record joined in order, and this run
-    // joined to them — unless it is a run a record already holds, which is
-    // not counted twice (`foldRecords`).
+    // What the tree is made from: an observation over the records' fold, its
+    // contents the fold's own, and this run joined to it — unless it is a run
+    // a record already holds, which is not counted twice (`foldRecords`): a
+    // distinct record whose counts equal the run's is read again and compared
+    // whole, and a match joins the run's outcomes and its enumeration's counts
+    // alone.
     RunObservation observation;
-    if (records.empty()) {
+    if (records == nullptr) {
       observation = request.recordRun ? own->observation : std::move(own->observation);
     } else if (!own) {
-      observation = foldRecords(records).observation;
+      observation = observationOver(request.records);
     } else {
-      std::vector<RunRecord> runs(records.begin(), records.end());
-      runs.push_back(RunRecord{.observation = own->observation, .notes = {}, .enumerationNotes = {}});
-      observation = foldRecords(runs).observation;
+      observation = observationOver(request.records);
+      const RunCounts counts = countsOf(own->observation);
+      bool held = false;
+      for (const RecordHead& head : records->heads) {
+        if (!head.distinct || head.counts != counts) continue;
+        std::string error;
+        const std::optional<RunRecord> record = readRecord(head.file, request.rom, error);
+        if (!record) throw std::runtime_error(error);
+        if (sameRun(record->observation, own->observation)) {
+          held = true;
+          break;
+        }
+      }
+      if (held) {
+        RunObservation outcomes;
+        outcomes.enumerated = own->observation.enumerated;
+        outcomes.variantsPlanned = own->observation.variantsPlanned;
+        outcomes.variantsRun = own->observation.variantsRun;
+        outcomes.variantsReturned = own->observation.variantsReturned;
+        outcomes.variantsConfined = own->observation.variantsConfined;
+        outcomes.enumerationCycles = own->observation.enumerationCycles;
+        joinObservation(observation, outcomes);
+      } else {
+        joinObservation(observation, own->observation);
+      }
     }
     keyed = std::move(observation.samples);
     for (const ReachedTarget& seen : observation.reached) {
@@ -2461,6 +2489,7 @@ CartridgeDisassembly disassembleCartridge(const CartridgeRequest& request) {
     }
     out.seen = std::move(observation.seen);
     out.staged = std::move(observation.staged);
+    out.origins = std::move(observation.origins);
     out.streamed = std::move(observation.streamed);
     out.landed = std::move(observation.landed);
     out.walked = std::move(observation.walked);
@@ -3475,9 +3504,9 @@ std::optional<CartridgeRequest> treeRequest(std::span<const std::uint8_t> rom, c
       if (!checkRecords(directory, rom, error)) return std::nullopt;
       return std::move(made);
     }
-    std::optional<std::vector<RunRecord>> read = readRecords(directory, rom, error, progress);
+    std::optional<FoldedRecords> read = readRecords(directory, rom, error, progress);
     if (!read) return std::nullopt;
-    if (!read->empty()) made.records = std::make_shared<const std::vector<RunRecord>>(std::move(*read));
+    if (!read->heads.empty()) made.records = std::make_shared<const FoldedRecords>(std::move(*read));
     return std::move(made);
   };
   const std::filesystem::path manifestPath = directory / "project.snagifest";

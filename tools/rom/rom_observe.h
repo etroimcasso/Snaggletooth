@@ -87,6 +87,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <vector>
 
 #include "cpu65816/cpu65816_disasm.h"
@@ -94,6 +95,7 @@
 #include "ir/ir_provenance.h"
 #include "rom/input_script.h"
 #include "rom/progress.h"
+#include "rom/rom_byte_origins.h"
 
 namespace snaggletooth {
 class Snes;
@@ -312,8 +314,9 @@ struct PortLanding {
 // where they landed on the other side of the port, read as a range's landing
 // is, for a table, the unit and the form the engine walked it under, the
 // origin of each of its bytes on its own — as runs of consecutive bytes with
-// one origin, in address order, which is what says how much of the content
-// each source supplied and how much the routine made itself — and the carry's
+// one origin, in address order, held as `ByteOrigins` over the observation's
+// `origins`, which is what says how much of the content each source supplied
+// and how much the routine made itself — and the carry's
 // place in the run's order of carries, from zero, so contents from several
 // extents can be put in the order the run first carried each. A buffer a
 // decoder fills twice from one source is two contents; a table the engine
@@ -332,34 +335,53 @@ struct CarriedContent {
   std::optional<PortLanding> landing;
   unsigned unit = 1;
   bool indirect = false;
-  std::vector<ContentOrigin> byteOrigins;
+  ByteOrigins byteOrigins;
   std::uint32_t order = 0;
-  friend bool operator==(const CarriedContent&, const CarriedContent&) = default;
 };
 
 // Two contents are the same when the same bytes went to the same class the
 // same way, under the same unit and form for a table.
 [[nodiscard]] bool sameContent(const CarriedContent& a, const CarriedContent& b);
 
+// A hash of what `sameContent` compares — the bytes, the class, the kind, the
+// unit and the form — so two contents that are the same hash alike.
+[[nodiscard]] std::size_t contentHash(const CarriedContent& content) noexcept;
+
+// Contents by address, two that are the same (`sameContent`) one member: what
+// finds whether an extent already holds a content in one lookup. The set
+// owns none of them; each must outlive its place in the set.
+struct ContentHash {
+  std::size_t operator()(const CarriedContent* content) const noexcept { return contentHash(*content); }
+};
+struct ContentEqual {
+  bool operator()(const CarriedContent* a, const CarriedContent* b) const { return sameContent(*a, *b); }
+};
+using ContentSet = std::unordered_set<const CarriedContent*, ContentHash, ContentEqual>;
+
 // One extent of work RAM carried to a register — by an engine, or by the CPU
 // a store at a time — and where its bytes came from: the lowest address and
 // the count, the origin of every byte together over every sighting of every
 // range and stream with that extent, the writers, most bytes first, and the
 // contents the extent was carried out with, in the order the run first
-// carried each. An extent whose origin is empty was built from constants
-// alone.
+// carried each, each content made once and shared by handle: a copy of a
+// range, an observation or a fold copies the handles. An extent whose origin
+// is empty was built from constants alone.
 struct StagedRange {
   Address memory = 0;
   std::uint32_t bytes = 0;
   ir::OriginSet origin;
   std::vector<StagedWriter> writers;
-  std::vector<CarriedContent> contents;
-  friend bool operator==(const StagedRange&, const StagedRange&) = default;
+  std::vector<std::shared_ptr<const CarriedContent>> contents;
 };
 
 // Two staged ranges are the same extent when they begin at the same address
 // and run for the same count.
 [[nodiscard]] bool sameExtent(const StagedRange& a, const StagedRange& b);
+
+// Whether two lists of staged extents are the same, field for field, each
+// content's byte origins compared run for run through the tables they name.
+[[nodiscard]] bool sameStaged(const std::vector<StagedRange>& a, const OriginTable& ta,
+                              const std::vector<StagedRange>& b, const OriginTable& tb);
 
 // A port address as a manifest writes it: four hexadecimal digits for a VRAM
 // word, two for a palette word, three for an OAM byte.
@@ -560,7 +582,7 @@ struct KeyedSample {
 // the landings name by index; the
 // landings, in site order, then target order, each site/target/mode once; the
 // values seen, in address order; the staged extents, in address order, then
-// by count; the streams, in site order, then register, then where the bytes
+// by count, with the table their byte origins name; the streams, in site order, then register, then where the bytes
 // came from, then where they landed; the samples the key-ons named, in start
 // order, then the shorter first, then by bytes, each distinct sample once
 // with its count; and what
@@ -586,6 +608,10 @@ struct RunObservation {
   std::vector<Landing> ran;
   std::vector<SeenState> seen;
   std::vector<StagedRange> staged;
+  // The table the staged contents' byte origins name their sets in
+  // (`rom/rom_byte_origins.h`): each set that is not one plain image interval
+  // once, by index. A content's `byteOrigins` are read over this table.
+  OriginTable origins;
   std::vector<StreamedRange> streamed;
   std::vector<KeyedSample> samples;
   std::uint64_t instructions = 0;  // steps the interpreter ran a node for and checked
@@ -603,7 +629,11 @@ struct RunObservation {
   std::uint64_t variantsReturned = 0;
   std::uint64_t variantsConfined = 0;
   std::uint64_t enumerationCycles = 0;
-  friend bool operator==(const RunObservation&, const RunObservation&) = default;
+  // Every field the same, the staged contents' byte origins compared run for
+  // run through each observation's `origins`; the tables themselves are not
+  // compared, since two observations holding the same runs may have interned
+  // their sets in two orders.
+  friend bool operator==(const RunObservation& a, const RunObservation& b);
 };
 
 // The run on a machine the host runs. Built over a machine at power-on, it sets

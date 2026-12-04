@@ -16,6 +16,10 @@
 // not reached, in memory to the size the host names and then in files under the
 // directory it names, so a host on a slow CPU runs at its own pace and the
 // threads catch up; the host names both sizes, which are the buffer's ceilings.
+// A planned routine's snapshot goes to a file under `directory/snapshots` as it
+// is taken, up to the ceiling the host names for those files, and is read back
+// when `enumerate` runs the routine's values; one the ceiling has no room for
+// stays in RAM instead.
 // The thread that plays the main CPU's blocks in order works at the class a
 // thread starts with, since the pool and the observation wait on it. Every
 // other thread the run starts works at a class under the host's thread's while
@@ -75,6 +79,7 @@ void setThisThreadClass(ThreadClass which) noexcept;
 struct BufferedRunOptions {
   std::uint64_t memoryBytes = 1'000'000'000;  // the most RAM the buffer holds, both streams together
   std::uint64_t diskBytes = 10'000'000'000;   // the most it holds in files
+  std::uint64_t snapshotBytes = 10'000'000'000;  // the most its snapshot files hold
   unsigned threads = 0;  // the pool's threads; 0: two fewer than the host's cores, at least 1
   // At the ceilings: `Refuse` stops the observers copying, and the observation
   // is of everything before; `Keep` copies the host's call in flight into RAM
@@ -107,13 +112,14 @@ class BufferedRun {
   // Throws `std::logic_error` as `ObservedRun`'s constructor does: a machine that
   // has run a master cycle, one with an observer set, an image with no cartridge
   // header. Throws `std::runtime_error` when `directory` cannot be created. The
-  // buffer's files go under `directory/cpu` and `directory/sound`. The host makes
-  // no call into the guest and restores no state while the run is bound.
+  // buffer's files go under `directory/cpu` and `directory/sound`, the snapshots
+  // under `directory/snapshots`. The host makes no call into the guest and
+  // restores no state while the run is bound.
   BufferedRun(Snes& machine, std::span<const std::uint8_t> rom, std::filesystem::path directory,
               BufferedRunOptions options);
   // `finish()` when it was not called: the observers are cleared and every
-  // thread is joined. The buffer's files are removed, and `directory` when that
-  // leaves it empty.
+  // thread is joined. The buffer's files and the snapshots' are removed, and
+  // `directory` when that leaves it empty.
   ~BufferedRun();
   BufferedRun(const BufferedRun&) = delete;
   BufferedRun& operator=(const BufferedRun&) = delete;
@@ -136,14 +142,17 @@ class BufferedRun {
 
   // The routines to keep a footprint and a snapshot for, as the toolkit's
   // second run keeps them (`rom/rom_observe.h`): each one's first entry from
-  // here on takes its snapshot, the machine rebuilt from the keyframe before it.
+  // here on takes its snapshot, the machine rebuilt from the keyframe before it,
+  // written to a file under `directory/snapshots` while those files stand under
+  // their ceiling and kept in RAM otherwise.
   // Called once, on any thread but a report's; a second call, or one after
   // `finish()`, throws `std::logic_error`. An empty plan releases a run built
   // with `awaitPlan` and keeps nothing.
   void plan(const EnumerationPlan& plan);
 
   // Runs, on the calling thread, each value of each input of each routine of
-  // `plan` that the run holds a snapshot for, from the snapshot, the footprint
+  // `plan` that the run holds a snapshot for, from the snapshot, read back from
+  // its file where it has one, one routine's at a time, and the footprint
   // and the registers as they stood at the last `observation()`, or at
   // `finish()` once the run is finished, with the pads the host presented, as
   // `observeRun`'s second run runs them at its end; the classes are
@@ -151,7 +160,9 @@ class BufferedRun {
   // five enumeration counts and nothing else; the values' notes go to `notes`,
   // and `progress` is told `enumerating` once a value. A routine of `plan` the
   // run was handed and has not entered is noted; one the run was never handed
-  // is not. Throws `std::logic_error` before the first `observation()` or
+  // is not; one whose snapshot file does not read back is noted
+  // `enumerate <label>: its snapshot could not be read back: <why>; nothing
+  // run`. Throws `std::logic_error` before the first `observation()` or
   // `finish()` after `plan()`.
   [[nodiscard]] RunObservation enumerate(const EnumerationPlan& plan, std::vector<std::string>& notes,
                                          const ProgressSink& progress);
@@ -192,6 +203,10 @@ class BufferedRun {
   // it. Throws `std::logic_error` once the run is finished.
   void setMemoryLevel(unsigned percent);
 
+  // A new ceiling for the snapshot files, for the snapshots taken from here on;
+  // one in a file stays there. Throws `std::logic_error` once the run is finished.
+  void setSnapshotLimit(std::uint64_t bytes);
+
   // Tells the run the host has stopped running its machine, or runs it again.
   // While it is stopped every thread of the run works at `ThreadClass::Normal`;
   // while it runs, each but the one that plays the main CPU's blocks works at
@@ -206,8 +221,11 @@ class BufferedRun {
   // files so far; how many keyframes the work RAM the run keeps
   // differed from, which is 0 for a record that holds everything the run reads;
   // the pool's threads; how many of the run's threads stand at a lowered
-  // class; and the planned routines whose entry the run kept a snapshot at, and
-  // those whose machine could not be rebuilt there (noted once each).
+  // class; the planned routines whose entry the run kept a snapshot at, and
+  // those whose machine could not be rebuilt there (noted once each); and the
+  // snapshots in files, the bytes those files take, their ceiling, and the
+  // snapshots kept in RAM, past the ceiling or in a file that did not read back
+  // as written.
   struct Progress {
     std::uint64_t playedMaster = 0;
     std::uint64_t hostMaster = 0;
@@ -223,6 +241,10 @@ class BufferedRun {
     unsigned threadsLowered = 0;
     std::uint64_t snapshotsTaken = 0;
     std::uint64_t snapshotsRefused = 0;
+    std::uint64_t snapshotFiles = 0;      // snapshots in files now
+    std::uint64_t snapshotFileBytes = 0;  // the bytes those files take
+    std::uint64_t snapshotBytes = 0;      // their ceiling
+    std::uint64_t snapshotsInRam = 0;     // snapshots kept in RAM: past the ceiling, or a file that did not read back
   };
   [[nodiscard]] Progress progress() const noexcept;
 

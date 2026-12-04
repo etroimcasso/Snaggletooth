@@ -16,22 +16,39 @@
 // RAM carried out as the buffer it came from, a stream's source being the run
 // its invocation read, and a run with the shadow computing exactly what a run
 // without one does.
+//
+// The last cases take the shadow of a whole run instead — the `enumerating`
+// example from power-on, each step followed as the toolkit's run follows it —
+// and hold its byte form to what `bytes()` and `fromBytes` say: a shadow read
+// back from its bytes compares equal and answers every question the same, the
+// same shadow gives the same bytes, and bytes that do not fit are refused and
+// change nothing. A routine's values run from a restored shadow are
+// `tests/rom/enumerate_test.cpp`'s, through the snapshot as a run keeps it.
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <optional>
+#include <span>
+#include <string>
 #include <vector>
 
 #include "cpu65816_disasm.h"
 #include "disasm/disasm.h"
+#include "examples/example_cartridges.h"
 #include "ir/cpu65816_lift.h"
 #include "ir/ir.h"
 #include "ir/ir_interpret.h"
 #include "ir/ir_provenance.h"
+#include "rom/input_script.h"
+#include "rom/rom_observe.h"
+#include "rom/rom_observe_internal.h"
 #include "snaggletooth/snes/cartridge.h"
+#include "snaggletooth/snes/snes.h"
 
 namespace snaggletooth::ir {
 namespace {
@@ -1450,6 +1467,205 @@ TEST(Provenance, TheShadowChangesNoValue) {
 TEST(Provenance, AnInterpreterStartsWithNoShadow) {
   Interpreter interpreter;
   EXPECT_EQ(interpreter.shadow, nullptr);
+}
+
+// ---- the shadow as bytes -------------------------------------------------------
+
+namespace {
+
+namespace dd = snaggletooth::disasm::detail;
+
+constexpr std::uint64_t kSecond = 21'477'272u;  // one second of the master clock
+
+// The `enumerating` example from power-on with a shadow beside it, each step
+// followed as the toolkit's run follows one: the recorder told the step's site,
+// the machine stepped, the recorder told each new frame, the lockstep given the
+// step.
+struct ShadowedRun {
+  std::vector<std::uint8_t> rom = examples::enumeratingImage();
+  CartridgeBoard board = cartridgeBoard(rom);
+  Snes machine{SnesConfig{.rom = rom}};
+  Provenance shadow{board, rom.size(), 64};
+  dd::Recorder rec{dd::MachineView{machine}, shadow};
+  dd::Lockstep step{board, rom.size(), machine.state().cpu, shadow};
+  std::uint64_t spent = 0;
+  std::uint32_t frame = 0;
+  std::vector<std::string> dropped;
+
+  ShadowedRun() {
+    shadow.carries = &rec;
+    machine.setObserver(&rec);
+  }
+  ~ShadowedRun() { machine.setObserver(nullptr); }
+  ShadowedRun(const ShadowedRun&) = delete;
+  ShadowedRun& operator=(const ShadowedRun&) = delete;
+
+  // Steps until the CPU stands at `until`, or for a second of the master clock.
+  void run(std::optional<Address> until = std::nullopt) {
+    while (spent < kSecond) {
+      const SnesState& before = machine.state();
+      const Address site = (static_cast<Address>(before.cpu.pbr) << 16) | before.cpu.pc;
+      if (until && site == *until) return;
+      const Cpu65816State cpuBefore = before.cpu;
+      const std::uint16_t lineBefore = before.vpos;
+      rec.stepBegan(site);
+      spent += machine.step();
+      if (machine.state().vpos < lineBefore) {
+        ++frame;
+        rec.frameBegan();
+      }
+      step.step(cpuBefore, machine.state().cpu, rec.cpu, dropped);
+    }
+  }
+};
+
+// Every work-RAM byte's origin, writer and sources, each pair of streams, the
+// invocations' depth and the running one, and whether each id up to 65,536 is
+// live: how many differ between the two shadows.
+std::size_t answersThatDiffer(const Provenance& a, const Provenance& b) {
+  std::size_t differ = 0;
+  for (std::size_t i = 0; i < 0x20000u; ++i) {
+    const Address address = Provenance::workRamAddress(i);
+    if (a.originOf(address) != b.originOf(address)) ++differ;
+    if (a.writerOf(address) != b.writerOf(address)) ++differ;
+    if (a.sourcesOf(address) != b.sourcesOf(address)) ++differ;
+  }
+  const auto sameStream = [](const Stream& x, const Stream& y) {
+    return x.site == y.site && x.registerAddress == y.registerAddress && x.first == y.first && x.bytes == y.bytes &&
+           x.times == y.times && x.source == y.source && x.memory == y.memory && x.landed == y.landed &&
+           x.lowest == y.lowest && x.highest == y.highest;
+  };
+  if (!std::equal(a.streams().begin(), a.streams().end(), b.streams().begin(), b.streams().end(), sameStream)) ++differ;
+  if (a.depth() != b.depth()) ++differ;
+  if (a.running() != b.running()) ++differ;
+  for (std::uint32_t id = 0; id <= 0x10000u; ++id) {
+    if (a.live(id) != b.live(id)) ++differ;
+  }
+  if (a.origins().interned() != b.origins().interned()) ++differ;
+  return differ;
+}
+
+}  // namespace
+
+TEST(Provenance, TheShadowReadsBackFromItsBytesEqual) {
+  ShadowedRun run;
+  run.run();
+  ASSERT_EQ(run.step.diverged, 0u);
+  const Provenance& shadow = run.shadow;
+  std::size_t sourced = 0;
+  for (std::size_t i = 0; i < 0x20000u; ++i) {
+    if (!shadow.sourcesOf(Provenance::workRamAddress(i)).empty()) ++sourced;
+  }
+  ASSERT_GT(sourced, 0u) << "the run staged image bytes in work RAM";
+  ASSERT_GT(shadow.origins().interned(), 1u);
+  const Origin save = run.shadow.origins().save();  // the cartridge has none; its mark is interned all the same
+
+  Provenance into{run.board, run.rom.size(), 64};
+  Carries sink;
+  into.carries = &sink;
+  ASSERT_TRUE(Provenance::fromBytes(shadow.bytes(), into));
+  EXPECT_TRUE(into == shadow);
+  EXPECT_EQ(answersThatDiffer(into, shadow), 0u);
+  EXPECT_EQ(into.carries, &sink) << "the host's sink is not part of the shadow";
+
+  // The origin of one image byte, of one register and of the save answer the
+  // index each was interned at, and intern nothing.
+  const std::size_t interned = into.origins().interned();
+  std::size_t images = 0;
+  std::size_t registers = 0;
+  for (std::size_t i = 1; i < interned; ++i) {
+    const OriginSet& set = shadow.origins().of(static_cast<Origin>(i));
+    if (set.approximate || set.save) continue;
+    if (set.image.size() == 1 && set.image[0].first == set.image[0].last && set.registers.empty()) {
+      EXPECT_EQ(into.origins().image(set.image[0].first), i);
+      ++images;
+    } else if (set.image.empty() && set.registers.size() == 1) {
+      EXPECT_EQ(into.origins().hardwareRegister(set.registers[0]), i);
+      ++registers;
+    }
+  }
+  EXPECT_EQ(into.origins().save(), save);
+  EXPECT_EQ(into.origins().interned(), interned);
+  EXPECT_GT(images, 0u);
+  EXPECT_GT(registers, 0u);
+
+  // And the byte and the register after each answer what they answer in the
+  // shadow the bytes were taken from, interned there first.
+  std::size_t differ = 0;
+  for (std::size_t i = 1; i < interned; ++i) {
+    const OriginSet set = shadow.origins().of(static_cast<Origin>(i));
+    if (set.approximate || set.save) continue;
+    if (set.image.size() == 1 && set.image[0].first == set.image[0].last && set.registers.empty()) {
+      const std::size_t next = set.image[0].first + 1u;
+      if (run.shadow.origins().image(next) != into.origins().image(next)) ++differ;
+    } else if (set.image.empty() && set.registers.size() == 1) {
+      const std::uint32_t next = set.registers[0] + 1u;
+      if (run.shadow.origins().hardwareRegister(next) != into.origins().hardwareRegister(next)) ++differ;
+    }
+  }
+  EXPECT_EQ(differ, 0u);
+}
+
+TEST(Provenance, TheBytesAreTheSameForTheSameShadow) {
+  ShadowedRun run;
+  run.run();
+  ASSERT_EQ(run.step.diverged, 0u);
+  const std::vector<std::uint8_t> bytes = run.shadow.bytes();
+  EXPECT_EQ(run.shadow.bytes(), bytes);
+  Provenance restored{run.board, run.rom.size(), 64};
+  ASSERT_TRUE(Provenance::fromBytes(bytes, restored));
+  EXPECT_EQ(restored.bytes(), bytes) << "a shadow restored from bytes writes the same bytes";
+
+  // A union the restored shadow's memo does not hold, of an image byte and a
+  // set that already holds it: the set's own index, and the bytes unchanged.
+  std::optional<Origin> wider;
+  for (std::size_t i = 0; i < 0x20000u && !wider; ++i) {
+    const std::optional<Origin> origin = restored.originOf(Provenance::workRamAddress(i));
+    if (origin && restored.origins().of(*origin).imageBytes() > 1u) wider = origin;
+  }
+  ASSERT_TRUE(wider.has_value()) << "the run built a byte from two image bytes or more";
+  const std::size_t interned = restored.origins().interned();
+  const Origin one = restored.origins().image(restored.origins().of(*wider).image.front().first);
+  ASSERT_EQ(restored.origins().interned(), interned) << "the byte's own origin was already interned";
+  ASSERT_NE(one, *wider);
+  EXPECT_EQ(restored.origins().unite(one, *wider), *wider);
+  EXPECT_EQ(restored.bytes(), bytes) << "the union memo is not written";
+}
+
+TEST(Provenance, BytesOfAnotherImageOrCapOrCutShortAreRefusedAndChangeNothing) {
+  ShadowedRun run;
+  run.run();
+  ASSERT_EQ(run.step.diverged, 0u);
+  const std::vector<std::uint8_t> bytes = run.shadow.bytes();
+  const Provenance fresh{run.board, run.rom.size(), 64};
+  EXPECT_FALSE(fresh == run.shadow) << "a shadow at power-on is not the shadow of a run";
+
+  Provenance otherImage{run.board, run.rom.size() + 1u, 64};
+  const Provenance otherImageBefore = otherImage;
+  EXPECT_FALSE(Provenance::fromBytes(bytes, otherImage));
+  EXPECT_TRUE(otherImage == otherImageBefore);
+
+  Provenance otherCap{run.board, run.rom.size(), 63};
+  const Provenance otherCapBefore = otherCap;
+  EXPECT_FALSE(Provenance::fromBytes(bytes, otherCap));
+  EXPECT_TRUE(otherCap == otherCapBefore);
+
+  for (const std::size_t keep : {std::size_t{0}, std::size_t{7}, bytes.size() / 2u, bytes.size() - 1u}) {
+    Provenance into{run.board, run.rom.size(), 64};
+    EXPECT_FALSE(Provenance::fromBytes(std::span<const std::uint8_t>(bytes.data(), keep), into)) << keep;
+    EXPECT_TRUE(into == fresh) << keep;
+  }
+
+  std::vector<std::uint8_t> otherHead = bytes;
+  otherHead[0] = 'X';
+  Provenance into{run.board, run.rom.size(), 64};
+  EXPECT_FALSE(Provenance::fromBytes(otherHead, into));
+  EXPECT_TRUE(into == fresh);
+  std::vector<std::uint8_t> otherVersion = bytes;
+  otherVersion[8] = 2;  // the version follows the eight letters
+  EXPECT_FALSE(Provenance::fromBytes(otherVersion, into));
+  EXPECT_TRUE(into == fresh);
+  EXPECT_TRUE(Provenance::fromBytes(bytes, into)) << "the whole bytes read back";
 }
 
 }  // namespace snaggletooth::ir

@@ -5,14 +5,19 @@
 // them; the refusals; a buffer that reaches its bound, one that goes through
 // files, and a keyframe the kept work RAM differs from; a buffer that keeps
 // the host's records past its ceilings, ceilings changed in the middle, the
-// level the host sets for the buffer's RAM, and the classes the host's stop
-// moves the run's threads to.
+// level the host sets for the buffer's RAM, the classes the host's stop moves
+// the run's threads to, and the snapshots a run handed a plan keeps in files
+// under their ceiling and in RAM past it.
 
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <algorithm>
 #include <fstream>
+#include <functional>
+#include <optional>
+#include <set>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -24,6 +29,7 @@
 #include "gtest/gtest.h"
 #include "run_test_support.h"
 #include "rom/rom_buffered_run.h"
+#include "rom/rom_disasm.h"
 #include "rom/rom_observe.h"
 #include "rom/rom_observe_internal.h"
 #include "snaggletooth/snes/snes.h"
@@ -56,7 +62,8 @@ struct Hosted {
 
 BufferedRunOptions withThreads(unsigned threads) {
   return BufferedRunOptions{
-      .memoryBytes = 1'000'000'000, .diskBytes = 64'000'000'000, .threads = threads, .atLimit = AtLimit::Refuse,
+      .memoryBytes = 1'000'000'000, .diskBytes = 64'000'000'000, .snapshotBytes = 10'000'000'000,
+      .threads = threads, .atLimit = AtLimit::Refuse,
       .memoryLevelPercent = 100, .awaitPlan = false};
 }
 
@@ -196,6 +203,114 @@ bool anyNoteHolds(const std::vector<std::string>& notes, std::string_view text) 
     if (note.find(text) != std::string::npos) return true;
   }
   return false;
+}
+
+// The plan the toolkit makes over its own run of `cycles` under the examples'
+// script, the values not run.
+EnumerationPlan toolkitPlan(std::span<const std::uint8_t> rom, std::uint64_t cycles) {
+  std::vector<std::string> notes;
+  const RunObservation first = observeRun(rom, cycles, exampleScript(), notes);
+  CartridgeRequest request;
+  request.rom = rom;
+  request.captureSound = false;
+  request.observed = &first;
+  request.observedNotes = notes;
+  request.recordRun = false;
+  return disassembleCartridge(request).plan;
+}
+
+// Gives each port what the script holds at `frame`, and tells the run.
+void presentAndTell(Snes& machine, BufferedRun& run, const InputScript& input, std::uint32_t frame) {
+  for (const JoypadPort port : {JoypadPort::One, JoypadPort::Two}) {
+    const std::optional<Joypad> pad = input.padAt(port, frame);
+    machine.setJoypad(port, pad);
+    run.joypad(port, pad);
+  }
+}
+
+// A run handed a plan and its values: the values' answer and notes; the
+// progress once they ran; the size of each snapshot file then, in the order
+// of their numbers; and whether the snapshots' directory was gone once the run
+// was.
+struct ValuesPlayed {
+  RunObservation values;
+  std::vector<std::string> notes;
+  BufferedRun::Progress progress;
+  std::vector<std::uint64_t> fileSizes;
+  bool directoryGone = false;
+};
+
+// The host `observeRun` is, over a run built to wait for `plan` and handed it:
+// the machine stepped to the budget, each frame's pads presented after the
+// step that wrapped the beam and told to the run, and a keyframe there;
+// `beforeStep` is called before every step. Then the run is finished and its
+// values of `plan` run.
+ValuesPlayed valuesPlay(std::span<const std::uint8_t> rom, std::uint64_t cycles, const std::filesystem::path& dir,
+                        std::uint64_t snapshotBytes, const EnumerationPlan& plan,
+                        const std::function<void(BufferedRun&, const Snes&)>& beforeStep = {}) {
+  ValuesPlayed out;
+  {
+    Snes machine{SnesConfig{.rom = rom}};
+    BufferedRun run{machine, rom, dir,
+                    BufferedRunOptions{.memoryBytes = 1'000'000'000, .diskBytes = 64'000'000'000,
+                                       .snapshotBytes = snapshotBytes, .threads = 2, .atLimit = AtLimit::Refuse,
+                                       .memoryLevelPercent = 100, .awaitPlan = true}};
+    run.plan(plan);
+    const InputScript script = exampleScript();
+    std::uint32_t frame = 0;
+    presentAndTell(machine, run, script, frame);
+    std::uint64_t spent = 0;
+    while (spent < cycles) {
+      if (beforeStep) beforeStep(run, machine);
+      spent += machine.step();
+      if (run.frame() == frame) continue;
+      frame = run.frame();
+      presentAndTell(machine, run, script, frame);
+      run.keyframe();
+    }
+    std::vector<std::string> observed;
+    static_cast<void>(run.finish(observed));
+    out.values = run.enumerate(plan, out.notes, {});
+    out.progress = run.progress();
+    for (std::uint64_t n = 1;; ++n) {
+      const std::filesystem::path file = dir / "snapshots" / (std::to_string(n) + ".snagsnap");
+      std::error_code missing;
+      if (!std::filesystem::is_regular_file(file, missing)) break;
+      out.fileSizes.push_back(std::filesystem::file_size(file));
+    }
+  }
+  out.directoryGone = !std::filesystem::exists(dir / "snapshots");
+  return out;
+}
+
+// The outcomes, the five counts and the notes of two runs' values.
+void expectSameValues(const ValuesPlayed& a, const ValuesPlayed& b, const std::string& what) {
+  EXPECT_EQ(a.values.enumerated, b.values.enumerated) << what;
+  EXPECT_EQ(a.values.variantsPlanned, b.values.variantsPlanned) << what;
+  EXPECT_EQ(a.values.variantsRun, b.values.variantsRun) << what;
+  EXPECT_EQ(a.values.variantsReturned, b.values.variantsReturned) << what;
+  EXPECT_EQ(a.values.variantsConfined, b.values.variantsConfined) << what;
+  EXPECT_EQ(a.values.enumerationCycles, b.values.enumerationCycles) << what;
+  EXPECT_EQ(a.notes, b.notes) << what;
+}
+
+std::uint64_t sum(const std::vector<std::uint64_t>& sizes) {
+  std::uint64_t total = 0;
+  for (const std::uint64_t size : sizes) total += size;
+  return total;
+}
+
+constexpr std::uint64_t kValuesCycles = 12u * kFrame;
+
+// The `enumerating` example and the plan over its run, made once for every case
+// that reads them.
+const std::vector<std::uint8_t>& enumeratingRom() {
+  static const std::vector<std::uint8_t> rom = examples::enumeratingImage();
+  return rom;
+}
+const EnumerationPlan& enumeratingPlan() {
+  static const EnumerationPlan plan = toolkitPlan(enumeratingRom(), kValuesCycles);
+  return plan;
 }
 
 }  // namespace
@@ -469,8 +584,8 @@ TEST_F(RomBufferedRun, ABufferThatGoesThroughFilesPlaysEveryRecord) {
   std::vector<std::string> ownNotes;
   const RunObservation own = observeRun(rom, 12u * kFrame, script, ownNotes);
   const Hosted throughFiles = bufferedSteps(rom, 12u * kFrame, script, dir_,
-                                        BufferedRunOptions{.memoryBytes = 1'000'000, .diskBytes = 256'000'000, .threads = 1,
-                                                           .atLimit = AtLimit::Refuse, .memoryLevelPercent = 100, .awaitPlan = false});
+                                        BufferedRunOptions{.memoryBytes = 1'000'000, .diskBytes = 256'000'000, .snapshotBytes = 10'000'000'000,
+                                                           .threads = 1, .atLimit = AtLimit::Refuse, .memoryLevelPercent = 100, .awaitPlan = false});
   expectSameObservation(own, throughFiles.observation, "1 MB of RAM");
   EXPECT_EQ(throughFiles.notes, ownNotes);
   EXPECT_GT(throughFiles.progress.diskWritten, 0u) << "the run went through files";
@@ -487,8 +602,8 @@ TEST_F(RomBufferedRun, ABufferThatFillsLeavesTheObservationOfWhatCameBefore) {
   const RunObservation own = observeRun(rom, 12u * kFrame, script, ownNotes);
   Snes machine{SnesConfig{.rom = rom}};
   BufferedRun run{machine, rom, dir_,
-                  BufferedRunOptions{.memoryBytes = 1'000'000, .diskBytes = 3'000'000, .threads = 2,
-                                     .atLimit = AtLimit::Refuse, .memoryLevelPercent = 100, .awaitPlan = false}};
+                  BufferedRunOptions{.memoryBytes = 1'000'000, .diskBytes = 3'000'000, .snapshotBytes = 10'000'000'000,
+                                     .threads = 2, .atLimit = AtLimit::Refuse, .memoryLevelPercent = 100, .awaitPlan = false}};
   std::uint64_t spent = 0;
   std::uint32_t frame = 0;
   std::uint32_t wraps = 0;  // the beam's wraps, counted here
@@ -549,8 +664,8 @@ TEST_F(RomBufferedRun, AKeepingHostThatStopsAtTheCeilingsGetsTheWholeObservation
   for (const std::uint64_t memory : {3'000'000ull, 8'000'000ull}) {
     const std::string what = std::to_string(memory / 1'000'000u) + " MB and no files";
     const Kept kept = keepingSteps(rom, 12u * kFrame, script, dir_,
-                                   BufferedRunOptions{.memoryBytes = memory, .diskBytes = 0, .threads = 2,
-                                                      .atLimit = AtLimit::Keep, .memoryLevelPercent = 100, .awaitPlan = false},
+                                   BufferedRunOptions{.memoryBytes = memory, .diskBytes = 0, .snapshotBytes = 10'000'000'000,
+                                                      .threads = 2, .atLimit = AtLimit::Keep, .memoryLevelPercent = 100, .awaitPlan = false},
                                    KeepingHost{.stops = true, .limitsAt = 0, .larger = {}, .smaller = {}});
     EXPECT_GT(kept.stopsMade, 0u) << what;
     expectSameObservation(own, kept.hosted.observation, what);
@@ -565,8 +680,8 @@ TEST_F(RomBufferedRun, AKeepingHostThatNeverStopsKeepsEveryCallsRecords) {
   std::vector<std::string> ownNotes;
   const RunObservation own = observeRun(rom, 12u * kFrame, script, ownNotes);
   const Kept kept = keepingSteps(rom, 12u * kFrame, script, dir_,
-                                 BufferedRunOptions{.memoryBytes = 3'000'000, .diskBytes = 0, .threads = 2,
-                                                    .atLimit = AtLimit::Keep, .memoryLevelPercent = 100, .awaitPlan = false},
+                                 BufferedRunOptions{.memoryBytes = 3'000'000, .diskBytes = 0, .snapshotBytes = 10'000'000'000,
+                                                    .threads = 2, .atLimit = AtLimit::Keep, .memoryLevelPercent = 100, .awaitPlan = false},
                                  KeepingHost{.stops = false, .limitsAt = 0, .larger = {}, .smaller = {}});
   EXPECT_TRUE(kept.atLimitSeen) << "the ceilings were passed";
   expectSameObservation(own, kept.hosted.observation, "past the ceilings");
@@ -581,8 +696,8 @@ TEST_F(RomBufferedRun, CeilingsChangedInTheMiddleLoseNothing) {
   for (const bool stops : {false, true}) {
     const std::string what = stops ? "stopping" : "never stopping";
     const Kept kept = keepingSteps(rom, 12u * kFrame, script, dir_,
-                                   BufferedRunOptions{.memoryBytes = 8'000'000, .diskBytes = 0, .threads = 2,
-                                                      .atLimit = AtLimit::Keep, .memoryLevelPercent = 100, .awaitPlan = false},
+                                   BufferedRunOptions{.memoryBytes = 8'000'000, .diskBytes = 0, .snapshotBytes = 10'000'000'000,
+                                                      .threads = 2, .atLimit = AtLimit::Keep, .memoryLevelPercent = 100, .awaitPlan = false},
                                    KeepingHost{.stops = stops,
                                                .limitsAt = 4u * kFrame,
                                                .larger = {64'000'000, 64'000'000},
@@ -672,8 +787,8 @@ TEST_F(RomBufferedRun, AFailureKeepsWhatWasPlayedBeforeIt) {
   const std::vector<std::uint8_t> rom = examples::movingImage();
   Snes machine{SnesConfig{.rom = rom}};
   BufferedRun run{machine, rom, dir_,
-                  BufferedRunOptions{.memoryBytes = 0, .diskBytes = 256'000'000, .threads = 1,
-                                     .atLimit = AtLimit::Refuse, .memoryLevelPercent = 100, .awaitPlan = false}};
+                  BufferedRunOptions{.memoryBytes = 0, .diskBytes = 256'000'000, .snapshotBytes = 10'000'000'000,
+                                     .threads = 1, .atLimit = AtLimit::Refuse, .memoryLevelPercent = 100, .awaitPlan = false}};
   std::filesystem::remove_all(dir_ / "cpu");
   { std::ofstream(dir_ / "cpu") << "a file, not a directory"; }
   std::uint64_t spent = 0;
@@ -695,6 +810,131 @@ TEST_F(RomBufferedRun, AFailureKeepsWhatWasPlayedBeforeIt) {
   std::vector<std::string> ownNotes;
   const RunObservation own = observeRun(rom, spent, InputScript{}, ownNotes);
   EXPECT_LT(seen.instructions, own.instructions);
+}
+
+// ---- the snapshots in files -----------------------------------------------------
+
+// Every snapshot in a file under the run's directory, read back when the values
+// run, gives the values every snapshot in RAM gives; the files are there while
+// the run is and gone with it.
+TEST_F(RomBufferedRun, ASnapshotInAFileRunsTheValuesTheCopyInRamRuns) {
+  const ValuesPlayed inFiles = valuesPlay(enumeratingRom(), kValuesCycles, dir_ / "files", 1'000'000'000u,
+                                          enumeratingPlan());
+  const ValuesPlayed inRam = valuesPlay(enumeratingRom(), kValuesCycles, dir_ / "ram", 0u, enumeratingPlan());
+  ASSERT_GT(inFiles.progress.snapshotsTaken, 1u) << "the run entered more than one planned routine";
+  EXPECT_EQ(inFiles.progress.snapshotsRefused, 0u);
+  EXPECT_EQ(inFiles.progress.snapshotFiles, inFiles.progress.snapshotsTaken);
+  EXPECT_EQ(inFiles.progress.snapshotsInRam, 0u);
+  EXPECT_EQ(inFiles.progress.snapshotBytes, 1'000'000'000u);
+  EXPECT_EQ(inFiles.fileSizes.size(), inFiles.progress.snapshotFiles) << "one file a snapshot, numbered from 1";
+  EXPECT_EQ(inFiles.progress.snapshotFileBytes, sum(inFiles.fileSizes));
+  EXPECT_TRUE(inFiles.directoryGone);
+  EXPECT_EQ(inRam.progress.snapshotsTaken, inFiles.progress.snapshotsTaken);
+  EXPECT_EQ(inRam.progress.snapshotFiles, 0u);
+  EXPECT_EQ(inRam.progress.snapshotFileBytes, 0u);
+  EXPECT_EQ(inRam.progress.snapshotsInRam, inRam.progress.snapshotsTaken);
+  EXPECT_TRUE(inRam.fileSizes.empty());
+  EXPECT_TRUE(inRam.directoryGone);
+  ASSERT_FALSE(inRam.values.enumerated.empty());
+  EXPECT_GT(inRam.values.variantsRun, 0u);
+  expectSameValues(inFiles, inRam, "in files against in RAM");
+}
+
+// A ceiling with room for the first snapshot and not the second keeps the
+// first in a file and every one after it in RAM, and the values are the same.
+TEST_F(RomBufferedRun, ASnapshotPastTheCeilingStaysInRamAndIsCounted) {
+  const ValuesPlayed inFiles = valuesPlay(enumeratingRom(), kValuesCycles, dir_ / "files", 1'000'000'000u,
+                                          enumeratingPlan());
+  ASSERT_GE(inFiles.fileSizes.size(), 2u);
+  const std::uint64_t ceiling = inFiles.fileSizes[0] + inFiles.fileSizes[1] - 1u;
+  const ValuesPlayed past = valuesPlay(enumeratingRom(), kValuesCycles, dir_ / "past", ceiling, enumeratingPlan());
+  EXPECT_EQ(past.progress.snapshotFiles, 1u);
+  EXPECT_EQ(past.progress.snapshotsInRam, past.progress.snapshotsTaken - 1u);
+  EXPECT_EQ(past.progress.snapshotFileBytes, inFiles.fileSizes[0]);
+  EXPECT_LE(past.progress.snapshotFileBytes, ceiling);
+  EXPECT_EQ(past.fileSizes.size(), 1u);
+  EXPECT_TRUE(past.directoryGone);
+  expectSameValues(past, inFiles, "one in a file and the rest in RAM");
+}
+
+// The snapshots the run has taken once its threads have played every step the
+// host has made: asked when the CPU stands at the first instruction of a
+// routine of `plan` it has not stood at before, and nothing otherwise.
+std::optional<std::uint64_t> takenAtANewEntry(BufferedRun& run, const Snes& machine, const EnumerationPlan& plan,
+                                              std::set<Address>& seen) {
+  const Cpu65816State& cpu = machine.state().cpu;
+  const Address at = (static_cast<Address>(cpu.pbr) << 16) | cpu.pc;
+  const bool planned = std::any_of(plan.routines.begin(), plan.routines.end(),
+                                   [&](const PlannedRoutine& routine) { return routine.address == at; });
+  if (!planned || !seen.insert(at).second) return std::nullopt;
+  std::vector<std::string> ignored;
+  static_cast<void>(run.observation(ignored));
+  return run.progress().snapshotsTaken;
+}
+
+// A ceiling raised once the first snapshot is taken keeps that one in RAM and
+// the ones taken after it in files; a finished run takes no new ceiling.
+TEST_F(RomBufferedRun, ARaisedCeilingTakesTheSnapshotsTakenFromThen) {
+  std::set<Address> seen;
+  std::uint64_t takenAtRaise = 0;
+  const ValuesPlayed raised = valuesPlay(
+      enumeratingRom(), kValuesCycles, dir_ / "raised", 0u, enumeratingPlan(), [&](BufferedRun& run, const Snes& machine) {
+        if (takenAtRaise != 0u) return;
+        const std::optional<std::uint64_t> taken = takenAtANewEntry(run, machine, enumeratingPlan(), seen);
+        if (!taken || *taken == 0u) return;
+        takenAtRaise = *taken;
+        run.setSnapshotLimit(1'000'000'000u);
+      });
+  ASSERT_EQ(takenAtRaise, 1u) << "the ceiling is raised after the first snapshot and before the second";
+  ASSERT_GE(raised.progress.snapshotsTaken, 2u);
+  EXPECT_EQ(raised.progress.snapshotsInRam, 1u) << "the first, under the ceiling it was taken under";
+  EXPECT_EQ(raised.progress.snapshotFiles, raised.progress.snapshotsTaken - 1u);
+  EXPECT_EQ(raised.progress.snapshotBytes, 1'000'000'000u);
+  const ValuesPlayed inRam = valuesPlay(enumeratingRom(), kValuesCycles, dir_ / "ram", 0u, enumeratingPlan());
+  expectSameValues(raised, inRam, "a ceiling raised in the middle");
+
+  const std::vector<std::uint8_t> rom = examples::movingImage();
+  Snes machine{SnesConfig{.rom = rom}};
+  BufferedRun run{machine, rom, dir_ / "finished", withThreads(1)};
+  std::vector<std::string> notes;
+  static_cast<void>(run.finish(notes));
+  EXPECT_THROW(run.setSnapshotLimit(1u), std::logic_error);
+}
+
+// A snapshot whose file cannot be written is kept in RAM and counted there,
+// and the values are the same: the snapshots' directory is put aside once the
+// first snapshot is in its file, a file standing in its place, and put back
+// once the next has been taken.
+TEST_F(RomBufferedRun, ASnapshotFileThatDoesNotReadBackIsNotKept) {
+  const std::filesystem::path dir = dir_ / "broken";
+  const std::filesystem::path snapshots = dir / "snapshots";
+  const std::filesystem::path aside = dir_ / "aside";
+  std::set<Address> seen;
+  std::uint64_t takenAtBreak = 0;
+  bool restored = false;
+  const ValuesPlayed broken = valuesPlay(
+      enumeratingRom(), kValuesCycles, dir, 1'000'000'000u, enumeratingPlan(), [&](BufferedRun& run, const Snes& machine) {
+        if (restored) return;
+        const std::optional<std::uint64_t> taken = takenAtANewEntry(run, machine, enumeratingPlan(), seen);
+        if (!taken) return;
+        if (takenAtBreak == 0u && *taken != 0u) {
+          takenAtBreak = *taken;
+          std::filesystem::rename(snapshots, aside);
+          std::ofstream(snapshots) << "a file, not a directory";
+        } else if (takenAtBreak != 0u && *taken > takenAtBreak) {
+          restored = true;
+          std::filesystem::remove(snapshots);
+          std::filesystem::rename(aside, snapshots);
+        }
+      });
+  ASSERT_EQ(takenAtBreak, 1u);
+  ASSERT_TRUE(restored) << "a snapshot was taken while the directory was a file";
+  EXPECT_EQ(broken.progress.snapshotsInRam, 1u);
+  EXPECT_EQ(broken.progress.snapshotFiles, broken.progress.snapshotsTaken - 1u);
+  EXPECT_EQ(broken.fileSizes.size(), 1u) << "the second file was never written";
+  EXPECT_TRUE(broken.directoryGone);
+  const ValuesPlayed inRam = valuesPlay(enumeratingRom(), kValuesCycles, dir_ / "ram", 0u, enumeratingPlan());
+  expectSameValues(broken, inRam, "a file that could not be written");
 }
 
 }  // namespace snaggletooth::disasm

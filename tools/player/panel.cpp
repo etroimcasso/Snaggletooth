@@ -9,6 +9,7 @@
 #include <system_error>
 
 #include "imgui.h"
+#include "imgui_internal.h"
 
 namespace snaggletooth::player {
 
@@ -59,7 +60,7 @@ void closeOf(const LiveStatus& status, std::uint64_t closeMost, PanelModel& mode
   model.controls = false;
   model.parts.clear();
   model.notes.emplace_back("The application will exit when done.");
-  model.stepsDone = status.stepsDone;
+  model.stepNumber = status.stepNumber;
   model.stepsTotal = status.stepsTotal;
   const std::uint64_t held = status.buffer.held;
   // The last tree begins once the buffer is played, so a tree or a command
@@ -96,8 +97,19 @@ void closeOf(const LiveStatus& status, std::uint64_t closeMost, PanelModel& mode
   }
 }
 
+// The preparation's step in progress in the person's words, as the count
+// (`LiveStatus::stepNumber`) has it: 1 the earlier sessions read, 2 the trace,
+// 3 the proof. The ellipsis as its UTF-8 bytes, which every compiler keeps
+// whatever its source code page.
+[[nodiscard]] std::string preparationStage(const LiveStatus& status) {
+  if (status.work == Work::Records) return "Reading earlier sessions\xE2\x80\xA6";
+  if (status.stepNumber <= 2u) return "Tracing the program\xE2\x80\xA6";
+  return "Working out what every path reaches\xE2\x80\xA6";
+}
+
 // The disassembly's preparation as progress: how many of the earlier sessions'
-// records are read while they are, then the analysis, which has no known end.
+// records are read while they are, then the trace and the proof, which have no
+// known end; the stage names the step in progress.
 [[nodiscard]] PanelProgress progressOf(const LiveStatus& status) {
   PanelProgress progress;
   progress.heading = "Preparing Disassembly";
@@ -108,9 +120,8 @@ void closeOf(const LiveStatus& status, std::uint64_t closeMost, PanelModel& mode
   } else {
     progress.indeterminate = true;
   }
-  // The ellipsis as its UTF-8 bytes, which every compiler keeps whatever its source code page.
-  progress.stage = reading ? "Reading earlier sessions\xE2\x80\xA6" : "Analyzing earlier sessions\xE2\x80\xA6";
-  progress.stepsDone = status.stepsDone;
+  progress.stage = preparationStage(status);
+  progress.stepNumber = status.stepNumber;
   progress.stepsTotal = status.stepsTotal;
   return progress;
 }
@@ -138,7 +149,7 @@ void openingOf(const LiveStatus& status, PanelModel& model) {
   model.fill = progress.fill;
   model.meter = progress.meter;
   model.parts = progress.stage;
-  model.stepsDone = progress.stepsDone;
+  model.stepNumber = progress.stepNumber;
   model.stepsTotal = progress.stepsTotal;
 }
 
@@ -174,45 +185,103 @@ void line(const std::string& text, const ImVec4* color = nullptr) {
   if (color != nullptr) ImGui::PopStyleColor();
 }
 
+// The meter's fill as drawn, eased toward `target` over a frame `seconds`
+// long: most of the way in a third of a second, and at the target once within
+// a thousandth of it.
+[[nodiscard]] float glided(float shown, float target, float seconds) noexcept {
+  const float next = shown + (target - shown) * (1.0f - std::exp(-seconds / 0.1f));
+  return std::fabs(target - next) < 0.001f ? target : next;
+}
+
+// What the meter drew, for the panel's layout.
+struct MeterDrawn {
+  PanelRect track;
+  PanelRect fill;   // the fill, where there is one
+  PanelRect sweep;  // the highlight over the fill, where it shows
+};
+
 // The meter: a rounded track `width` wide, filled to `fill` in `accent`, with
 // the resume level a tick across it where `mark` is given; or, `moving`, a
 // stripe a third of the track that sweeps across it every 1.6 seconds of Dear
-// ImGui's clock.
-[[nodiscard]] PanelRect meter(float fill, std::optional<float> mark, bool moving, const ImVec4& accent, float width) {
+// ImGui's clock. A fill glides to each new value, the value drawn last kept in
+// the window's state, and a soft highlight sweeps across the filled part every
+// 1.6 seconds, the fill drawn whole beneath it.
+[[nodiscard]] MeterDrawn meter(float fill, std::optional<float> mark, bool moving, const ImVec4& accent, float width) {
   const float lineHeight = ImGui::GetTextLineHeight();
   const float thickness = lineHeight * 0.5f;
   const ImVec2 at = ImGui::GetCursorScreenPos();
   ImGui::Dummy(ImVec2(width, lineHeight));
-  const PanelRect rect = lastItem();
+  MeterDrawn drawn{.track = lastItem(), .fill = {}, .sweep = {}};
   ImDrawList* draw = ImGui::GetWindowDrawList();
   const float top = at.y + (lineHeight - thickness) / 2.0f;
   const float bottom = top + thickness;
   const float rounding = thickness / 2.0f;
   draw->AddRectFilled(ImVec2(at.x, top), ImVec2(at.x + width, bottom), ImGui::GetColorU32(ImGuiCol_FrameBg), rounding);
+  ImGuiStorage* const state = ImGui::GetStateStorage();
+  const ImGuiID shownKey = ImGui::GetID("meter-fill");
+  const float phase = static_cast<float>(std::fmod(ImGui::GetTime(), 1.6) / 1.6);
   if (moving) {
-    const float phase = static_cast<float>(std::fmod(ImGui::GetTime(), 1.6) / 1.6);
+    state->SetFloat(shownKey, -1.0f);
     const float stripe = width / 3.0f;
     const float left = at.x - stripe + (width + stripe) * phase;
     draw->PushClipRect(ImVec2(at.x, top), ImVec2(at.x + width, bottom), true);
     draw->AddRectFilled(ImVec2(left, top), ImVec2(left + stripe, bottom), ImGui::GetColorU32(accent), rounding);
     draw->PopClipRect();
-  } else if (fill > 0.0f) {
-    const float right = at.x + std::max(width * fill, thickness);
+  }
+  float shown = fill;
+  if (!moving) {
+    const float last = state->GetFloat(shownKey, -1.0f);
+    if (last >= 0.0f) shown = glided(last, fill, ImGui::GetIO().DeltaTime);
+    state->SetFloat(shownKey, shown);
+  }
+  if (!moving && shown > 0.0f) {
+    const float right = at.x + std::max(width * shown, thickness);
     draw->AddRectFilled(ImVec2(at.x, top), ImVec2(right, bottom), ImGui::GetColorU32(accent), rounding);
+    drawn.fill = PanelRect{.left = at.x, .top = top, .right = right, .bottom = bottom};
+    // The highlight: a band a sixth of the track, the fill's color at both
+    // edges and lighter in its middle, sweeping across the whole fill, its
+    // rounded ends included. Each half of the band is the part of the fill's
+    // outline over its span, as Dear ImGui's progress bar fills a range of a
+    // rounded frame (`RenderRectFilledInRangeH`), its vertices then shaded
+    // along the span from one color to the other.
+    const float band = std::max(width / 6.0f, thickness * 2.0f);
+    const float left = at.x - band + (right - at.x + band) * phase;
+    const float middle = left + band / 2.0f;
+    const ImRect outline(ImVec2(at.x, top), ImVec2(right, bottom));
+    const ImU32 own = ImGui::GetColorU32(accent);
+    const ImU32 light = ImGui::GetColorU32(ImLerp(accent, ImVec4(1.0f, 1.0f, 1.0f, 1.0f), 0.45f));
+    const auto half = [&](float from, float to, ImU32 fromColor, ImU32 toColor) {
+      const float x0 = std::max(from, at.x);
+      const float x1 = std::min(to, right);
+      if (x1 <= x0) return;
+      const int first = draw->VtxBuffer.Size;
+      ImGui::RenderRectFilledInRangeH(draw, outline, own, x0, x1, rounding);
+      ImGui::ShadeVertsLinearColorGradientKeepAlpha(draw, first, draw->VtxBuffer.Size, ImVec2(from, top),
+                                                    ImVec2(to, top), fromColor, toColor);
+    };
+    half(left, middle, own, light);
+    half(middle, left + band, light, own);
+    if (std::min(left + band, right) > std::max(left, at.x)) {
+      drawn.sweep = PanelRect{.left = std::max(left, at.x),
+                              .top = top,
+                              .right = std::min(left + band, right),
+                              .bottom = bottom};
+    }
   }
   if (mark) {
     const float x = at.x + width * *mark;
     draw->AddLine(ImVec2(x, at.y), ImVec2(x, at.y + lineHeight), ImGui::GetColorU32(ImGuiCol_Text),
                   std::max(2.0f, thickness / 4.0f));
   }
-  return rect;
+  return drawn;
 }
 
 // The step bar: one rounded track `width` wide, thinner than the meter, with a
 // slot a step inside it and the track showing in the margin between each two,
-// so every split shows: the first `done` slots filled in `accent`, the rest a
-// shade lighter than the track; then `<done>/<total>` beside it.
-PanelRect steps(std::size_t done, std::size_t total, const ImVec4& accent, float width, const std::string& count) {
+// so every split shows: the slots up to the step in progress, `number`, filled
+// in `accent`, the rest a shade lighter than the track; then
+// `<number>/<total>` beside it.
+PanelRect steps(std::size_t number, std::size_t total, const ImVec4& accent, float width, const std::string& count) {
   const float lineHeight = ImGui::GetTextLineHeight();
   const float thickness = lineHeight * 0.36f;
   const float inset = std::max(1.5f, thickness * 0.16f);
@@ -231,7 +300,7 @@ PanelRect steps(std::size_t done, std::size_t total, const ImVec4& accent, float
   const float rounding = (slotBottom - slotTop) / 2.0f;
   for (std::size_t i = 0; i < total; ++i) {
     const float left = at.x + inset + (slot + margin) * static_cast<float>(i);
-    const ImU32 color = i < done ? ImGui::GetColorU32(accent) : ImGui::GetColorU32(ImGuiCol_FrameBgActive);
+    const ImU32 color = i < number ? ImGui::GetColorU32(accent) : ImGui::GetColorU32(ImGuiCol_FrameBgActive);
     draw->AddRectFilled(ImVec2(left, slotTop), ImVec2(left + slot, slotBottom), color, rounding);
   }
   ImGui::SameLine(0.0f, ImGui::GetStyle().ItemSpacing.x * 2.0f);
@@ -239,9 +308,9 @@ PanelRect steps(std::size_t done, std::size_t total, const ImVec4& accent, float
   return rect;
 }
 
-// The step bar's count, `<done>/<total>`, or nothing without steps.
-[[nodiscard]] std::string stepsText(std::size_t done, std::size_t total) {
-  return total == 0u ? std::string() : std::to_string(done) + "/" + std::to_string(total);
+// The step bar's count, `<number>/<total>`, or nothing without steps.
+[[nodiscard]] std::string stepsText(std::size_t number, std::size_t total) {
+  return total == 0u ? std::string() : std::to_string(number) + "/" + std::to_string(total);
 }
 
 // One size field: its name, the field `width` wide and "GB" after it, on the
@@ -296,12 +365,14 @@ PanelModel panelOf(const LiveStatus& status, std::string_view chord, std::uint64
   model.pause = status.pause;
   model.memoryBytes = buffer.memoryBytes;
   model.diskBytes = buffer.diskBytes;
+  model.snapshotBytes = buffer.snapshotBytes;
   model.chord = std::string(chord);
   model.fill = share(buffer.held, status.ceiling);
   model.resumeAt = share(status.resumeLevel, status.ceiling);
   model.meter = sizeText(buffer.held) + " of " + sizeText(status.ceiling);
   model.parts = "RAM " + sizeText(buffer.memoryUsed) + " of " + sizeText(buffer.memoryBytes) + " · files " +
-                sizeText(buffer.diskUsed) + " of " + sizeText(buffer.diskBytes);
+                sizeText(buffer.diskUsed) + " of " + sizeText(buffer.diskBytes) + " · snapshots " +
+                sizeText(buffer.snapshotFileBytes) + " of " + sizeText(buffer.snapshotBytes);
 
   if (status.closing) {
     closeOf(status, closeMost, model);
@@ -427,6 +498,7 @@ PanelActions drawPanel(const PanelModel& model, PanelEdits& edits, PanelLayout* 
   if (!edits.seeded) {
     edits.memory = gigabytesText(model.memoryBytes);
     edits.disk = gigabytesText(model.diskBytes);
+    edits.snapshots = gigabytesText(model.snapshotBytes);
     edits.seeded = true;
   }
 
@@ -468,16 +540,20 @@ PanelActions drawPanel(const PanelModel& model, PanelEdits& edits, PanelLayout* 
   // The meter, its figure beside it, its parts and the rates under it. The meter
   // and the step bar end at one edge, their figures in one column as wide as
   // the wider of the two.
-  const std::string count = stepsText(model.stepsDone, model.stepsTotal);
+  const std::string count = stepsText(model.stepNumber, model.stepsTotal);
   const float figure = std::max(ImGui::CalcTextSize(model.meter.c_str()).x, ImGui::CalcTextSize(count.c_str()).x);
   const float track = std::max(ImGui::GetContentRegionAvail().x - figure - style.ItemSpacing.x * 2.0f, em * 4.0f);
-  const PanelRect bar = meter(model.fill, model.mark ? std::optional<float>(model.resumeAt) : std::nullopt,
-                              model.indeterminate, accent, track);
-  if (layout != nullptr) layout->bar = bar;
+  const MeterDrawn bar = meter(model.fill, model.mark ? std::optional<float>(model.resumeAt) : std::nullopt,
+                               model.indeterminate, accent, track);
+  if (layout != nullptr) {
+    layout->bar = bar.track;
+    layout->barFill = bar.fill;
+    layout->barSweep = bar.sweep;
+  }
   ImGui::SameLine(0.0f, style.ItemSpacing.x * 2.0f);
   ImGui::TextUnformatted(model.meter.c_str());
   if (model.stepsTotal != 0u) {
-    const PanelRect stepsRect = steps(model.stepsDone, model.stepsTotal, accent, track, count);
+    const PanelRect stepsRect = steps(model.stepNumber, model.stepsTotal, accent, track, count);
     if (layout != nullptr) layout->steps = stepsRect;
   }
   if (!model.parts.empty()) line(model.parts, &dim);
@@ -526,30 +602,37 @@ PanelActions drawPanel(const PanelModel& model, PanelEdits& edits, PanelLayout* 
         ImGui::EndTable();
       }
 
-      // The two ceilings on one line, Apply at its end.
+      // The three ceilings on one line, Apply at its end.
       ImGui::SeparatorText("Buffer ceilings");
       PanelRect memoryRect;
       PanelRect diskRect;
-      const std::optional<std::uint64_t> memory = sizeField("RAM", "##memory", edits.memory, em * 4.5f, memoryRect);
-      ImGui::SameLine(0.0f, em * 1.5f);
-      const std::optional<std::uint64_t> disk = sizeField("Files", "##disk", edits.disk, em * 4.5f, diskRect);
+      PanelRect snapshotsRect;
+      const std::optional<std::uint64_t> memory = sizeField("RAM", "##memory", edits.memory, em * 3.5f, memoryRect);
+      ImGui::SameLine(0.0f, em * 1.2f);
+      const std::optional<std::uint64_t> disk = sizeField("Files", "##disk", edits.disk, em * 3.5f, diskRect);
+      ImGui::SameLine(0.0f, em * 1.2f);
+      const std::optional<std::uint64_t> snapshots =
+          sizeField("Snapshots", "##snapshots", edits.snapshots, em * 3.5f, snapshotsRect);
       const float applyWidth = ImGui::CalcTextSize("Apply").x + style.FramePadding.x * 2.0f;
       ImGui::SameLine(0.0f, 0.0f);
       ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX() + style.ItemSpacing.x,
                                     ImGui::GetWindowContentRegionMax().x - applyWidth));
-      const bool ready = memory && disk && (*memory != model.memoryBytes || *disk != model.diskBytes);
+      const bool ready = memory && disk && snapshots &&
+                         (*memory != model.memoryBytes || *disk != model.diskBytes || *snapshots != model.snapshotBytes);
       ImGui::BeginDisabled(!ready);
       if (ImGui::Button("Apply") && ready) {
-        did.limits = PanelLimits{.memoryBytes = *memory, .diskBytes = *disk};
+        did.limits = PanelLimits{.memoryBytes = *memory, .diskBytes = *disk, .snapshotBytes = *snapshots};
       }
       ImGui::EndDisabled();
       if (layout != nullptr) {
         layout->memory = memoryRect;
         layout->disk = diskRect;
+        layout->snapshots = snapshotsRect;
         layout->apply = lastItem();
       }
       if (!memory) line("RAM: a size in GB, such as 1 or 0.5", &red);
       if (!disk) line("Files: a size in GB, such as 10 or 0.5", &red);
+      if (!snapshots) line("Snapshots: a size in GB, such as 10 or 0.5", &red);
     }
 
     // Resume, on the right, with the pause chord before it.
@@ -592,17 +675,23 @@ PanelActions drawPanel(const PanelModel& model, PanelEdits& edits, PanelLayout* 
       ImGui::PushFont(nullptr, style.FontSizeBase * 1.3f);
       line(progress.heading, &violet);
       ImGui::PopFont();
-      const std::string progressCount = stepsText(progress.stepsDone, progress.stepsTotal);
+      const std::string progressCount = stepsText(progress.stepNumber, progress.stepsTotal);
       const float progressFigure =
           std::max(ImGui::CalcTextSize(progress.meter.c_str()).x, ImGui::CalcTextSize(progressCount.c_str()).x);
       const float progressTrack =
           std::max(ImGui::GetContentRegionAvail().x - progressFigure - style.ItemSpacing.x * 2.0f, em * 4.0f);
-      const PanelRect progressBar = meter(progress.fill, std::nullopt, progress.indeterminate, violet, progressTrack);
-      if (layout != nullptr) layout->preparingBar = progressBar;
+      const MeterDrawn progressBar =
+          meter(progress.fill, std::nullopt, progress.indeterminate, violet, progressTrack);
+      if (layout != nullptr) {
+        layout->preparingBar = progressBar.track;
+        layout->preparingFill = progressBar.fill;
+        layout->preparingSweep = progressBar.sweep;
+      }
       ImGui::SameLine(0.0f, style.ItemSpacing.x * 2.0f);
       ImGui::TextUnformatted(progress.meter.c_str());
       if (progress.stepsTotal != 0u) {
-        const PanelRect stepsRect = steps(progress.stepsDone, progress.stepsTotal, violet, progressTrack, progressCount);
+        const PanelRect stepsRect =
+            steps(progress.stepNumber, progress.stepsTotal, violet, progressTrack, progressCount);
         if (layout != nullptr) layout->preparingSteps = stepsRect;
       }
       line(progress.stage, &dim);

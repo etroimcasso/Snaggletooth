@@ -100,7 +100,7 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p "$GITHUB_WORKSPACE/ci-output"
-          ctest --test-dir "$GITHUB_WORKSPACE/build" --output-on-failure \
+          ctest --test-dir "$GITHUB_WORKSPACE/build" --output-on-failure --parallel "$(( $(nproc) / 2 ))" \
             2>&1 | tee "$GITHUB_WORKSPACE/ci-output/linux-x64-results.txt"
 
       - name: ccache stats
@@ -114,9 +114,13 @@ jobs:
           path: ci-output/
 
   # ── Windows x64 (WINDOWS-BVDA56O) ────────────────────────────────────────────
+  # This runner shares its machine with the Linux x64 runner, so it is chained
+  # with needs: to run after that job, and its tests run four at a time.
   windows-x64:
     name: Windows x64 (WINDOWS-BVDA56O)
     runs-on: [self-hosted, X64, Windows, windows_x64]
+    needs: linux-x64
+    if: ${{ always() }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -190,7 +194,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path "$env:GITHUB_WORKSPACE\ci-output" | Out-Null
           $results = "$env:GITHUB_WORKSPACE\ci-output\windows-x64-results.txt"
-          cmd /c "ctest --test-dir C:\snaggletooth-ci-build -C Release --output-on-failure 2>&1" |
+          cmd /c "ctest --test-dir C:\snaggletooth-ci-build -C Release --output-on-failure --parallel 4 2>&1" |
             Tee-Object -FilePath $results
           # Tee-Object does not update $LASTEXITCODE; propagate the ctest exit code
           # explicitly so a test failure fails the step instead of reporting green.

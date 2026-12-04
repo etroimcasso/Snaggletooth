@@ -243,7 +243,7 @@ struct LiveDisassembly::Impl {
   // many of them are finished; a step the list did not foresee joins it as it begins.
   mutable std::vector<std::string> closeSteps;
   mutable std::size_t closeDone = 0;
-  mutable std::size_t preparedDone = 0;  // the preparation's steps finished, which only rise
+  mutable std::size_t preparedStep = 0;  // the preparation's step in progress, from 1, which only rises
   // The close's own work has begun: until then a tree or a command running is
   // one from the middle of the session, and the close is playing the buffer.
   bool lastTreeBegun = false;
@@ -281,6 +281,7 @@ struct LiveDisassembly::Impl {
     run = std::make_unique<disasm::BufferedRun>(machine, rom, buffer,
                                                 disasm::BufferedRunOptions{.memoryBytes = options.memoryBytes,
                                                                            .diskBytes = options.diskBytes,
+                                                                           .snapshotBytes = options.snapshotBytes,
                                                                            .threads = options.threads,
                                                                            .atLimit = disasm::AtLimit::Keep,
                                                                            .memoryLevelPercent = options.pause.resumePercent,
@@ -669,7 +670,7 @@ struct LiveDisassembly::Impl {
     wake.notify_all();
   }
 
-  // The records under the tree's `runs/`, read into the session's request
+  // The records under the tree's `runs/`, folded into the session's request
   // before the first tree, each said as it is decompressed. A record that does
   // not read is the session's error, said, and no tree is made.
   void readRecords() {
@@ -677,7 +678,7 @@ struct LiveDisassembly::Impl {
     setWork(Work::Records);
     const std::uint64_t began = steadyNanos();
     std::string error;
-    std::optional<std::vector<disasm::RunRecord>> readBack =
+    std::optional<disasm::FoldedRecords> readBack =
         disasm::readRecords(directory, rom, error, [this](const disasm::Progress& progress) {
           if (progress.stage.rfind("decompressing ", 0) == 0u) {
             std::lock_guard lock(mutex);
@@ -692,9 +693,9 @@ struct LiveDisassembly::Impl {
       sessionError = error;
       sessionRequest.reset();
       always(error);
-    } else if (!readBack->empty()) {
-      const std::size_t count = readBack->size();
-      sessionRequest->records = std::make_shared<const std::vector<disasm::RunRecord>>(std::move(*readBack));
+    } else if (!readBack->heads.empty()) {
+      const std::size_t count = readBack->heads.size();
+      sessionRequest->records = std::make_shared<const disasm::FoldedRecords>(std::move(*readBack));
       say("read " + std::to_string(count) + (count == 1u ? " run record" : " run records") + " in " +
           durationText(static_cast<double>(steadyNanos() - began) / static_cast<double>(kNanosPerSecond)));
     }
@@ -733,7 +734,7 @@ struct LiveDisassembly::Impl {
   // made hands one too, its error said.
   void makePlan() {
     disasm::EnumerationPlan plan;
-    if (sessionRequest && sessionRequest->records && !sessionRequest->records->empty()) {
+    if (sessionRequest && sessionRequest->records && !sessionRequest->records->heads.empty()) {
       setWork(Work::Plan);
       try {
         disasm::CartridgeRequest request = *sessionRequest;
@@ -812,24 +813,23 @@ struct LiveDisassembly::Impl {
     wake.notify_all();
   }
 
-  // The preparation's three steps — the earlier sessions read, then the plan's
-  // trace and its proof — and the close's, into `s`, under `mutex`.
+  // The step in progress, from 1, of the preparation's three — the earlier
+  // sessions read, then the plan's trace, then its proof and what follows it
+  // to the lift — or of the close's, into `s`, under `mutex`.
   void countSteps(LiveStatus& s) const {
     const bool closingNow = closing.load(std::memory_order_acquire);
     if (!closingNow) {
       const bool preparing = s.work == Work::Records || s.work == Work::Plan ||
                              stopped.load(std::memory_order_acquire) == Stopped::Opening;
       if (!preparing) return;
-      std::size_t done = 3;
+      std::size_t number = 3;
       if (s.work == Work::Records) {
-        done = 0;
+        number = 1;
       } else if (s.work == Work::Plan && (s.step.empty() || s.step == "tracing")) {
-        done = 1;
-      } else if (s.work == Work::Plan && s.step == "proving what every path reaches") {
-        done = 2;
+        number = 2;
       }
-      preparedDone = std::max(preparedDone, done);
-      s.stepsDone = preparedDone;
+      preparedStep = std::max(preparedStep, number);
+      s.stepNumber = preparedStep;
       s.stepsTotal = 3;
       return;
     }
@@ -882,7 +882,7 @@ struct LiveDisassembly::Impl {
     }
     if (now && *now > closeDone) closeDone = *now;
     if (closedFlag.load(std::memory_order_acquire)) closeDone = closeSteps.size();
-    s.stepsDone = closeDone;
+    s.stepNumber = std::min(closeDone + 1u, closeSteps.size());
     s.stepsTotal = closeSteps.size();
   }
 
@@ -1027,6 +1027,7 @@ std::string LiveTitle::text(std::string_view lead, const LiveStatus& status, std
   if (!begun_ || nanos - sizesAt_ >= kRefreshNanos) {
     ram_ = "RAM " + sizeText(status.buffer.memoryUsed) + " of " + sizeText(status.buffer.memoryBytes);
     files_ = "files " + sizeText(status.buffer.diskUsed) + " of " + sizeText(status.buffer.diskBytes);
+    snapshots_ = "snapshots " + sizeText(status.buffer.snapshotFileBytes) + " of " + sizeText(status.buffer.snapshotBytes);
     sizesAt_ = nanos;
   }
 
@@ -1050,7 +1051,7 @@ std::string LiveTitle::text(std::string_view lead, const LiveStatus& status, std
     lead = closeLead;
   }
 
-  std::array<std::string_view, 4> parts;
+  std::array<std::string_view, 5> parts;
   std::size_t count = 0;
   if (!lead.empty()) parts[count++] = lead;
   // The records being read beside the game, and the plan made after them,
@@ -1061,6 +1062,7 @@ std::string LiveTitle::text(std::string_view lead, const LiveStatus& status, std
   if (!status.closing && status.work == Work::Plan) parts[count++] = planning;
   parts[count++] = ram_;
   parts[count++] = files_;
+  parts[count++] = snapshots_;
   // How many parts the page beginning at `from` holds: that one, and each one
   // after it the room still takes.
   const auto pageFrom = [&](std::size_t from) {
@@ -1146,8 +1148,9 @@ void LiveDisassembly::setPauseSettings(PauseSettings settings) {
   if (!impl_->closing.load(std::memory_order_acquire)) impl_->run->setMemoryLevel(settings.resumePercent);
 }
 
-void LiveDisassembly::setLimits(std::uint64_t memoryBytes, std::uint64_t diskBytes) {
+void LiveDisassembly::setLimits(std::uint64_t memoryBytes, std::uint64_t diskBytes, std::uint64_t snapshotBytes) {
   impl_->run->setLimits(memoryBytes, diskBytes);
+  impl_->run->setSnapshotLimit(snapshotBytes);
 }
 
 LiveStatus LiveDisassembly::status() const {
@@ -1207,6 +1210,13 @@ std::string sessionText(const LiveStatus& status) {
   std::string text = "the buffer held at most " + sizeText(status.mostHeld) + " against " +
                      sizeText(status.buffer.memoryBytes) + " of RAM and " + sizeText(status.buffer.diskBytes) +
                      " of files; " + sizeText(status.buffer.diskWritten) + " went through its files; ";
+  if (status.buffer.snapshotsTaken != 0u) {
+    text += std::to_string(status.buffer.snapshotsTaken) +
+            (status.buffer.snapshotsTaken == 1u ? " snapshot, " : " snapshots, ") +
+            sizeText(status.buffer.snapshotFileBytes) + " in files against " + sizeText(status.buffer.snapshotBytes);
+    if (status.buffer.snapshotsInRam != 0u) text += ", " + std::to_string(status.buffer.snapshotsInRam) + " kept in RAM";
+    text += "; ";
+  }
   if (status.stops == 0u) return text + "the game never stopped";
   text += status.stops == 1u ? "the game stopped once" : "the game stopped " + std::to_string(status.stops) + " times";
   return text + " for " + durationText(static_cast<double>(status.stoppedNanos) / static_cast<double>(kNanosPerSecond));

@@ -15,7 +15,7 @@
 //   const player::PanelActions did = player::drawPanel(model, edits);
 //   if (did.toggle) live.togglePause();
 //   if (did.pause) live.setPauseSettings(*did.pause);
-//   if (did.limits) live.setLimits(did.limits->memoryBytes, did.limits->diskBytes);
+//   if (did.limits) live.setLimits(did.limits->memoryBytes, did.limits->diskBytes, did.limits->snapshotBytes);
 //
 // The panel is up while the game is stopped and while the disassembly closes.
 // From the top: the heading, in the color of the kind of stop; under it when the
@@ -23,14 +23,14 @@
 // mark at the resume level, its figure beside it and its parts under it; a line
 // for each rate the status has; then the controls, in two sections — `Resume at`
 // (a slider, 0 to 100 percent) and `Stay stopped until I resume`
-// (`PauseSettings::hold`) under "When the buffer is full", and the RAM and files
-// ceilings in GB with `Apply` under "Buffer ceilings" — and last, on the right,
+// (`PauseSettings::hold`) under "When the buffer is full", and the RAM, files and
+// snapshots ceilings in GB with `Apply` under "Buffer ceilings" — and last, on the right,
 // `Resume` with the pause chord beside it. For a stop at the ceilings:
 //
 //   Stopped: the buffer is at its ceilings
 //   The game resumes at 5.5 GB, in about 1 s.
 //   [meter]  6.0 GB of 11.0 GB
-//   RAM 1.0 GB of 1.0 GB · files 5.0 GB of 10.0 GB
+//   RAM 1.0 GB of 1.0 GB · files 5.0 GB of 10.0 GB · snapshots 1.2 GB of 10.0 GB
 //   Draining at 610 MB a second; empty in about 10 s.
 //   The last stretch of play filled it at 120 MB a second: from 5.5 GB the game plays about 46 s before it stops again.
 //
@@ -49,14 +49,23 @@
 //   Snaggletooth reads the sessions you've already played, so the disassembly can
 //   build on them as you play. The game starts automatically when it's ready.
 //   [meter]  3 of 14
-//   Reading earlier sessions…                   (then: Analyzing earlier sessions…)
+//   [step bar]  1/3
+//   Reading earlier sessions…
 //   If you play now, everything you play is saved to the buffer until preparation
 //   finishes. If the buffer fills, the game pauses until the disassembly catches up.
 //                                                          [Cmd+P] [Run in Background]
 //
-// While the sessions are read the meter fills with them; while they are
-// analyzed, which has no known end, it is a stripe that moves. `Run in
+// The step bar counts the step in progress: 1/3 while the sessions are read,
+// 2/3 while the program is traced (`Tracing the program…`), 3/3 while what
+// every path reaches is worked out (`Working out what every path reaches…`).
+// While the sessions are read the meter fills with them; through the other
+// two, which have no known end, it is a stripe that moves. `Run in
 // Background` plays on.
+//
+// Every meter moves while it is filled — the loading sheet's, the close's and
+// a stop's: the fill glides to each new value, most of the way in a third of a
+// second, and a soft highlight sweeps across the filled part every 1.6 seconds
+// with the fill drawn whole beneath it.
 //
 // A stop while the disassembly is still preparing — the person's, or at the
 // ceilings, after `Run in Background` — is the stop's own panel with its one
@@ -100,16 +109,18 @@ enum class PanelKind : std::uint8_t {
   Closing,         // the disassembly is finishing
 };
 
-// The disassembly's preparation — the earlier sessions read, then analyzed —
-// as progress alone: a title, a meter with its figure beside it, and the stage
-// under it.
+// The disassembly's preparation — the earlier sessions read, the program
+// traced, what every path reaches worked out — as progress alone: a title, a
+// meter with its figure beside it, the step bar and the stage under it.
 struct PanelProgress {
   std::string heading;  // "Preparing Disassembly"
   std::string meter;    // beside the meter: "3 of 14", or empty
-  std::string stage;    // under it: "Reading earlier sessions…", "Analyzing earlier sessions…"
+  // under it, the step in progress: "Reading earlier sessions…", "Tracing the
+  // program…", "Working out what every path reaches…"
+  std::string stage;
   float fill = 0.0f;    // the sessions read over those there are, 0 to 1
-  bool indeterminate = false;  // the meter moves with no fill: the analysis has no known end
-  std::size_t stepsDone = 0;   // the step bar under the meter: the steps finished
+  bool indeterminate = false;  // the meter moves with no fill: the trace and the proof have no known end
+  std::size_t stepNumber = 0;  // the step bar under the meter: the step in progress, from 1
   std::size_t stepsTotal = 0;  // of those there are
 };
 
@@ -125,9 +136,10 @@ struct PanelModel {
   bool mark = true;                // false while closing: the meter has no resume level
   bool indeterminate = false;      // the meter moves with no fill: a stage of the close with no known end
   // The step bar under the meter: one track with a slot a step inside it and a
-  // margin between each two, the finished slots filled, and `<done>/<total>`
-  // beside it; the opening's or the close's steps; no bar at 0.
-  std::size_t stepsDone = 0;
+  // margin between each two, the slots up to the step in progress filled, and
+  // `<number>/<total>` beside it; the opening's or the close's steps, counted
+  // from 1; no bar at 0.
+  std::size_t stepNumber = 0;
   std::size_t stepsTotal = 0;
   bool controls = true;            // false while closing: nothing is left to choose
   bool settings = true;            // the pause's two sections; false at the opening, which offers its button alone
@@ -139,7 +151,8 @@ struct PanelModel {
   PauseSettings pause;
   std::uint64_t memoryBytes = 0;
   std::uint64_t diskBytes = 0;
-  std::string chord;               // the pause chord as the person presses it; empty: none is bound
+  std::uint64_t snapshotBytes = 0;
+  std::string chord;              // the pause chord as the person presses it; empty: none is bound
 };
 
 // The panel for `status`. `closeMost` is the most the buffer has held since the
@@ -159,6 +172,7 @@ struct PanelModel {
 struct PanelLimits {
   std::uint64_t memoryBytes = 0;
   std::uint64_t diskBytes = 0;
+  std::uint64_t snapshotBytes = 0;
 };
 
 // What the person did in one drawing of the panel.
@@ -168,11 +182,12 @@ struct PanelActions {
   std::optional<PanelLimits> limits;   // new ceilings applied
 };
 
-// The text the person is typing into the two size fields, kept by the caller
+// The text the person is typing into the three size fields, kept by the caller
 // between drawings.
 struct PanelEdits {
   std::string memory;   // GB, as `parseGigabytes` reads it
   std::string disk;
+  std::string snapshots;
   bool seeded = false;  // false: the fields take the model's ceilings at the next drawing
   float preparingHeight = 0.0f;  // the progress window's height at the last drawing, which the group is centered by
 };
@@ -191,13 +206,18 @@ struct PanelRect {
 struct PanelLayout {
   PanelRect window;  // the panel's own window
   PanelRect bar;
-  PanelRect preparingBar;  // the progress window's meter, where it is drawn
+  PanelRect barFill;         // the meter's fill as drawn, where it has one
+  PanelRect barSweep;        // the highlight sweeping over that fill, where it shows
+  PanelRect preparingBar;    // the progress window's meter, where it is drawn
+  PanelRect preparingFill;   // its fill as drawn
+  PanelRect preparingSweep;  // the highlight over it
   PanelRect steps;           // the step bar, where it is drawn
   PanelRect preparingSteps;  // the progress window's step bar
   PanelRect resumeAt;
   PanelRect hold;
   PanelRect memory;
   PanelRect disk;
+  PanelRect snapshots;
   PanelRect apply;
   PanelRect resume;
 };
@@ -217,9 +237,10 @@ bool usePlatformFont();
 // Draws the panel inside the Dear ImGui frame the caller began — the picture
 // dimmed, the sheet centered over it — and answers what the person did. The
 // sheet is not movable, not resizable, and has no title bar or close box. A
-// size field that `parseGigabytes` does not read says `A size in GB, such as 1
-// or 0.5` under it; `Apply` answers `limits` only when both fields read and one
-// differs from the model's ceiling, and is dimmed otherwise. `Resume` is dimmed
+// size field that `parseGigabytes` does not read has a red line under the
+// ceilings naming it, such as `RAM: a size in GB, such as 1 or 0.5`; `Apply`
+// answers `limits` only when the three fields read and one differs from the
+// model's ceiling, and is dimmed otherwise. `Resume` is dimmed
 // unless `canResume`. `layout`, where given, is filled with each control's
 // rectangle.
 [[nodiscard]] PanelActions drawPanel(const PanelModel& model, PanelEdits& edits, PanelLayout* layout = nullptr);

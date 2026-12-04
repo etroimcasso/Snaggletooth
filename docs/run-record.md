@@ -260,26 +260,32 @@ std::string error;
 if (!writeRecord(RunRecord{.observation = seen, .notes = notes, .enumerationNotes = {}}, rom, tree, error)) {
   // `error` names the file that could not be written.
 }
-const std::optional<std::vector<RunRecord>> records = readRecords(tree, rom, error);
+const std::optional<FoldedRecords> records = readRecords(tree, rom, error);
 if (!records) {
   // `error` is the record's path, ": " and the line that did not read, or the image it was written for.
 }
-const RunRecord all = foldRecords(*records);  // every run the tree holds, as one
+const RunRecord& all = records->folded;  // every run the tree holds, as one
 ```
 
-- `RunRecord` — `observation`, a `RunObservation`; `notes`, the run's notes in the order made; and `enumerationNotes`, the notes of the toolkit's runs of the routines in the order made. Two records compare equal field for field.
+- `RunRecord` — `observation`, a `RunObservation`; `notes`, the run's notes in the order made; and `enumerationNotes`, the notes of the toolkit's runs of the routines in the order made. Two records compare equal field for field, their contents' byte origins run for run through the tables they name.
 - `renderRecord(record, rom)` — the record's text, its head naming `rom`.
 - `renderRecord(record, imageBytes, checksum)` — the same text for an image known by its size and the checksum its header names, `std::nullopt` for an image with no header, as a disassembly holds them (`CartridgeDisassembly::imageBytes`, `header.checksum`).
 - `parseRecord(text, error)` — the record a text holds, or nothing with `error` set to `line <n>: ` and what the line was expected to be. A register's name and class are those of its address, and a destination's and a landing's names are empty, as a run reports them. Reading what `renderRecord` wrote gives the record back, and rendering that gives the same text.
 - `recordMismatch(text, rom)` — why the record cannot be read over `rom`, its size or its checksum, or an empty string when it can.
-- `joinObservation(into, from)` — `from` joined into `into` in place, by the rules of §4, every list standing afterward in the order the observation states for it.
-- `readRecords(directory, rom, error, progress)` — the records under `<directory>/runs/`, in the order of their numbers, each file decompressed; none for a tree with no `runs/`; nothing, with `error` the file's path, `": "` and what is wrong, for one that is not a whole zstd file, does not read or was written for another image. `progress`, a `ProgressSink` from `rom/progress.h`, is told `decompressing runs/<name> (<size>)` as each file begins, the size in decimal MB to a tenth or whole kB under a megabyte.
+- `joinObservation(into, from)` — `from` joined into `into` in place, by the rules of §4, every list standing afterward in the order the observation states for it, each content taken from `from` written over `into`'s table of origin sets.
+- `sameRun(a, b)` — whether two observations agree in everything but their `enumerated` outcomes and the enumeration's counts: two records of one run.
+- `RunCounts` and `countsOf(observation)` — the nine counts of a run that `sameRun` compares, as the record's `counts` line carries them: `instructions`, `interrupts`, `nodes`, `divergences`, `spc700Instructions`, `spc700Nodes`, `spc700Divergences`, `originSets` and `originCap`. Two records whose counts differ are two runs. Two counts compare equal field for field.
+- `RecordHead` — one record of a tree as the fold keeps it: `file`, its path; `counts`, its `RunCounts`; and `distinct`, true for a run no earlier record holds, which a later record of the same counts is compared against.
+- `FoldedRecords` — the records a tree holds, folded into one as they are read: `folded`, a `RunRecord` that is `foldRecords` over them, and `heads`, one `RecordHead` a record in the order of their numbers.
+- `readRecord(file, rom, error)` — one record, read from its file; nothing, with `error` the file's path, `": "` and what is wrong, when the file cannot be read, is not a whole zstd file, does not parse or was written for another image.
+- `readRecords(directory, rom, error, progress)` — the records under `<directory>/runs/` as a `FoldedRecords`: every file there named `<digits>.snagrun.zst`, in the order of their numbers, each decompressed, parsed, joined into the fold and let go. A record whose counts equal a distinct earlier record's is compared with it whole, that record read again, and joins as `foldRecords` joins a repeat, so the fold is `foldRecords` over the same records. None for a tree with no `runs/`; nothing, with `error` the file's path, `": "` and what is wrong, for one that is not a whole zstd file, does not read or was written for another image. `progress`, a `ProgressSink` from `rom/progress.h`, is told `decompressing runs/<name> (<size>)` as each file begins, the size in decimal MB to a tenth or whole kB under a megabyte, and `comparing runs/<name>` as an earlier record is read again.
 - `checkRecords(directory, rom, error)` — how many records the tree holds, each file decompressed only as far as its first two lines; nothing, with `error` set as `readRecords` sets it, for one that is not a zstd file, does not begin `snagrun 1` or was written for another image. A fraction of a second where reading the records takes seconds; what a record's body holds it does not look at.
-- `foldRecords(records)` — every record joined into one, two records of one run counted once.
+- `foldRecords(records)` — every record joined into one, two records of one run counted once; the fold `readRecords` answers over the same records.
+- `observationOver(records)` — an observation to make a tree from over the fold: every list the fold's, its contents shared with the fold, and a table of origin sets standing on the fold's, holding only the sets a run joined after adds.
 - `writeRecord(record, rom, directory, error)` — the record written as the next file under `<directory>/runs/`, compressed with zstd (§3), the directory made where there is none; true without writing when a file there holds the same text; false, with `error` set, when the file cannot be written.
 - `writeRecord(record, imageBytes, checksum, directory, error)` — the same, for an image known by its size and checksum; `writeProject` writes a disassembly's record this way.
 
-The disassembler's part is in `rom/rom_disasm.h`: `treeRequest` reads a tree's records into `CartridgeRequest::records`, or with `TreeRecords::Checked` only checks them, `disassembleCartridge` makes the tree from them and its own run and holds its own run as `CartridgeDisassembly::record`, and `writeProject` writes that record under `runs/`.
+The disassembler's part is in `rom/rom_disasm.h`: `treeRequest` reads a tree's records, folded as they are read, into `CartridgeRequest::records`, or with `TreeRecords::Checked` only checks them; `disassembleCartridge` makes the tree from an observation over the fold (`observationOver`) with its own run joined, the run compared whole against each distinct record whose counts equal its own, and holds its own run as `CartridgeDisassembly::record`; `writeProject` writes that record under `runs/`. A record that does not read again when the run is compared with it makes `disassembleCartridge` throw `std::runtime_error` with the record's path, `": "` and what is wrong.
 
 Joining a record to itself with `joinObservation` doubles its counts: it is two runs to the join. `foldRecords` is the call that knows two records of one run.
 

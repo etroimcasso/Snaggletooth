@@ -321,6 +321,9 @@ struct CartridgeDisassembly {
   // buffer the CPU carried out, as the buffer's source.
   std::vector<StagedRange> staged;
   std::vector<StreamedRange> streamed;
+  // The table the staged contents' byte origins name their sets in; see
+  // `rom/rom_byte_origins.h`.
+  OriginTable origins;
   // The outcomes of the values the toolkit ran each planned routine for and
   // kept — see `rom/rom_enumerate.h` and `rom/rom_observe.h` — those this
   // disassembly ran — its second run's, or the host's through
@@ -395,7 +398,7 @@ struct CartridgeRequest {
   // should not pay it. `snes_disasm` asks for it unless told `--no-run`.
   bool observeRun = false;
   std::uint64_t runMasterCycles = 60u * 21'477'272u;
-  // A run a host made (`ObservedRun`), in place of one the disassembly makes:
+  // A run a host made (`ObservedRun`), which the disassembly takes as its own:
   // set, the cartridge is not booted for a run, `observeRun`,
   // `runMasterCycles` and `input` are not read, and `observedNotes` join the
   // notes where the run's own notes would. The tree is the one the disassembly
@@ -414,11 +417,16 @@ struct CartridgeRequest {
   std::function<RunObservation(const EnumerationPlan& plan, std::vector<std::string>& notes,
                                const ProgressSink& progress)>
       enumerate;
-  // The records the tree holds (`rom/rom_record.h`), which `treeRequest` reads:
-  // the disassembly is made from them and its own run together, so the tree
-  // holds what every run over it found. A disassembly without a run of its own
-  // is made from the records alone.
-  std::shared_ptr<const std::vector<RunRecord>> records;
+  // The records the tree holds (`rom/rom_record.h`), folded as `treeRequest`
+  // reads them: the disassembly starts from an observation over the fold
+  // (`observationOver`), its contents shared with the fold, and joins its own
+  // run to that, a run a record already holds counted once, so the tree holds
+  // what every run over it found and the fold is left as it was read. A
+  // disassembly without a run of its own is made from the fold alone. Its own run is compared whole with each distinct record whose
+  // counts equal its own, that record read again from its file;
+  // `disassembleCartridge` throws `std::runtime_error`, with the file's path,
+  // `": "` and what is wrong, when one does not read.
+  std::shared_ptr<const FoldedRecords> records;
   // Whether this disassembly's own run is kept as a record. A host that makes
   // several trees from one run as it goes clears this for all but the last.
   bool recordRun = true;
@@ -435,7 +443,7 @@ struct CartridgeRequest {
   // way the first run is told and `enumerating` once a value, then `lifting
   // the files` and `drawing the previews` (`rom/progress.h`). Over a host's
   // run with `enumerate`, `enumerating` is told as the host's function tells
-  // it, in place of the second run's stages. Nothing is
+  // it, and the second run's stages are not told. Nothing is
   // printed by the library; `snes_disasm` prints these to standard error
   // unless `--quiet`.
   ProgressSink progress;
@@ -562,7 +570,7 @@ struct ManifestInput {
                                            std::span<const std::uint8_t> rom);
 
 // How `treeRequest` takes the records under the tree's `runs/`: every one read
-// and parsed into `records`, which takes seconds over a long session's records;
+// and folded into `records`, which takes seconds over a long session's records;
 // or only checked, each file read as far as its first two lines
 // (`checkRecords`), which refuses a record written for another image and
 // leaves `records` empty for the caller to read when it can wait.
@@ -573,9 +581,10 @@ enum class TreeRecords : std::uint8_t { Read, Checked };
 // `project.snagifest` — `found` says whether it does — the entries, the file
 // split, the reached targets, the landings, the moved ranges, the assets' paths
 // and the derived targets are the manifest's; and `records` are the records
-// under the directory's `runs/` (`readRecords`), read whether or not the
-// directory holds a manifest, or only checked (`TreeRecords::Checked`).
-// `progress`, when given, is told each record as it is decompressed. Nothing,
+// under the directory's `runs/`, folded as they are read (`readRecords`),
+// whether or not the directory holds a manifest, or only checked
+// (`TreeRecords::Checked`). `progress`, when given, is told each record as it
+// is decompressed and each earlier record as it is read again. Nothing,
 // with `error` the manifest's path, `": "` and what is wrong, when the manifest
 // does not parse or was written for another image, and with `error` a record's
 // path, `": "` and what is wrong, when a record does not read or was written for

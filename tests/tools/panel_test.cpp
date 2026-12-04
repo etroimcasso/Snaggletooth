@@ -20,7 +20,8 @@ constexpr std::uint64_t kGigabyte = 1'000'000'000u;
 constexpr std::uint64_t kMegabyte = 1'000'000u;
 
 // A stop at the ceilings: 6.0 GB held of 1.0 GB of RAM and 10.0 GB of files, the
-// resume level at half of the two, 5.5 GB.
+// resume level at half of the two, 5.5 GB, and 1.2 GB of snapshot files against
+// their 10.0 GB.
 LiveStatus atTheCeilings() {
   LiveStatus status;
   status.buffer.held = 6u * kGigabyte;
@@ -29,6 +30,8 @@ LiveStatus atTheCeilings() {
   status.buffer.memoryLevel = 500u * kMegabyte;
   status.buffer.diskUsed = 5u * kGigabyte;
   status.buffer.diskBytes = 10u * kGigabyte;
+  status.buffer.snapshotFileBytes = 1'200'000'000u;
+  status.buffer.snapshotBytes = 10u * kGigabyte;
   status.atLimit = true;
   status.stopped = Stopped::AtLimit;
   status.ceiling = 11u * kGigabyte;
@@ -77,7 +80,7 @@ TEST(PlayerPanel, AStopAtTheCeilingsWithItsRatesSaysEveryPart) {
   EXPECT_EQ(model.heading, "Stopped: the buffer is at its ceilings");
   EXPECT_EQ(model.summary, "The game resumes at 5.5 GB, in about 1 s.");
   EXPECT_EQ(model.meter, "6.0 GB of 11.0 GB");
-  EXPECT_EQ(model.parts, "RAM 1.0 GB of 1.0 GB · files 5.0 GB of 10.0 GB");
+  EXPECT_EQ(model.parts, "RAM 1.0 GB of 1.0 GB · files 5.0 GB of 10.0 GB · snapshots 1.2 GB of 10.0 GB");
   const std::vector<std::string> notes{
       "Draining at 610 MB a second; empty in about 10 s.",
       "The last stretch of play filled it at 120 MB a second: from 5.5 GB the game plays about 46 s before it "
@@ -92,7 +95,23 @@ TEST(PlayerPanel, AStopAtTheCeilingsWithItsRatesSaysEveryPart) {
   EXPECT_EQ(model.chord, "Cmd+P");
   EXPECT_EQ(model.memoryBytes, kGigabyte);
   EXPECT_EQ(model.diskBytes, 10u * kGigabyte);
+  EXPECT_EQ(model.snapshotBytes, 10u * kGigabyte);
   EXPECT_EQ(model.pause, (PauseSettings{.resumePercent = 50, .hold = false}));
+}
+
+// The snapshot files against their ceiling are the parts' last, in every stop
+// whose parts are the buffer's.
+TEST(PlayerPanel, AStopSaysTheSnapshotFilesAgainstTheirCeiling) {
+  LiveStatus status = atTheCeilings();
+  status.buffer.snapshotFileBytes = 0u;
+  status.buffer.snapshotBytes = 500u * kMegabyte;
+  EXPECT_EQ(panelOf(status, "Cmd+P").parts, "RAM 1.0 GB of 1.0 GB · files 5.0 GB of 10.0 GB · snapshots 0 MB of 500 MB");
+  status.stopped = Stopped::ByHand;
+  status.buffer.snapshotFileBytes = 2'500'000'000u;
+  status.buffer.snapshotBytes = 3u * kGigabyte;
+  const PanelModel byHand = panelOf(status, "Cmd+P");
+  EXPECT_EQ(byHand.parts, "RAM 1.0 GB of 1.0 GB · files 5.0 GB of 10.0 GB · snapshots 2.5 GB of 3.0 GB");
+  EXPECT_EQ(byHand.snapshotBytes, 3u * kGigabyte);
 }
 
 TEST(PlayerPanel, AStopAtTheCeilingsBeforeAnyRateSaysTheLevelAlone) {
@@ -138,21 +157,32 @@ TEST(PlayerPanel, TheOpeningIsASheetOfItsOwn) {
   EXPECT_TRUE(reading.canResume);
   EXPECT_EQ(reading.chord, "Cmd+P");
 
+  // The stage names the step in progress in the person's words, as the count has it.
   status.work = Work::Plan;
+  status.step = "tracing";
+  status.stepNumber = 2;
+  status.stepsTotal = 3;
+  const PanelModel tracing = panelOf(status, "Cmd+P");
+  EXPECT_EQ(tracing.kind, PanelKind::Opening);
+  EXPECT_TRUE(tracing.indeterminate);
+  EXPECT_EQ(tracing.parts, "Tracing the program\xE2\x80\xA6");
+  EXPECT_EQ(tracing.stepNumber, 2u);
+
   status.step = "proving what every path reaches";
+  status.stepNumber = 3;
   const PanelModel planning = panelOf(status, "Cmd+P");
   EXPECT_EQ(planning.kind, PanelKind::Opening);
   EXPECT_EQ(planning.heading, "Preparing Disassembly");
   EXPECT_TRUE(planning.indeterminate);
   EXPECT_TRUE(planning.meter.empty());
-  EXPECT_EQ(planning.parts, "Analyzing earlier sessions\xE2\x80\xA6") << "the engine's step is not the person's";
+  EXPECT_EQ(planning.parts, "Working out what every path reaches\xE2\x80\xA6");
   EXPECT_EQ(planning.notes, cost);
   EXPECT_TRUE(planning.canResume);
 
-  // Between the plan's end and the host's next look, the sheet still says the analysis.
+  // Between the plan's end and the host's next look, the sheet still names the last step.
   status.work = Work::Watching;
   status.step.clear();
-  EXPECT_EQ(panelOf(status, "").parts, "Analyzing earlier sessions\xE2\x80\xA6");
+  EXPECT_EQ(panelOf(status, "").parts, "Working out what every path reaches\xE2\x80\xA6");
 }
 
 // A stop while the disassembly is still preparing is the pause's panel, with
@@ -162,6 +192,8 @@ TEST(PlayerPanel, AStopWhileTheDisassemblyPreparesShowsItsProgressAbove) {
   LiveStatus status = atTheCeilingsWithRates();
   status.work = Work::Plan;
   status.step = "proving what every path reaches";
+  status.stepNumber = 3;
+  status.stepsTotal = 3;
   const PanelModel planning = panelOf(status, "Cmd+P");
   EXPECT_EQ(planning.kind, PanelKind::AtCeilings) << "the pause's panel";
   EXPECT_EQ(planning.heading, "Stopped: the buffer is at its ceilings");
@@ -173,7 +205,7 @@ TEST(PlayerPanel, AStopWhileTheDisassemblyPreparesShowsItsProgressAbove) {
   EXPECT_EQ(planning.preparing->heading, "Preparing Disassembly");
   EXPECT_TRUE(planning.preparing->indeterminate);
   EXPECT_TRUE(planning.preparing->meter.empty());
-  EXPECT_EQ(planning.preparing->stage, "Analyzing earlier sessions\xE2\x80\xA6");
+  EXPECT_EQ(planning.preparing->stage, "Working out what every path reaches\xE2\x80\xA6");
 
   status.stopped = Stopped::ByHand;
   status.work = Work::Records;
@@ -241,7 +273,7 @@ TEST(PlayerPanel, AnEmptyBufferHasNoTimeToEmpty) {
   status.secondsToEmpty = 0.0;
   const PanelModel model = panelOf(status, "Cmd+P");
   EXPECT_EQ(model.meter, "0 MB of 11.0 GB");
-  EXPECT_EQ(model.parts, "RAM 0 MB of 1.0 GB · files 0 MB of 10.0 GB");
+  EXPECT_EQ(model.parts, "RAM 0 MB of 1.0 GB · files 0 MB of 10.0 GB · snapshots 1.2 GB of 10.0 GB");
   EXPECT_TRUE(model.notes.empty());
 }
 
@@ -487,14 +519,15 @@ TEST(PlayerPanel, TheDrawingHoldsThePanelAndEveryControl) {
   const PanelModel model = panelOf(atTheCeilingsWithRates(), "Cmd+P");
   const PanelLayout layout = context.layoutOf(model, edits);
   EXPECT_GT(ImGui::GetDrawData()->TotalVtxCount, 0);
-  for (const PanelRect& rect : {layout.bar, layout.resumeAt, layout.hold, layout.memory, layout.disk, layout.apply,
-                                layout.resume}) {
+  for (const PanelRect& rect : {layout.bar, layout.resumeAt, layout.hold, layout.memory, layout.disk, layout.snapshots,
+                                layout.apply, layout.resume}) {
     EXPECT_TRUE(rect.drawn());
   }
   // The fields take the model's ceilings at the first drawing.
   EXPECT_TRUE(edits.seeded);
   EXPECT_EQ(edits.memory, "1");
   EXPECT_EQ(edits.disk, "10");
+  EXPECT_EQ(edits.snapshots, "10");
 }
 
 // The opening's sheet is drawn with its meter and Resume alone: neither of the
@@ -557,10 +590,10 @@ TEST(PlayerPanel, TheStepBarIsDrawnWhereThereAreSteps) {
   LiveStatus status = atTheCeilingsWithRates();
   status.stopped = Stopped::Opening;
   status.work = Work::Plan;
-  status.stepsDone = 2;
+  status.stepNumber = 2;
   status.stepsTotal = 3;
   const PanelModel opening = panelOf(status, "Cmd+P");
-  EXPECT_EQ(opening.stepsDone, 2u);
+  EXPECT_EQ(opening.stepNumber, 2u);
   EXPECT_EQ(opening.stepsTotal, 3u);
   Context context;
   PanelEdits edits;
@@ -570,10 +603,10 @@ TEST(PlayerPanel, TheStepBarIsDrawnWhereThereAreSteps) {
 
   LiveStatus closing = closingAt(Work::Tree);
   closing.buffer.held = 0u;
-  closing.stepsDone = 9;
+  closing.stepNumber = 9;
   closing.stepsTotal = 13;
   const PanelModel close = panelOf(closing, "Cmd+P");
-  EXPECT_EQ(close.stepsDone, 9u);
+  EXPECT_EQ(close.stepNumber, 9u);
   EXPECT_EQ(close.stepsTotal, 13u);
   // The close's meter has no figure; the count still fits inside the sheet,
   // and the meter and the bar end at one edge.
@@ -589,7 +622,7 @@ TEST(PlayerPanel, TheStepBarIsDrawnWhereThereAreSteps) {
   status.stopped = Stopped::ByHand;
   const PanelModel paused = panelOf(status, "Cmd+P");
   ASSERT_TRUE(paused.preparing.has_value());
-  EXPECT_EQ(paused.preparing->stepsDone, 2u);
+  EXPECT_EQ(paused.preparing->stepNumber, 2u);
   EXPECT_EQ(paused.preparing->stepsTotal, 3u);
   EXPECT_EQ(paused.stepsTotal, 0u) << "the pause's own panel has no steps";
   PanelEdits pausedEdits;
@@ -646,7 +679,7 @@ TEST(PlayerPanel, TheSliderAnswersTheLevelWhereItIsClicked) {
 
 TEST(PlayerPanel, ApplyAnswersTheTwoSizesExactAndNothingForASizeThatDoesNotRead) {
   Context context;
-  PanelEdits edits{.memory = "2", .disk = "0.5", .seeded = true};
+  PanelEdits edits{.memory = "2", .disk = "0.5", .snapshots = "10", .seeded = true, .preparingHeight = 0.0f};
   const PanelModel model = panelOf(atTheCeilings(), "Cmd+P");
   PanelLayout layout = context.layoutOf(model, edits);
   PanelActions did = context.click(model, edits, layout.apply);
@@ -654,22 +687,61 @@ TEST(PlayerPanel, ApplyAnswersTheTwoSizesExactAndNothingForASizeThatDoesNotRead)
   EXPECT_EQ(did.limits->memoryBytes, 2u * kGigabyte);
   EXPECT_EQ(did.limits->diskBytes, 500u * kMegabyte);
 
-  edits = PanelEdits{.memory = "abc", .disk = "0.5", .seeded = true, .preparingHeight = 0.0f};
+  edits = PanelEdits{.memory = "abc", .disk = "0.5", .snapshots = "10", .seeded = true, .preparingHeight = 0.0f};
   layout = context.layoutOf(model, edits);
   did = context.click(model, edits, layout.apply);
   EXPECT_FALSE(did.limits);
   EXPECT_EQ(edits.memory, "abc");
 
-  edits = PanelEdits{.memory = "2", .disk = "0.5.1", .seeded = true, .preparingHeight = 0.0f};
+  edits = PanelEdits{.memory = "2", .disk = "0.5.1", .snapshots = "10", .seeded = true, .preparingHeight = 0.0f};
   layout = context.layoutOf(model, edits);
   did = context.click(model, edits, layout.apply);
   EXPECT_FALSE(did.limits);
 
   // The ceilings as they stand: nothing to apply.
-  edits = PanelEdits{.memory = "1", .disk = "10", .seeded = true, .preparingHeight = 0.0f};
+  edits = PanelEdits{.memory = "1", .disk = "10", .snapshots = "10", .seeded = true, .preparingHeight = 0.0f};
   layout = context.layoutOf(model, edits);
   did = context.click(model, edits, layout.apply);
   EXPECT_FALSE(did.limits);
+}
+
+// The snapshot files' ceiling is a third field on the ceilings' line, inside the
+// panel and before Apply: applied with the two exact, applied alone when it is
+// the one that changed, and, when it does not read, nothing applied and a line
+// under the ceilings that the two readable fields do not draw.
+TEST(PlayerPanel, TheThirdSizeFieldReadsBackAndAppliesWithTheTwo) {
+  Context context;
+  const PanelModel model = panelOf(atTheCeilings(), "Cmd+P");
+  PanelEdits edits{.memory = "2", .disk = "0.5", .snapshots = "1.25", .seeded = true, .preparingHeight = 0.0f};
+  PanelLayout layout = context.layoutOf(model, edits);
+  ASSERT_TRUE(layout.snapshots.drawn());
+  EXPECT_LT(layout.disk.right, layout.snapshots.left) << "after the files' field";
+  EXPECT_LT(layout.snapshots.right, layout.apply.left) << "before Apply";
+  EXPECT_LE(layout.apply.right, layout.window.right) << "inside the panel";
+  EXPECT_LT(layout.snapshots.top, layout.disk.bottom) << "on the files' line";
+  EXPECT_GT(layout.snapshots.bottom, layout.disk.top) << "on the files' line";
+  PanelActions did = context.click(model, edits, layout.apply);
+  ASSERT_TRUE(did.limits);
+  EXPECT_EQ(did.limits->memoryBytes, 2u * kGigabyte);
+  EXPECT_EQ(did.limits->diskBytes, 500u * kMegabyte);
+  EXPECT_EQ(did.limits->snapshotBytes, 1'250'000'000u);
+
+  // The snapshots' ceiling alone changed.
+  edits = PanelEdits{.memory = "1", .disk = "10", .snapshots = "0.5", .seeded = true, .preparingHeight = 0.0f};
+  layout = context.layoutOf(model, edits);
+  did = context.click(model, edits, layout.apply);
+  ASSERT_TRUE(did.limits);
+  EXPECT_EQ(did.limits->memoryBytes, kGigabyte);
+  EXPECT_EQ(did.limits->diskBytes, 10u * kGigabyte);
+  EXPECT_EQ(did.limits->snapshotBytes, 500u * kMegabyte);
+  const float readableHeight = layout.window.bottom - layout.window.top;
+
+  edits = PanelEdits{.memory = "2", .disk = "0.5", .snapshots = "lots", .seeded = true, .preparingHeight = 0.0f};
+  layout = context.layoutOf(model, edits);
+  did = context.click(model, edits, layout.apply);
+  EXPECT_FALSE(did.limits);
+  EXPECT_EQ(edits.snapshots, "lots");
+  EXPECT_GT(layout.window.bottom - layout.window.top, readableHeight) << "the red line under the ceilings";
 }
 
 // Every vertex the frame drew, as positions in order.
@@ -697,12 +769,82 @@ TEST(PlayerPanel, AStageOfTheCloseWithNoKnownEndMovesItsMeterWithTheClock) {
   ImGui::GetIO().DeltaTime = 0.4f;
   static_cast<void>(context.frame(model, edits));
   EXPECT_NE(drawnVertices(), before);
-  // A meter with a fill stands still.
-  const PanelModel steady = panelOf(closingAt(Work::Watching), "Cmd+P", 16'400'000'000u);
-  static_cast<void>(context.layoutOf(steady, edits));
-  const std::vector<float> still = drawnVertices();
-  static_cast<void>(context.frame(steady, edits));
-  EXPECT_EQ(drawnVertices(), still);
+  // The close's meter with a fill moves too: its highlight sweeps with the clock.
+  const PanelModel filled = panelOf(closingAt(Work::Watching), "Cmd+P", 16'400'000'000u);
+  ASSERT_FALSE(filled.indeterminate);
+  static_cast<void>(context.layoutOf(filled, edits));
+  const std::vector<float> then = drawnVertices();
+  static_cast<void>(context.frame(filled, edits));
+  EXPECT_NE(drawnVertices(), then);
+  // So does a stop's.
+  const PanelModel level = panelOf(atTheCeilingsWithRates(), "Cmd+P");
+  static_cast<void>(context.layoutOf(level, edits));
+  const std::vector<float> levelThen = drawnVertices();
+  static_cast<void>(context.frame(level, edits));
+  EXPECT_NE(drawnVertices(), levelThen);
+}
+
+// The loading sheet's meter glides to each new figure and sweeps a highlight
+// across its fill, the fill drawn whole beneath it; the progress window over
+// a stop and the stop's own meter do the same.
+TEST(PlayerPanel, AProgressMeterGlidesToEachFigureAndSweepsAHighlightOverItsFill) {
+  Context context;
+  PanelEdits edits;
+  ImGui::GetIO().DeltaTime = 1.0f / 60.0f;
+  LiveStatus status = atTheCeilingsWithRates();
+  status.stopped = Stopped::Opening;
+  status.work = Work::Records;
+  status.records = 10;
+  status.recordsRead = 2;
+  const PanelLayout first = context.layoutOf(panelOf(status, "Cmd+P"), edits);
+  const float track = first.bar.right - first.bar.left;
+  ASSERT_TRUE(first.barFill.drawn());
+  EXPECT_NEAR(first.barFill.right - first.barFill.left, track * 0.2f, 0.5f)
+      << "the first look draws the figure as it stands";
+  ASSERT_TRUE(first.barSweep.drawn());
+  EXPECT_GE(first.barSweep.left, first.barFill.left) << "the highlight lies over the fill";
+  EXPECT_FLOAT_EQ(first.barSweep.left, first.barFill.left) << "and runs into its rounded end";
+  EXPECT_LE(first.barSweep.right, first.barFill.right);
+
+  // The next figure: the fill is on its way after a frame, most of the way
+  // after a third of a second, and there within a second.
+  status.recordsRead = 6;
+  const PanelModel six = panelOf(status, "Cmd+P");
+  PanelLayout next;
+  static_cast<void>(context.frame(six, edits, &next));
+  const auto drawnFill = [&](const PanelLayout& at) { return (at.barFill.right - at.barFill.left) / track; };
+  EXPECT_GT(drawnFill(next), 0.21f) << "on its way";
+  EXPECT_LT(drawnFill(next), 0.59f) << "not there at once";
+  for (int i = 0; i < 19; ++i) static_cast<void>(context.frame(six, edits, &next));
+  EXPECT_GT(drawnFill(next), 0.2f + 0.4f * 0.9f) << "most of the way in a third of a second";
+  for (int i = 0; i < 40; ++i) static_cast<void>(context.frame(six, edits, &next));
+  EXPECT_NEAR(drawnFill(next), 0.6f, 0.5f / track) << "there";
+
+  // The highlight moves with the clock, over the fill, which stays whole.
+  const float sweptFrom = next.barSweep.left;
+  ImGui::GetIO().DeltaTime = 0.4f;
+  PanelLayout later;
+  static_cast<void>(context.frame(six, edits, &later));
+  ASSERT_TRUE(later.barSweep.drawn());
+  EXPECT_NE(later.barSweep.left, sweptFrom);
+  EXPECT_GE(later.barSweep.left, later.barFill.left);
+  EXPECT_LE(later.barSweep.right, later.barFill.right);
+  EXPECT_NEAR(drawnFill(later), 0.6f, 0.5f / track) << "the fill drawn whole beneath the highlight";
+
+  // The progress window over a stop sweeps its fill the same way.
+  ImGui::GetIO().DeltaTime = 1.0f / 60.0f;
+  status.stopped = Stopped::ByHand;
+  const PanelLayout paused = context.layoutOf(panelOf(status, "Cmd+P"), edits);
+  ASSERT_TRUE(paused.preparingFill.drawn());
+  ASSERT_TRUE(paused.preparingSweep.drawn());
+  EXPECT_GE(paused.preparingSweep.left, paused.preparingFill.left);
+  EXPECT_LE(paused.preparingSweep.right, paused.preparingFill.right);
+
+  // And so does the stop's own meter, the buffer's level.
+  ASSERT_TRUE(paused.barFill.drawn());
+  ASSERT_TRUE(paused.barSweep.drawn());
+  EXPECT_GE(paused.barSweep.left, paused.barFill.left);
+  EXPECT_LE(paused.barSweep.right, paused.barFill.right);
 }
 
 TEST(PlayerPanel, WhileClosingTheTextAndTheMeterAreDrawnAndNoControl) {

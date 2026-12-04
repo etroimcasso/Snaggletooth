@@ -640,17 +640,6 @@ void addEnumerationCounts(RunObservation& into, const RunObservation& from) {
   into.enumerationCycles += from.enumerationCycles;
 }
 
-// Whether two observations agree in everything but their outcomes and the
-// enumeration's counts: two records of one run.
-bool sameRun(const RunObservation& a, const RunObservation& b) {
-  return a.reached == b.reached && a.moved == b.moved && a.landed == b.landed && a.walked == b.walked &&
-         a.palettes == b.palettes && a.ran == b.ran && a.seen == b.seen && a.staged == b.staged &&
-         a.streamed == b.streamed && a.samples == b.samples && a.instructions == b.instructions &&
-         a.interrupts == b.interrupts && a.nodes == b.nodes && a.divergences == b.divergences &&
-         a.spc700Instructions == b.spc700Instructions && a.spc700Nodes == b.spc700Nodes &&
-         a.spc700Divergences == b.spc700Divergences && a.originSets == b.originSets && a.originCap == b.originCap;
-}
-
 // The number a file under `runs/` carries, or nothing when its name is not
 // `<digits>.snagrun.zst`.
 std::optional<std::uint64_t> recordNumber(const std::filesystem::path& file) {
@@ -852,15 +841,16 @@ std::string renderRecord(const RunRecord& record, std::size_t imageBytes, std::o
              (writer.unwritten ? " unwritten" : " written") + " bytes " + std::to_string(writer.bytes) +
              " sources " + intervalsText(writer.sources) + " origin " + originText(writer.origin) + "\n";
     }
-    for (const CarriedContent& content : range.contents) {
+    for (const std::shared_ptr<const CarriedContent>& held : range.contents) {
+      const CarriedContent& content = *held;
       out += "  content " + classText(content.cls) + " as " + std::string(movedKindName(content.kind)) + " unit " +
              std::to_string(content.unit) + (content.indirect ? " indirect" : " direct") + " order " +
              std::to_string(content.order) + " bytes " + bytesText(content.bytes) + " at " +
              (content.landing ? landingText(*content.landing) : std::string("none")) + " origin " +
              originText(content.origin) + "\n";
-      for (const ContentOrigin& run : content.byteOrigins) {
-        out += "    from " + std::to_string(run.bytes) + " origin " + originText(run.origin) + "\n";
-      }
+      content.byteOrigins.each(o.origins, [&](std::uint32_t bytes, const ir::OriginSet& set) {
+        out += "    from " + std::to_string(bytes) + " origin " + originText(set) + "\n";
+      });
     }
   }
   if (!o.streamed.empty()) out += "\n";
@@ -912,6 +902,15 @@ std::optional<RunRecord> parseRecord(std::string_view text, std::string& error) 
   RunObservation& o = record.observation;
   bool counted = false;
   std::string_view block;  // the kind of the last line at the left margin
+  // The last content line's content, given each from line that belongs to it
+  // — a blank line or a writer line between them changes nothing — and joined
+  // to its extent, shared, at the next line of any other kind or the text's end.
+  std::optional<CarriedContent> building;
+  const auto seal = [&] {
+    if (!building) return;
+    o.staged.back().contents.push_back(std::make_shared<const CarriedContent>(std::move(*building)));
+    building.reset();
+  };
   for (std::size_t i = 2; i < lines.size(); ++i) {
     const std::size_t number = i + 1u;
     const std::string_view line = lines[i];
@@ -919,17 +918,20 @@ std::optional<RunRecord> parseRecord(std::string_view text, std::string& error) 
     if (first == std::string_view::npos) continue;
     const std::string_view body = line.substr(first);
     if (body == "note" || body.rfind("note ", 0) == 0) {
+      seal();
       record.notes.emplace_back(body.size() > 5u ? body.substr(5) : std::string_view{});
       block = "note";
       continue;
     }
     if (body == "enumeration-note" || body.rfind("enumeration-note ", 0) == 0) {
+      seal();
       record.enumerationNotes.emplace_back(body.size() > 17u ? body.substr(17) : std::string_view{});
       block = "note";
       continue;
     }
     const std::vector<std::string> words = tokens(body);
     const std::string& kind = words[0];
+    if (kind != "from" && kind != "writer") seal();
     Fields f(words, o.palettes.size());
     std::string shape;
 
@@ -1109,17 +1111,14 @@ std::optional<RunRecord> parseRecord(std::string_view text, std::string& error) 
       content.landing = f.optionalLanding();
       f.expect("origin");
       content.origin = f.origin();
-      if (f.complete()) o.staged.back().contents.push_back(std::move(content));
+      if (f.complete()) building = std::move(content);
     } else if (kind == "from") {
       shape = "a from line is the count of bytes and `origin` and an origin";
-      if (block != "staged" || o.staged.back().contents.empty()) {
-        return fail(number, "a from line follows a content line");
-      }
-      ContentOrigin run;
-      run.bytes = f.count32();
+      if (block != "staged" || !building) return fail(number, "a from line follows a content line");
+      const std::uint32_t bytes = f.count32();
       f.expect("origin");
-      run.origin = f.origin();
-      if (f.complete()) o.staged.back().contents.back().byteOrigins.push_back(std::move(run));
+      const ir::OriginSet set = f.origin();
+      if (f.complete()) building->byteOrigins.add(bytes, set, o.origins);
     } else if (kind == "streamed") {
       shape = "a streamed line is the site, the register, `offset`, `bytes`, `times`, `source`, `memory` and an "
               "address or `none`, and `at` and a landing or `none`";
@@ -1212,6 +1211,7 @@ std::optional<RunRecord> parseRecord(std::string_view text, std::string& error) 
       block = "other";
     }
   }
+  seal();
   if (!counted) return fail(lines.size(), "a record has a counts line");
   return record;
 }
@@ -1334,13 +1334,14 @@ void joinObservation(RunObservation& into, const RunObservation& from) {
   {
     std::uint64_t base = 0;
     for (const StagedRange& range : into.staged) {
-      for (const CarriedContent& content : range.contents) {
-        base = std::max(base, static_cast<std::uint64_t>(content.order) + 1u);
+      for (const std::shared_ptr<const CarriedContent>& content : range.contents) {
+        base = std::max(base, static_cast<std::uint64_t>(content->order) + 1u);
       }
     }
     const auto carried = [&](CarriedContent content) {
       content.order = static_cast<std::uint32_t>(content.order + base);
       content.landing = placed(content.landing);
+      content.byteOrigins = content.byteOrigins.over(from.origins, into.origins);
       return content;
     };
     std::map<std::pair<Address, std::uint32_t>, std::size_t> index;
@@ -1351,7 +1352,9 @@ void joinObservation(RunObservation& into, const RunObservation& from) {
       const auto found = index.find({range.memory, range.bytes});
       if (found == index.end()) {
         StagedRange added = range;
-        for (CarriedContent& content : added.contents) content = carried(content);
+        for (std::shared_ptr<const CarriedContent>& content : added.contents) {
+          content = std::make_shared<const CarriedContent>(carried(*content));
+        }
         index.emplace(std::pair{range.memory, range.bytes}, into.staged.size());
         into.staged.push_back(std::move(added));
         continue;
@@ -1371,15 +1374,18 @@ void joinObservation(RunObservation& into, const RunObservation& from) {
         both->sources = unite(both->sources, writer.sources);
       }
       std::stable_sort(held.writers.begin(), held.writers.end(), writerBefore);
+      ContentSet holds;
+      holds.reserve(held.contents.size());
+      for (const std::shared_ptr<const CarriedContent>& content : held.contents) holds.insert(content.get());
       std::vector<CarriedContent> added;
-      for (const CarriedContent& content : range.contents) {
-        const bool known = std::any_of(held.contents.begin(), held.contents.end(),
-                                       [&](const CarriedContent& c) { return sameContent(c, content); });
-        if (!known) added.push_back(carried(content));
+      for (const std::shared_ptr<const CarriedContent>& content : range.contents) {
+        if (!holds.contains(content.get())) added.push_back(carried(*content));
       }
       std::stable_sort(added.begin(), added.end(),
                        [](const CarriedContent& a, const CarriedContent& b) { return a.order < b.order; });
-      for (CarriedContent& content : added) held.contents.push_back(std::move(content));
+      for (CarriedContent& content : added) {
+        held.contents.push_back(std::make_shared<const CarriedContent>(std::move(content)));
+      }
     }
     std::stable_sort(into.staged.begin(), into.staged.end(), [](const StagedRange& a, const StagedRange& b) {
       return std::pair{a.memory, a.bytes} < std::pair{b.memory, b.bytes};
@@ -1400,47 +1406,126 @@ void joinObservation(RunObservation& into, const RunObservation& from) {
   addEnumerationCounts(into, from);
 }
 
-std::optional<std::vector<RunRecord>> readRecords(const std::filesystem::path& directory,
-                                                  std::span<const std::uint8_t> rom, std::string& error,
-                                                  const ProgressSink& progress) {
-  std::vector<RunRecord> records;
+RunCounts countsOf(const RunObservation& observation) noexcept {
+  return RunCounts{.instructions = observation.instructions,
+                   .interrupts = observation.interrupts,
+                   .nodes = observation.nodes,
+                   .divergences = observation.divergences,
+                   .spc700Instructions = observation.spc700Instructions,
+                   .spc700Nodes = observation.spc700Nodes,
+                   .spc700Divergences = observation.spc700Divergences,
+                   .originSets = observation.originSets,
+                   .originCap = observation.originCap};
+}
+
+bool sameRun(const RunObservation& a, const RunObservation& b) {
+  return a.reached == b.reached && a.moved == b.moved && a.landed == b.landed && a.walked == b.walked &&
+         a.palettes == b.palettes && a.ran == b.ran && a.seen == b.seen &&
+         sameStaged(a.staged, a.origins, b.staged, b.origins) &&
+         a.streamed == b.streamed && a.samples == b.samples && a.instructions == b.instructions &&
+         a.interrupts == b.interrupts && a.nodes == b.nodes && a.divergences == b.divergences &&
+         a.spc700Instructions == b.spc700Instructions && a.spc700Nodes == b.spc700Nodes &&
+         a.spc700Divergences == b.spc700Divergences && a.originSets == b.originSets && a.originCap == b.originCap;
+}
+
+namespace {
+
+// A record's file decompressed, parsed and checked against `rom`, the file's
+// bytes already read.
+std::optional<RunRecord> recordOf(const std::filesystem::path& path, std::string_view bytes,
+                                  std::span<const std::uint8_t> rom, std::string& error) {
+  std::string problem;
+  const std::optional<std::string> text = unzstd(bytes, problem);
+  if (!text) {
+    error = path.string() + ": " + problem;
+    return std::nullopt;
+  }
+  std::optional<RunRecord> record = parseRecord(*text, problem);
+  if (!record) {
+    error = path.string() + ": " + problem;
+    return std::nullopt;
+  }
+  if (const std::string mismatch = recordMismatch(*text, rom); !mismatch.empty()) {
+    error = path.string() + ": " + mismatch;
+    return std::nullopt;
+  }
+  return record;
+}
+
+}  // namespace
+
+std::optional<RunRecord> readRecord(const std::filesystem::path& file, std::span<const std::uint8_t> rom,
+                                    std::string& error) {
+  const std::optional<std::string> bytes = readText(file);
+  if (!bytes) {
+    error = file.string() + ": cannot be read";
+    return std::nullopt;
+  }
+  return recordOf(file, *bytes, rom, error);
+}
+
+std::optional<FoldedRecords> readRecords(const std::filesystem::path& directory, std::span<const std::uint8_t> rom,
+                                         std::string& error, const ProgressSink& progress) {
+  FoldedRecords out;
   const std::filesystem::path runs = directory / "runs";
   std::error_code ec;
-  if (!std::filesystem::is_directory(runs, ec)) return records;
+  if (!std::filesystem::is_directory(runs, ec)) return out;
   const auto files = recordFiles(runs, ec);
   if (ec) {
     error = runs.string() + ": " + ec.message();
     return std::nullopt;
   }
+  std::set<std::string> notes;
+  std::set<std::string> enumerationNotes;
   for (const auto& file : files) {
     const std::filesystem::path& path = file.second;
-    const std::optional<std::string> bytes = readText(path);
-    if (!bytes) {
-      error = path.string() + ": cannot be read";
-      return std::nullopt;
+    std::optional<RunRecord> record;
+    {
+      const std::optional<std::string> bytes = readText(path);
+      if (!bytes) {
+        error = path.string() + ": cannot be read";
+        return std::nullopt;
+      }
+      if (progress) {
+        const std::string stage =
+            "decompressing runs/" + path.filename().string() + " (" + sizeText(bytes->size()) + ")";
+        progress(Progress{.stage = stage, .spent = 0, .budget = 0});
+      }
+      record = recordOf(path, *bytes, rom, error);
+      if (!record) return std::nullopt;
     }
-    if (progress) {
-      const std::string stage = "decompressing runs/" + path.filename().string() + " (" + sizeText(bytes->size()) + ")";
-      progress(Progress{.stage = stage, .spent = 0, .budget = 0});
+    const RunCounts counts = countsOf(record->observation);
+    // A distinct earlier record of the same counts is read again and compared
+    // whole; the first that is the same run makes this record a repeat of it.
+    bool again = false;
+    for (const RecordHead& head : out.heads) {
+      if (!head.distinct || head.counts != counts) continue;
+      if (progress) {
+        const std::string stage = "comparing runs/" + head.file.filename().string();
+        progress(Progress{.stage = stage, .spent = 0, .budget = 0});
+      }
+      const std::optional<RunRecord> earlier = readRecord(head.file, rom, error);
+      if (!earlier) return std::nullopt;
+      if (sameRun(earlier->observation, record->observation)) {
+        again = true;
+        break;
+      }
     }
-    std::string problem;
-    const std::optional<std::string> text = unzstd(*bytes, problem);
-    if (!text) {
-      error = path.string() + ": " + problem;
-      return std::nullopt;
+    if (again) {
+      joinEnumerated(out.folded.observation.enumerated, record->observation.enumerated);
+      addEnumerationCounts(out.folded.observation, record->observation);
+    } else {
+      joinObservation(out.folded.observation, record->observation);
     }
-    std::optional<RunRecord> record = parseRecord(*text, problem);
-    if (!record) {
-      error = path.string() + ": " + problem;
-      return std::nullopt;
+    for (const std::string& note : record->notes) {
+      if (notes.insert(note).second) out.folded.notes.push_back(note);
     }
-    if (const std::string mismatch = recordMismatch(*text, rom); !mismatch.empty()) {
-      error = path.string() + ": " + mismatch;
-      return std::nullopt;
+    for (const std::string& note : record->enumerationNotes) {
+      if (enumerationNotes.insert(note).second) out.folded.enumerationNotes.push_back(note);
     }
-    records.push_back(std::move(*record));
+    out.heads.push_back(RecordHead{.file = path, .counts = counts, .distinct = !again});
   }
-  return records;
+  return out;
 }
 
 std::optional<std::size_t> checkRecords(const std::filesystem::path& directory, std::span<const std::uint8_t> rom,
@@ -1502,6 +1587,36 @@ RunRecord foldRecords(std::span<const RunRecord> records) {
     }
   }
   return out;
+}
+
+RunObservation observationOver(const std::shared_ptr<const FoldedRecords>& records) {
+  const RunObservation& fold = records->folded.observation;
+  return RunObservation{.reached = fold.reached,
+                        .moved = fold.moved,
+                        .landed = fold.landed,
+                        .walked = fold.walked,
+                        .palettes = fold.palettes,
+                        .ran = fold.ran,
+                        .seen = fold.seen,
+                        .staged = fold.staged,
+                        .origins = OriginTable(std::shared_ptr<const OriginTable>(records, &fold.origins)),
+                        .streamed = fold.streamed,
+                        .samples = fold.samples,
+                        .instructions = fold.instructions,
+                        .interrupts = fold.interrupts,
+                        .nodes = fold.nodes,
+                        .divergences = fold.divergences,
+                        .spc700Instructions = fold.spc700Instructions,
+                        .spc700Nodes = fold.spc700Nodes,
+                        .spc700Divergences = fold.spc700Divergences,
+                        .originSets = fold.originSets,
+                        .originCap = fold.originCap,
+                        .enumerated = fold.enumerated,
+                        .variantsPlanned = fold.variantsPlanned,
+                        .variantsRun = fold.variantsRun,
+                        .variantsReturned = fold.variantsReturned,
+                        .variantsConfined = fold.variantsConfined,
+                        .enumerationCycles = fold.enumerationCycles};
 }
 
 bool writeRecord(const RunRecord& record, std::span<const std::uint8_t> rom, const std::filesystem::path& directory,

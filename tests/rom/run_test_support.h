@@ -84,16 +84,18 @@ inline void expectSameObservation(const RunObservation& a, const RunObservation&
     }
     ASSERT_EQ(x.contents.size(), y.contents.size()) << what << " staged " << i;
     for (std::size_t c = 0; c < x.contents.size(); ++c) {
-      const CarriedContent& p = x.contents[c];
-      const CarriedContent& q = y.contents[c];
+      const CarriedContent& p = *x.contents[c];
+      const CarriedContent& q = *y.contents[c];
       EXPECT_TRUE(sameContent(p, q)) << what << " staged " << i << " content " << c;
       EXPECT_EQ(p.origin, q.origin) << what << " staged " << i << " content " << c;
       ASSERT_EQ(p.landing.has_value(), q.landing.has_value()) << what;
       if (p.landing) expectSameLanding(*p.landing, *q.landing, what);
-      ASSERT_EQ(p.byteOrigins.size(), q.byteOrigins.size()) << what;
-      for (std::size_t k = 0; k < p.byteOrigins.size(); ++k) {
-        EXPECT_EQ(p.byteOrigins[k].bytes, q.byteOrigins[k].bytes) << what;
-        EXPECT_EQ(p.byteOrigins[k].origin, q.byteOrigins[k].origin) << what;
+      const std::vector<ContentOrigin> pRuns = p.byteOrigins.decoded(a.origins);
+      const std::vector<ContentOrigin> qRuns = q.byteOrigins.decoded(b.origins);
+      ASSERT_EQ(pRuns.size(), qRuns.size()) << what;
+      for (std::size_t k = 0; k < pRuns.size(); ++k) {
+        EXPECT_EQ(pRuns[k].bytes, qRuns[k].bytes) << what;
+        EXPECT_EQ(pRuns[k].origin, qRuns[k].origin) << what;
       }
       EXPECT_EQ(p.order, q.order) << what << " staged " << i << " content " << c;
     }
@@ -250,7 +252,7 @@ inline std::vector<std::uint8_t> reenteringImage() {
   return rom;
 }
 
-// A sound boot program of the test's own, in place of the stub. It reads X
+// A sound boot program of the test's own, run where the stub would be. It reads X
 // before anything writes it. Before the reset, with the flag at $0300 clear,
 // it writes a directory entry at $0400 naming a one-block sample at $0500,
 // sets DIR to $04 and leaves the DSP's address at DIR, sets the flag, writes

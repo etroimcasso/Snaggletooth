@@ -10,9 +10,11 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <deque>
+#include <filesystem>
 #include <map>
 #include <memory>
 #include <optional>
@@ -468,6 +470,9 @@ struct Recorder final : BusObserver, ir::CarrySink {
 
   // The staged extents, each accumulating over every range with that extent.
   std::map<std::pair<Address, std::uint32_t>, StagedRange> staged;
+  // The contents each staged extent holds, by extent, for finding a content
+  // one already holds in one lookup.
+  std::map<std::pair<Address, std::uint32_t>, ContentSet> stagedContents;
 
   // A buffer the CPU is carrying out to a data register, by register: where
   // it begins, how many bytes so far, and who wrote them.
@@ -479,6 +484,10 @@ struct Recorder final : BusObserver, ir::CarrySink {
     std::vector<ContentOrigin> byteOrigins;  // and the origin of each, as runs
   };
   std::map<std::uint32_t, Carry> carries;
+
+  // The table the contents' byte origins are added over; the observation takes a
+  // copy with the contents.
+  OriginTable origins;
 
   Recorder(MachineView m, ir::Provenance& p) : machine(m), shadow(p) {}
 
@@ -559,6 +568,13 @@ struct Recorder final : BusObserver, ir::CarrySink {
     runs.push_back(ContentOrigin{.bytes = 1, .origin = std::move(set)});
   }
 
+  // A content's runs as `ByteOrigins`, each added over `origins`.
+  ByteOrigins encoded(const std::vector<ContentOrigin>& runs) {
+    ByteOrigins written;
+    for (const ContentOrigin& run : runs) written.add(run.bytes, run.origin, origins);
+    return written;
+  }
+
   // The origin of every byte the writers wrote, together.
   static ir::OriginSet originOf(const std::vector<StagedWriter>& writers) {
     ir::OriginSet origin;
@@ -571,9 +587,10 @@ struct Recorder final : BusObserver, ir::CarrySink {
     StagedRange& range = staged[pending.extent];
     range.memory = pending.extent.first;
     range.bytes = pending.extent.second;
-    const bool known = std::any_of(range.contents.begin(), range.contents.end(),
-                                   [&](const CarriedContent& c) { return sameContent(c, pending.content); });
-    if (!known) range.contents.push_back(pending.content);
+    ContentSet& holds = stagedContents[pending.extent];
+    if (holds.contains(&pending.content)) return;
+    range.contents.push_back(std::make_shared<const CarriedContent>(pending.content));
+    holds.insert(range.contents.back().get());
   }
 
   // A content whose landing is read, or has none, is resolved now; one whose
@@ -637,7 +654,7 @@ struct Recorder final : BusObserver, ir::CarrySink {
                                .landing = open->landing,
                                .unit = open->unit,
                                .indirect = open->indirect,
-                               .byteOrigins = std::move(byteOrigins),
+                               .byteOrigins = encoded(byteOrigins),
                                .order = 0},
                 open->unread);
       }
@@ -827,7 +844,7 @@ struct Recorder final : BusObserver, ir::CarrySink {
                                .landing = landing,
                                .unit = 1,
                                .indirect = false,
-                               .byteOrigins = carry.byteOrigins,
+                               .byteOrigins = encoded(carry.byteOrigins),
                                .order = 0},
                 landing && !landing->shown);
       }
@@ -1045,6 +1062,70 @@ struct Snapshot {
   std::uint64_t spent = 0;
 };
 
+// A snapshot's bytes: its five fields at their widths, then the machine as
+// `SnesState::asBytes` writes it and the shadow as `Provenance::bytes` does,
+// each after its length in 64 bits; `snapshotFromBytes` restores one for a run
+// of `rom` on `board`, or nothing for bytes that do not read back.
+[[nodiscard]] std::vector<std::uint8_t> snapshotBytes(const Snapshot& snapshot);
+[[nodiscard]] std::optional<Snapshot> snapshotFromBytes(std::span<const std::uint8_t> bytes, const CartridgeBoard& board,
+                                                        std::span<const std::uint8_t> rom);
+
+// A planned routine's snapshot as a run keeps it: in RAM, or in a file a
+// `SnapshotStore` wrote. `load` answers the snapshot, read back from its file
+// where it has one; nothing, with `why` set, when the file cannot be read or
+// does not read back.
+class KeptSnapshot {
+ public:
+  explicit KeptSnapshot(std::shared_ptr<const Snapshot> held);
+  KeptSnapshot(std::filesystem::path file, std::uint64_t bytes, const CartridgeBoard& board, std::span<const std::uint8_t> rom);
+  [[nodiscard]] std::shared_ptr<const Snapshot> load(std::string& why) const;
+  [[nodiscard]] bool inFile() const noexcept;
+  [[nodiscard]] std::uint64_t fileBytes() const noexcept;  // 0 for one in RAM
+
+ private:
+  std::shared_ptr<const Snapshot> held_;
+  std::filesystem::path file_;
+  std::uint64_t bytes_ = 0;
+  CartridgeBoard board_{};
+  std::span<const std::uint8_t> rom_;
+};
+
+// Where a run keeps its snapshots: files `<directory>/<n>.snagsnap`, numbered
+// from 1 in the order taken, up to a ceiling of bytes the host sets, and RAM
+// for a snapshot the ceiling has no room for or whose file does not read back
+// as written. `keep` writes the snapshot's bytes, reads the file back and
+// compares it, and answers a kept snapshot in the file when the bytes match and
+// in RAM otherwise; it is called on the thread that took the snapshot and never
+// waits on another. The constructor removes every `.snagsnap` file the
+// directory already holds, which a run ended by a forced kill leaves; the
+// destructor removes every file it wrote and the directory when that leaves it
+// empty.
+class SnapshotStore {
+ public:
+  SnapshotStore(std::filesystem::path directory, std::uint64_t ceilingBytes, const CartridgeBoard& board,
+                std::span<const std::uint8_t> rom);
+  ~SnapshotStore();
+  SnapshotStore(const SnapshotStore&) = delete;
+  SnapshotStore& operator=(const SnapshotStore&) = delete;
+  [[nodiscard]] std::shared_ptr<const KeptSnapshot> keep(Snapshot&& snapshot);
+  void setCeiling(std::uint64_t bytes) noexcept;        // for the snapshots taken from here on
+  [[nodiscard]] std::uint64_t ceiling() const noexcept;
+  [[nodiscard]] std::uint64_t fileBytes() const noexcept;  // in files now
+  [[nodiscard]] std::uint64_t files() const noexcept;
+  [[nodiscard]] std::uint64_t inRam() const noexcept;      // kept in RAM: past the ceiling, or a file that did not read back
+
+ private:
+  std::filesystem::path directory_;
+  CartridgeBoard board_;
+  std::span<const std::uint8_t> rom_;
+  std::atomic<std::uint64_t> ceiling_;
+  std::atomic<std::uint64_t> fileBytes_{0};
+  std::atomic<std::uint64_t> files_{0};
+  std::atomic<std::uint64_t> inRam_{0};
+  std::uint64_t next_ = 1;
+  std::vector<std::filesystem::path> written_;
+};
+
 // What a run given a plan keeps for one planned routine over the whole run:
 // the routine as the plan holds it; every byte of work RAM its frames wrote, as
 // one bit an index; the offsets `$2100`-`$43FF` of every register its frames
@@ -1057,7 +1138,7 @@ struct Planned {
   std::vector<bool> footprint = std::vector<bool>(0x20000u, false);
   std::set<std::uint16_t> registers;
   std::uint64_t longest = 0;
-  std::shared_ptr<const Snapshot> snapshot;
+  std::shared_ptr<const KeptSnapshot> snapshot;
   bool rebuildFailed = false;
 };
 
@@ -1070,7 +1151,9 @@ struct Planned {
 // that interrupts a routine writes nothing of the routine's, and a routine
 // a handler calls has its writes all the same. `spent` is the run's master
 // cycles as the loop last counted them; `dueSite` and `dueReturn` the call
-// whose routine's snapshot the loop is to take.
+// whose routine's snapshot the loop is to take. `store`, where the run has one,
+// keeps each snapshot taken (`SnapshotStore`); with none, each stays in RAM as
+// it is taken.
 struct Enumerating {
   struct Live {
     std::size_t planned;
@@ -1082,6 +1165,7 @@ struct Enumerating {
   std::uint64_t spent = 0;
   Address dueSite = 0;
   Address dueReturn = 0;
+  SnapshotStore* store = nullptr;
 
   explicit Enumerating(const EnumerationPlan& plan) {
     for (const PlannedRoutine& routine : plan.routines) {
@@ -1089,6 +1173,12 @@ struct Enumerating {
       entry.routine = routine;
       planned.push_back(std::move(entry));
     }
+  }
+
+  // A snapshot taken, kept by `store` where there is one and in RAM otherwise.
+  [[nodiscard]] std::shared_ptr<const KeptSnapshot> keep(Snapshot&& snapshot) const {
+    if (store != nullptr) return store->keep(std::move(snapshot));
+    return std::make_shared<const KeptSnapshot>(std::make_shared<const Snapshot>(std::move(snapshot)));
   }
 
   // A call landed on `landed`, opening `invocation`: when that is a planned
@@ -2422,6 +2512,7 @@ struct ObservedRun::Impl final : InstructionObserver {
       });
       observation.staged.push_back(std::move(range));
     }
+    observation.origins = recorder.origins;
     // What the CPU streamed: each distinct stream and landing once with its
     // count, as the recorder took them from the shadow's closings; the source
     // is the shadow's, which stands as the widest run it found.

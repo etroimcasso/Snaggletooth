@@ -9,7 +9,9 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <iterator>
+#include <memory>
 #include <optional>
 #include <string>
 #include <system_error>
@@ -88,6 +90,22 @@ CarriedContent content(std::vector<std::uint8_t> bytes, std::uint32_t order) {
                         .indirect = false,
                         .byteOrigins = {},
                         .order = order};
+}
+
+// Contents as a range holds them, each shared by handle.
+std::vector<std::shared_ptr<const CarriedContent>> held(std::initializer_list<CarriedContent> contents) {
+  std::vector<std::shared_ptr<const CarriedContent>> out;
+  for (const CarriedContent& c : contents) out.push_back(std::make_shared<const CarriedContent>(c));
+  return out;
+}
+
+// A copy of the content `at` holds with `change` made to it, put in its place:
+// a shared content is never changed, so a range that shares it keeps it.
+template <typename Change>
+void replace(std::shared_ptr<const CarriedContent>& at, Change change) {
+  CarriedContent copy = *at;
+  change(copy);
+  at = std::make_shared<const CarriedContent>(std::move(copy));
 }
 
 EnumeratedRun outcome(std::vector<std::uint32_t> values, Address extentMemory) {
@@ -181,13 +199,30 @@ RunRecord everyKind() {
                                       .areas = kAreaTiles1,
                                       .depths = kDepth4,
                                       .palette = 0};
-  landedContent.byteOrigins = {ContentOrigin{.bytes = 3, .origin = imageOrigin(0x100, 0x102)},
-                               ContentOrigin{.bytes = 1, .origin = {}}};
+  landedContent.byteOrigins.add(3, imageOrigin(0x100, 0x102), o.origins);
+  landedContent.byteOrigins.add(1, {}, o.origins);
   CarriedContent bare = content({}, 5);
   bare.cls = RegisterClass::Oam;
   bare.kind = MovedKind::Stream;
   bare.unit = 2;
   bare.indirect = true;
+  // Runs of every form the byte origins hold: three one-byte runs whose
+  // intervals step up by one, two two-byte runs whose intervals step down by
+  // two, a run of two intervals, a run of a register, and a run of nothing.
+  CarriedContent stepped = content({1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, 6);
+  for (std::size_t i = 0; i < 3; ++i) stepped.byteOrigins.add(1, imageOrigin(0x300 + i, 0x300 + i), o.origins);
+  stepped.byteOrigins.add(2, imageOrigin(0x320, 0x321), o.origins);
+  stepped.byteOrigins.add(2, imageOrigin(0x31E, 0x31F), o.origins);
+  stepped.byteOrigins.add(1,
+                          ir::OriginSet{.image = {ir::OriginInterval{.first = 0x340, .last = 0x341},
+                                                  ir::OriginInterval{.first = 0x350, .last = 0x350}},
+                                        .registers = {},
+                                        .save = false,
+                                        .approximate = false},
+                          o.origins);
+  stepped.byteOrigins.add(1, ir::OriginSet{.image = {}, .registers = {0x4214}, .save = false, .approximate = false},
+                          o.origins);
+  stepped.byteOrigins.add(1, {}, o.origins);
   o.staged = {StagedRange{.memory = 0x7E2000,
                           .bytes = 64,
                           .origin = ir::OriginSet{.image = {ir::OriginInterval{.first = 0x100, .last = 0x13B},
@@ -210,7 +245,7 @@ RunRecord everyKind() {
                                                    .bytes = 4,
                                                    .origin = {},
                                                    .sources = {}}},
-                          .contents = {landedContent, bare}},
+                          .contents = held({landedContent, bare, stepped})},
               StagedRange{.memory = 0x7E3000, .bytes = 32, .origin = {}, .writers = {}, .contents = {}}};
   o.streamed = {named(StreamedRange{.site = 0x0080A0,
                                     .registerAddress = 0x002118,
@@ -336,6 +371,10 @@ TEST(RomRecord, ARecordOfEveryKindReadsBackEqualAndRendersAgainToItsOwnText) {
   EXPECT_EQ(text.rfind("snagrun 1\nimage " + std::to_string(rom.size()) + " checksum " + checksum + "\n", 0), 0u);
   EXPECT_EQ(read->observation.moved[0].registerName, "VMDATAL");
   EXPECT_EQ(read->observation.streamed[1].registerName, "APUIO0");
+  // The stepped content reads back as its two progressions and its three runs
+  // with a set from the table.
+  EXPECT_EQ(read->observation.staged[0].contents[2]->byteOrigins.runs(), 8u);
+  EXPECT_EQ(read->observation.staged[0].contents[2]->byteOrigins.segments(), 5u);
   EXPECT_NE(text.find("\nnote run: a note; with a semicolon\n"), std::string::npos);
   EXPECT_NE(text.find("\nenumeration-note enumerate sub_0080C0: 2 values wrote $7E:0000-$7E:0001, extents the run "
                       "never carried; not lifted\n"),
@@ -393,6 +432,25 @@ TEST(RomRecord, AReaderRefusesALineItCannotReadAndNamesIt) {
   EXPECT_EQ(under->observation.staged[0].writers.size(), 1u);
   EXPECT_FALSE(parseRecord(withLine(rom, staged + "seen $00:8000 D=$0000 DBR=$00\n" + writer), error).has_value());
   EXPECT_EQ(error.rfind("line 7: ", 0), 0u) << error;
+
+  // A from line belongs to the nearest content line above it, a blank line and
+  // a writer line between them, and the last content of the text is kept.
+  RunRecord one;
+  CarriedContent carried = content({1, 2}, 0);
+  carried.byteOrigins.add(2, imageOrigin(0x100, 0x101), one.observation.origins);
+  one.observation.staged = {
+      StagedRange{.memory = 0x7E2000, .bytes = 2, .origin = {}, .writers = {}, .contents = held({carried})}};
+  std::string apart = renderRecord(one, rom);
+  const std::size_t from = apart.find("    from ");
+  ASSERT_NE(from, std::string::npos);
+  apart.insert(from, "\n  " + writer + "\n");
+  const std::optional<RunRecord> spaced = parseRecord(apart, error);
+  ASSERT_TRUE(spaced.has_value()) << error;
+  ASSERT_EQ(spaced->observation.staged.size(), 1u);
+  EXPECT_EQ(spaced->observation.staged[0].writers.size(), 1u);
+  ASSERT_EQ(spaced->observation.staged[0].contents.size(), 1u);
+  EXPECT_EQ(spaced->observation.staged[0].contents[0]->byteOrigins.decoded(spaced->observation.origins),
+            carried.byteOrigins.decoded(one.observation.origins));
 }
 
 TEST(RomRecord, AMismatchIsTheImageASizeOrAChecksumNamesAndNothingForItsOwn) {
@@ -424,7 +482,7 @@ TEST(RomRecord, AnObservationJoinedToAnEmptyOneIsThatObservation) {
   RunObservation into;
   joinObservation(into, seen);
   EXPECT_TRUE(into == seen);
-  EXPECT_EQ(into.staged[0].contents[1].order, 5u);
+  EXPECT_EQ(into.staged[0].contents[1]->order, 5u);
   EXPECT_EQ(into.landed[0].landing.palette, std::optional<std::size_t>(1));
 }
 
@@ -499,6 +557,8 @@ TEST(RomRecord, EachKindJoinsByTheIdentityTheRunKeepsItUnder) {
   // its sources united, a content both hold is once and `from`'s others follow
   // `into`'s in their order of carries.
   CarriedContent same = content({1, 2}, 4);
+  same.byteOrigins.add(2, ir::OriginSet{.image = {}, .registers = {0x2137}, .save = false, .approximate = false},
+                       into.origins);
   CarriedContent earlier = content({3, 4}, 2);
   into.staged = {StagedRange{.memory = 0x7E2000,
                              .bytes = 64,
@@ -508,9 +568,20 @@ TEST(RomRecord, EachKindJoinsByTheIdentityTheRunKeepsItUnder) {
                                                       .bytes = 10,
                                                       .origin = imageOrigin(0x100, 0x10F),
                                                       .sources = {ir::OriginInterval{.first = 0x100, .last = 0x10F}}}},
-                             .contents = {same, earlier}}};
+                             .contents = held({same, earlier})}};
   CarriedContent sameAgain = content({1, 2}, 0);
   sameAgain.landing = PortLanding{};
+  // `from`'s contents name their sets in `from`'s table, where the set of two
+  // intervals stands at the index `into`'s register set stands at in `into`'s.
+  const ir::OriginSet twoIntervals{.image = {ir::OriginInterval{.first = 0x130, .last = 0x131},
+                                            ir::OriginInterval{.first = 0x140, .last = 0x140}},
+                                   .registers = {},
+                                   .save = false,
+                                   .approximate = false};
+  CarriedContent fromTwo = content({5}, 3);
+  fromTwo.byteOrigins.add(1, twoIntervals, from.origins);
+  CarriedContent fromPlain = content({6}, 1);
+  fromPlain.byteOrigins.add(1, imageOrigin(0x150, 0x150), from.origins);
   from.staged = {StagedRange{.memory = 0x7E2000,
                              .bytes = 64,
                              .origin = imageOrigin(0x110, 0x11F),
@@ -524,12 +595,12 @@ TEST(RomRecord, EachKindJoinsByTheIdentityTheRunKeepsItUnder) {
                                                       .bytes = 20,
                                                       .origin = {},
                                                       .sources = {}}},
-                             .contents = {content({5}, 3), sameAgain, content({6}, 1)}},
+                             .contents = held({fromTwo, sameAgain, fromPlain})},
                  StagedRange{.memory = 0x7E1000,
                              .bytes = 8,
                              .origin = {},
                              .writers = {},
-                             .contents = {content({7}, 0)}}};
+                             .contents = held({content({7}, 0)})}};
 
   // Outcomes that differ only in values are one; two that differ in an extent are two.
   into.enumerated = {outcome({0, 1}, 0x7E6000)};
@@ -603,7 +674,7 @@ TEST(RomRecord, EachKindJoinsByTheIdentityTheRunKeepsItUnder) {
 
   ASSERT_EQ(into.staged.size(), 2u);
   EXPECT_EQ(into.staged[0].memory, 0x7E1000u);
-  EXPECT_EQ(into.staged[0].contents[0].order, 5u);
+  EXPECT_EQ(into.staged[0].contents[0]->order, 5u);
   const StagedRange& joined = into.staged[1];
   EXPECT_EQ(joined.origin.image, (std::vector<ir::OriginInterval>{{.first = 0x100, .last = 0x11F}}));
   ASSERT_EQ(joined.writers.size(), 2u);
@@ -612,13 +683,20 @@ TEST(RomRecord, EachKindJoinsByTheIdentityTheRunKeepsItUnder) {
   EXPECT_EQ(joined.writers[1].sources, (std::vector<ir::OriginInterval>{{.first = 0x100, .last = 0x11F}}));
   EXPECT_EQ(joined.writers[1].origin.image, (std::vector<ir::OriginInterval>{{.first = 0x100, .last = 0x11F}}));
   ASSERT_EQ(joined.contents.size(), 4u);
-  EXPECT_EQ(joined.contents[0].order, 4u);
-  EXPECT_FALSE(joined.contents[0].landing.has_value());
-  EXPECT_EQ(joined.contents[1].order, 2u);
-  EXPECT_EQ(joined.contents[2].bytes, (std::vector<std::uint8_t>{6}));
-  EXPECT_EQ(joined.contents[2].order, 6u);
-  EXPECT_EQ(joined.contents[3].bytes, (std::vector<std::uint8_t>{5}));
-  EXPECT_EQ(joined.contents[3].order, 8u);
+  EXPECT_EQ(joined.contents[0]->order, 4u);
+  EXPECT_FALSE(joined.contents[0]->landing.has_value());
+  EXPECT_EQ(joined.contents[1]->order, 2u);
+  EXPECT_EQ(joined.contents[2]->bytes, (std::vector<std::uint8_t>{6}));
+  EXPECT_EQ(joined.contents[2]->order, 6u);
+  EXPECT_EQ(joined.contents[3]->bytes, (std::vector<std::uint8_t>{5}));
+  EXPECT_EQ(joined.contents[3]->order, 8u);
+  // The contents taken from `from` read over `into`'s table as the runs they
+  // read as over `from`'s, and `into`'s table holds the set of two intervals;
+  // the content `into` held keeps its own.
+  EXPECT_EQ(joined.contents[3]->byteOrigins.decoded(into.origins), fromTwo.byteOrigins.decoded(from.origins));
+  EXPECT_EQ(joined.contents[2]->byteOrigins.decoded(into.origins), fromPlain.byteOrigins.decoded(from.origins));
+  EXPECT_TRUE(into.origins.find(twoIntervals).has_value());
+  EXPECT_EQ(joined.contents[0]->byteOrigins.decoded(into.origins), same.byteOrigins.decoded(into.origins));
 
   ASSERT_EQ(into.enumerated.size(), 2u);
   EXPECT_EQ(into.enumerated[0].values, (std::vector<std::uint32_t>{0, 1, 4}));
@@ -638,6 +716,55 @@ TEST(RomRecord, EachKindJoinsByTheIdentityTheRunKeepsItUnder) {
   EXPECT_EQ(into.spc700Nodes, 9u);
   EXPECT_EQ(into.originSets, 70u);
   EXPECT_EQ(into.originCap, 128u);
+}
+
+TEST(RomRecord, TwoObservationsWithTablesInAnotherOrderCompareEqual) {
+  // The same contents added to two observations in two orders, so each table
+  // holds the two sets at the indices the other holds them in reverse.
+  const ir::OriginSet registers{.image = {}, .registers = {0x2137}, .save = false, .approximate = false};
+  const ir::OriginSet twoIntervals{.image = {ir::OriginInterval{.first = 0x130, .last = 0x131},
+                                            ir::OriginInterval{.first = 0x140, .last = 0x140}},
+                                   .registers = {},
+                                   .save = false,
+                                   .approximate = false};
+  const auto build = [&](RunObservation& o, bool registersFirst) {
+    CarriedContent one = content({1}, 0);
+    CarriedContent two = content({2}, 1);
+    if (registersFirst) {
+      one.byteOrigins.add(1, registers, o.origins);
+      two.byteOrigins.add(1, twoIntervals, o.origins);
+    } else {
+      two.byteOrigins.add(1, twoIntervals, o.origins);
+      one.byteOrigins.add(1, registers, o.origins);
+    }
+    o.staged = {StagedRange{.memory = 0x7E2000, .bytes = 2, .origin = {}, .writers = {}, .contents = held({one, two})}};
+  };
+  RunObservation a;
+  build(a, true);
+  RunObservation b;
+  build(b, false);
+  ASSERT_NE(a.origins.find(registers), b.origins.find(registers));
+  EXPECT_TRUE(a == b);
+  EXPECT_TRUE(sameRun(a, b));
+
+  // A content's origin, or its place in the order of carries, changed: neither
+  // holds.
+  RunObservation otherOrigin = b;
+  replace(otherOrigin.staged[0].contents[0], [&](CarriedContent& c) { c.origin = twoIntervals; });
+  EXPECT_FALSE(a == otherOrigin);
+  EXPECT_FALSE(sameRun(a, otherOrigin));
+  RunObservation otherOrder = b;
+  replace(otherOrder.staged[0].contents[1], [](CarriedContent& c) { c.order = 7; });
+  EXPECT_FALSE(a == otherOrder);
+  EXPECT_FALSE(sameRun(a, otherOrder));
+
+  // One run's set changed: neither holds.
+  replace(b.staged[0].contents[1], [&](CarriedContent& c) {
+    c.byteOrigins = ByteOrigins{};
+    c.byteOrigins.add(1, registers, b.origins);
+  });
+  EXPECT_FALSE(a == b);
+  EXPECT_FALSE(sameRun(a, b));
 }
 
 TEST(RomRecord, RecordsOfOneRunCountItsSightingsOnceAndJoinTheirOutcomes) {
@@ -726,9 +853,10 @@ TEST(RomRecord, RecordsAreNumberedFilesUnderTheTreesRunsAndATextIsWrittenOnce) {
   const std::vector<std::uint8_t> rom = liftingImage();
   std::string error;
 
-  const std::optional<std::vector<RunRecord>> none = readRecords(dir, rom, error);
+  const std::optional<FoldedRecords> none = readRecords(dir, rom, error);
   ASSERT_TRUE(none.has_value()) << error;
-  EXPECT_TRUE(none->empty());
+  EXPECT_TRUE(none->heads.empty());
+  EXPECT_TRUE(none->folded == RunRecord{});
 
   const RunRecord first = everyKind();
   RunRecord second = first;
@@ -753,10 +881,10 @@ TEST(RomRecord, RecordsAreNumberedFilesUnderTheTreesRunsAndATextIsWrittenOnce) {
   EXPECT_LT(packed.size(), renderRecord(first, rom).size()) << "compressed";
   // The parameters — level 19, the long window, one thread — give this record
   // exactly this file, on every platform.
-  EXPECT_EQ(packed.size(), 1679u) << "the record's file";
+  EXPECT_EQ(packed.size(), 1731u) << "the record's file";
   std::uint64_t hash = 0xCBF29CE484222325u;  // FNV-1a over the file's bytes
   for (const char c : packed) hash = (hash ^ static_cast<std::uint8_t>(c)) * 0x100000001B3u;
-  EXPECT_EQ(hash, 7592184046074743795u) << "the record's file, byte for byte";
+  EXPECT_EQ(hash, 14619569832678393629u) << "the record's file, byte for byte";
 
   // Past four digits a number takes as many as it needs, and the records stand
   // in the order of their numbers.
@@ -766,28 +894,36 @@ TEST(RomRecord, RecordsAreNumberedFilesUnderTheTreesRunsAndATextIsWrittenOnce) {
   third.observation.instructions = 3;
   ASSERT_TRUE(writeRecord(third, rom, dir, error)) << error;
   EXPECT_TRUE(std::filesystem::is_regular_file(dir / "runs" / "10000.snagrun.zst"));
-  const std::optional<std::vector<RunRecord>> read = readRecords(dir, rom, error);
+  const std::optional<FoldedRecords> read = readRecords(dir, rom, error);
   ASSERT_TRUE(read.has_value()) << error;
-  ASSERT_EQ(read->size(), 4u);
-  EXPECT_TRUE((*read)[0] == first);
-  EXPECT_TRUE((*read)[1] == second);
-  EXPECT_TRUE((*read)[2] == second);
-  EXPECT_TRUE((*read)[3] == third);
+  ASSERT_EQ(read->heads.size(), 4u);
+  const std::vector<std::string> names{"0001.snagrun.zst", "0002.snagrun.zst", "9999.snagrun.zst",
+                                       "10000.snagrun.zst"};
+  const std::vector<RunRecord> each{first, second, second, third};
+  for (std::size_t i = 0; i < each.size(); ++i) {
+    EXPECT_EQ(read->heads[i].file, dir / "runs" / names[i]);
+    const std::optional<RunRecord> one = readRecord(read->heads[i].file, rom, error);
+    ASSERT_TRUE(one.has_value()) << error;
+    EXPECT_TRUE(*one == each[i]) << names[i];
+  }
+  EXPECT_TRUE(read->folded == foldRecords(each));
 
   // Any zstd file of a record's text is the record: one another compressor
   // wrote is read, and the same text is not written again beside it.
   RunRecord fourth = first;
   fourth.observation.instructions = 4;
   putFile(dir / "runs" / "10001.snagrun.zst", rawZstd(renderRecord(fourth, rom)));
-  const std::optional<std::vector<RunRecord>> stored = readRecords(dir, rom, error);
+  const std::optional<FoldedRecords> stored = readRecords(dir, rom, error);
   ASSERT_TRUE(stored.has_value()) << error;
-  ASSERT_EQ(stored->size(), 5u);
-  EXPECT_TRUE(stored->back() == fourth);
+  ASSERT_EQ(stored->heads.size(), 5u);
+  const std::optional<RunRecord> foreign = readRecord(stored->heads.back().file, rom, error);
+  ASSERT_TRUE(foreign.has_value()) << error;
+  EXPECT_TRUE(*foreign == fourth);
   ASSERT_TRUE(writeRecord(fourth, rom, dir, error)) << error;
   EXPECT_FALSE(std::filesystem::exists(dir / "runs" / "10002.snagrun.zst"));
   // A file under `runs/` named otherwise is not a record, and is left alone.
   putFile(dir / "runs" / "0005.snagrun", renderRecord(fourth, rom));
-  ASSERT_EQ(readRecords(dir, rom, error)->size(), 5u) << error;
+  ASSERT_EQ(readRecords(dir, rom, error)->heads.size(), 5u) << error;
   EXPECT_TRUE(std::filesystem::exists(dir / "runs" / "0005.snagrun"));
 
   // A zstd file of text that is not a record is refused by its head.
@@ -832,6 +968,227 @@ TEST(RomRecord, RecordsAreNumberedFilesUnderTheTreesRunsAndATextIsWrittenOnce) {
   EXPECT_EQ(error.rfind(path + ": the record was written for an image of", 0), 0u) << error;
 
   std::filesystem::remove_all(dir, ec);
+}
+
+// Three records of the enumerating example under `<dir>/runs/`: a run of
+// twelve frames with one outcome, a run of twenty frames, and the first run
+// again with another outcome. Answers the three in the order written.
+std::vector<RunRecord> threeRecords(const std::filesystem::path& dir, const std::vector<std::uint8_t>& rom) {
+  constexpr std::uint64_t kFrame = 357'366u;
+  RunRecord first;
+  first.observation = observeRun(rom, 12u * kFrame, InputScript{}, first.notes);
+  first.observation.enumerated = {outcome({1}, 0x7E7000)};
+  first.observation.variantsRun = 1;
+  first.enumerationNotes = {"enumerate sub_0080C0: a note of the first run"};
+  RunRecord second;
+  second.observation = observeRun(rom, 20u * kFrame, InputScript{}, second.notes);
+  RunRecord third = first;
+  third.observation.enumerated = {outcome({7}, 0x7E7000), outcome({2}, 0x7E7100)};
+  third.observation.variantsRun = 3;
+  third.enumerationNotes = {"enumerate sub_0080C0: a note of the third run",
+                            "enumerate sub_0080C0: a note of the first run"};
+  std::string error;
+  for (const RunRecord* record : {&first, &second, &third}) EXPECT_TRUE(writeRecord(*record, rom, dir, error)) << error;
+  return {first, second, third};
+}
+
+TEST(RomRecord, TheFoldAtReadIsTheFoldOverTheRecordsRead) {
+  const std::filesystem::path dir = std::filesystem::temp_directory_path() / "snaggletooth_record_fold_test";
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+  const std::vector<std::uint8_t> rom = examples::enumeratingImage();
+  const std::vector<RunRecord> written = threeRecords(dir, rom);
+  ASSERT_NE(countsOf(written[0].observation), countsOf(written[1].observation)) << "two plays of the example";
+
+  std::string error;
+  const std::optional<FoldedRecords> read = readRecords(dir, rom, error);
+  ASSERT_TRUE(read.has_value()) << error;
+  std::vector<RunRecord> each;
+  for (const char* name : {"0001.snagrun.zst", "0002.snagrun.zst", "0003.snagrun.zst"}) {
+    std::optional<RunRecord> one = readRecord(dir / "runs" / name, rom, error);
+    ASSERT_TRUE(one.has_value()) << error;
+    each.push_back(std::move(*one));
+  }
+  EXPECT_TRUE(read->folded == foldRecords(each));
+  ASSERT_EQ(read->heads.size(), 3u);
+  const std::vector<bool> distinct{true, true, false};
+  for (std::size_t i = 0; i < 3u; ++i) {
+    EXPECT_EQ(read->heads[i].file, dir / "runs" / ("000" + std::to_string(i + 1u) + ".snagrun.zst"));
+    EXPECT_EQ(read->heads[i].distinct, distinct[i]) << i;
+    EXPECT_EQ(read->heads[i].counts, countsOf(each[i].observation)) << i;
+  }
+  // A head's counts are the record's `counts` line, field for field.
+  const RunObservation& o = each[1].observation;
+  EXPECT_EQ(read->heads[1].counts, (RunCounts{.instructions = o.instructions,
+                                              .interrupts = o.interrupts,
+                                              .nodes = o.nodes,
+                                              .divergences = o.divergences,
+                                              .spc700Instructions = o.spc700Instructions,
+                                              .spc700Nodes = o.spc700Nodes,
+                                              .spc700Divergences = o.spc700Divergences,
+                                              .originSets = o.originSets,
+                                              .originCap = o.originCap}));
+  // The third is the first run again: its sightings count once, its outcomes
+  // and its enumeration's counts join.
+  EXPECT_EQ(read->folded.observation.instructions,
+            written[0].observation.instructions + written[1].observation.instructions);
+  EXPECT_EQ(read->folded.observation.variantsRun, 4u);
+  ASSERT_EQ(read->folded.observation.enumerated.size(), 2u);
+  EXPECT_EQ(read->folded.observation.enumerated[0].values, (std::vector<std::uint32_t>{1, 7}));
+  EXPECT_EQ(read->folded.enumerationNotes, (std::vector<std::string>{"enumerate sub_0080C0: a note of the first run",
+                                                                     "enumerate sub_0080C0: a note of the third run"}));
+  std::filesystem::remove_all(dir, ec);
+}
+
+TEST(RomRecord, ARecordWithEqualCountsAndAnotherListIsADistinctRun) {
+  const std::filesystem::path dir = std::filesystem::temp_directory_path() / "snaggletooth_record_counts_test";
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+  const std::vector<std::uint8_t> rom = liftingImage();
+  const RunRecord first = everyKind();
+  RunRecord second = first;
+  second.observation.moved.push_back(moved(0x0080F0, 2));
+  ASSERT_EQ(countsOf(first.observation), countsOf(second.observation));
+  std::string error;
+  ASSERT_TRUE(writeRecord(first, rom, dir, error)) << error;
+  ASSERT_TRUE(writeRecord(second, rom, dir, error)) << error;
+
+  const std::optional<FoldedRecords> read = readRecords(dir, rom, error);
+  ASSERT_TRUE(read.has_value()) << error;
+  ASSERT_EQ(read->heads.size(), 2u);
+  EXPECT_TRUE(read->heads[0].distinct);
+  EXPECT_TRUE(read->heads[1].distinct);
+  RunObservation joined = first.observation;
+  joinObservation(joined, second.observation);
+  EXPECT_TRUE(read->folded.observation == joined);
+  EXPECT_EQ(read->folded.observation.moved[0].times, 2u * first.observation.moved[0].times);
+  EXPECT_EQ(read->folded.observation.instructions, 2u * first.observation.instructions);
+  std::filesystem::remove_all(dir, ec);
+}
+
+TEST(RomRecord, AReadRecordIsAParsedRecord) {
+  const std::filesystem::path dir = std::filesystem::temp_directory_path() / "snaggletooth_record_one_test";
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+  const std::vector<std::uint8_t> rom = liftingImage();
+  const RunRecord record = everyKind();
+  std::string error;
+  ASSERT_TRUE(writeRecord(record, rom, dir, error)) << error;
+  const std::filesystem::path file = dir / "runs" / "0001.snagrun.zst";
+  const std::optional<RunRecord> read = readRecord(file, rom, error);
+  ASSERT_TRUE(read.has_value()) << error;
+  const std::optional<RunRecord> parsed = parseRecord(renderRecord(record, rom), error);
+  ASSERT_TRUE(parsed.has_value()) << error;
+  EXPECT_TRUE(*read == *parsed);
+
+  // A file that is not there, one cut short, a text that does not parse, and a
+  // record of another image are refused by the file's path.
+  const std::filesystem::path missing = dir / "runs" / "0002.snagrun.zst";
+  EXPECT_FALSE(readRecord(missing, rom, error).has_value());
+  EXPECT_EQ(error, missing.string() + ": cannot be read");
+  const std::string whole = rawZstd(renderRecord(record, rom));
+  putFile(file, whole.substr(0, whole.size() / 2u));
+  EXPECT_FALSE(readRecord(file, rom, error).has_value());
+  EXPECT_EQ(error, file.string() + ": not a whole zstd file");
+  putFile(file, rawZstd(withLine(rom, "nothing a record holds")));
+  EXPECT_FALSE(readRecord(file, rom, error).has_value());
+  EXPECT_EQ(error.rfind(file.string() + ": ", 0), 0u) << error;
+  EXPECT_GT(error.size(), file.string().size() + 2u);
+  std::vector<std::uint8_t> longer = rom;
+  longer.resize(rom.size() * 2u, 0xFF);
+  putFile(file, rawZstd(renderRecord(record, longer)));
+  EXPECT_FALSE(readRecord(file, rom, error).has_value());
+  EXPECT_EQ(error.rfind(file.string() + ": the record was written for an image of", 0), 0u) << error;
+  std::filesystem::remove_all(dir, ec);
+}
+
+TEST(RomRecord, TheCompareIsToldAsItsOwnStage) {
+  const std::filesystem::path dir = std::filesystem::temp_directory_path() / "snaggletooth_record_stage_test";
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+  const std::vector<std::uint8_t> rom = examples::enumeratingImage();
+  threeRecords(dir, rom);
+  std::vector<std::string> told;
+  std::string error;
+  ASSERT_TRUE(readRecords(dir, rom, error, [&](const Progress& p) { told.emplace_back(p.stage); }).has_value())
+      << error;
+  ASSERT_EQ(told.size(), 4u);
+  EXPECT_EQ(told[0].rfind("decompressing runs/0001.snagrun.zst (", 0), 0u) << told[0];
+  EXPECT_EQ(told[1].rfind("decompressing runs/0002.snagrun.zst (", 0), 0u) << told[1];
+  EXPECT_EQ(told[2].rfind("decompressing runs/0003.snagrun.zst (", 0), 0u) << told[2];
+  EXPECT_EQ(told[3], "comparing runs/0001.snagrun.zst");
+  std::filesystem::remove_all(dir, ec);
+}
+
+TEST(RomRecord, AnObservationOverTheFoldSharesItsContentsAndStandsOnItsTable) {
+  // A fold of two records of two runs.
+  const std::vector<std::uint8_t> rom = liftingImage();
+  const RunRecord first = everyKind();
+  RunRecord second = first;
+  second.observation.moved.push_back(moved(0x0080F0, 2));
+  auto records = std::make_shared<FoldedRecords>();
+  records->folded = foldRecords(std::vector<RunRecord>{first, second});
+  const RunObservation& fold = records->folded.observation;
+  const std::string foldText = renderRecord(records->folded, rom);
+  const std::size_t foldSets = fold.origins.size();
+
+  // Every content the fold's own, by handle; the table stands on the fold's
+  // and holds nothing of its own.
+  RunObservation over = observationOver(records);
+  ASSERT_EQ(over.staged.size(), fold.staged.size());
+  ASSERT_FALSE(fold.staged[0].contents.empty());
+  for (std::size_t i = 0; i < fold.staged.size(); ++i) {
+    ASSERT_EQ(over.staged[i].contents.size(), fold.staged[i].contents.size());
+    for (std::size_t c = 0; c < fold.staged[i].contents.size(); ++c) {
+      EXPECT_EQ(over.staged[i].contents[c].get(), fold.staged[i].contents[c].get()) << i << " " << c;
+    }
+  }
+  EXPECT_EQ(over.origins.base().get(), &fold.origins);
+  EXPECT_EQ(over.origins.own(), 0u);
+  EXPECT_EQ(over.origins.size(), foldSets);
+  EXPECT_TRUE(over == fold);
+  EXPECT_TRUE(sameRun(over, fold));
+
+  // A run joined after: its new content is a handle of its own, its set of
+  // several intervals lands past the base in the standing table alone, and the
+  // fold reads as it did.
+  const ir::OriginSet severalIntervals{.image = {ir::OriginInterval{.first = 0x360, .last = 0x361},
+                                                ir::OriginInterval{.first = 0x370, .last = 0x370}},
+                                       .registers = {},
+                                       .save = false,
+                                       .approximate = false};
+  ASSERT_FALSE(fold.origins.find(severalIntervals).has_value());
+  RunObservation run;
+  CarriedContent fresh = content({9, 9, 9}, 0);
+  fresh.byteOrigins.add(2, severalIntervals, run.origins);
+  fresh.byteOrigins.add(1, imageOrigin(0x380, 0x380), run.origins);
+  run.staged = {StagedRange{.memory = 0x7E2000, .bytes = 64, .origin = {}, .writers = {}, .contents = held({fresh})}};
+  joinObservation(over, run);
+  const std::size_t held0 = fold.staged[0].contents.size();
+  ASSERT_EQ(over.staged[0].memory, fold.staged[0].memory);
+  ASSERT_EQ(over.staged[0].contents.size(), held0 + 1u);
+  for (std::size_t c = 0; c < held0; ++c) {
+    EXPECT_EQ(over.staged[0].contents[c].get(), fold.staged[0].contents[c].get()) << c;
+  }
+  const CarriedContent& joined = *over.staged[0].contents[held0];
+  EXPECT_EQ(joined.bytes, (std::vector<std::uint8_t>{9, 9, 9}));
+  EXPECT_EQ(joined.byteOrigins.decoded(over.origins), fresh.byteOrigins.decoded(run.origins));
+  EXPECT_EQ(over.origins.find(severalIntervals), std::optional<OriginIndex>(static_cast<OriginIndex>(foldSets)));
+  EXPECT_EQ(over.origins.own(), 1u);
+  EXPECT_FALSE(fold.origins.find(severalIntervals).has_value());
+  EXPECT_EQ(fold.origins.size(), foldSets);
+  EXPECT_EQ(fold.staged[0].contents.size(), held0);
+  EXPECT_EQ(renderRecord(records->folded, rom), foldText);
+  EXPECT_FALSE(sameRun(over, fold));
+
+  // The answer keeps the fold alive: with the last other handle let go, the
+  // contents the fold made still read over the standing table.
+  const std::weak_ptr<const FoldedRecords> kept = records;
+  const std::vector<ContentOrigin> stepped = first.observation.staged[0].contents[2]->byteOrigins.decoded(
+      first.observation.origins);
+  records.reset();
+  EXPECT_FALSE(kept.expired());
+  EXPECT_EQ(over.staged[0].contents[2]->byteOrigins.decoded(over.origins), stepped);
 }
 
 }  // namespace
