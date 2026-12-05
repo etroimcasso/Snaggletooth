@@ -208,7 +208,8 @@ jobs:
 
   # ── macOS ARM64 (ericmacmini) ────────────────────────────────────────────────
   # The three ARM64 jobs share one physical host (the Mac and its linmac/winmac
-  # VMs), so they are chained with needs: to run one at a time.
+  # VMs), so they are chained with needs: to run one at a time, and each runs its
+  # tests three at a time.
   macos-arm64:
     name: macOS ARM64 (ericmacmini)
     runs-on: [self-hosted, macOS, ARM64, ericmacmini]
@@ -287,7 +288,7 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p "$GITHUB_WORKSPACE/ci-output"
-          ctest --test-dir "$GITHUB_WORKSPACE/build" --output-on-failure \
+          ctest --test-dir "$GITHUB_WORKSPACE/build" --output-on-failure --parallel 3 \
             2>&1 | tee "$GITHUB_WORKSPACE/ci-output/macos-arm64-results.txt"
 
       - name: ccache stats
@@ -381,7 +382,7 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p "$GITHUB_WORKSPACE/ci-output"
-          ctest --test-dir "$GITHUB_WORKSPACE/build" --output-on-failure \
+          ctest --test-dir "$GITHUB_WORKSPACE/build" --output-on-failure --parallel 3 \
             2>&1 | tee "$GITHUB_WORKSPACE/ci-output/linux-arm64-results.txt"
 
       - name: ccache stats
@@ -473,7 +474,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path "$env:GITHUB_WORKSPACE\ci-output" | Out-Null
           $results = "$env:GITHUB_WORKSPACE\ci-output\windows-arm64-results.txt"
-          cmd /c "ctest --test-dir C:\snaggletooth-ci-build -C Release --output-on-failure 2>&1" |
+          cmd /c "ctest --test-dir C:\snaggletooth-ci-build -C Release --output-on-failure --parallel 3 2>&1" |
             Tee-Object -FilePath $results
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 

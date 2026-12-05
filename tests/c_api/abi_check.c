@@ -1,0 +1,209 @@
+/*
+ * The C API's header compiled as C by the platform's C compiler and the shared library driven
+ * from C, which is what every binding does. It builds a machine over a small cartridge, runs it,
+ * drains its audio, takes and restores its state, presents a pad and takes a picture, checking
+ * each answer. Each step prints its name; the program returns 0 when every step holds and the
+ * failing step's number otherwise.
+ */
+
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "snaggletooth/snaggletooth.h"
+
+#define IMAGE_BYTES 32768u
+#define NTSC_FRAME 357366u
+#define STATE_BYTES_NO_SAVE 268858u
+
+/*
+ * A one-bank LoROM image with no header, run in emulation mode.
+ *
+ *   $8000  LDA #$81     ; NMI on, the controllers read once a frame
+ *          STA $4200
+ *   loop:  WAI
+ *          BRA loop
+ *   $8010  LDA $4210    ; the NMI handler: acknowledge, count the frame
+ *          INC $0012
+ *   $8016  RTI          ; also the IRQ handler
+ *
+ * Vectors (emulation mode): NMI $FFFA -> $8010, reset $FFFC -> $8000, IRQ $FFFE -> $8016.
+ */
+static uint8_t image[IMAGE_BYTES];
+
+static void build_image(void) {
+  static const uint8_t reset_code[] = {0xA9, 0x81, 0x8D, 0x00, 0x42, 0xCB, 0x80, 0xFD};
+  static const uint8_t nmi_code[] = {0xAD, 0x10, 0x42, 0xEE, 0x12, 0x00, 0x40};
+  memset(image, 0, sizeof image);
+  memcpy(image + 0x0000u, reset_code, sizeof reset_code);
+  memcpy(image + 0x0010u, nmi_code, sizeof nmi_code);
+  image[0x7FFAu] = 0x10u;
+  image[0x7FFBu] = 0x80u;
+  image[0x7FFCu] = 0x00u;
+  image[0x7FFDu] = 0x80u;
+  image[0x7FFEu] = 0x16u;
+  image[0x7FFFu] = 0x80u;
+}
+
+struct frame_count {
+  unsigned frames;
+  uint32_t width;
+  uint32_t height;
+};
+
+static void count_frame(void* user, const snag_video_frame* frame) {
+  struct frame_count* count = (struct frame_count*)user;
+  count->frames += 1u;
+  count->width = frame->width;
+  count->height = frame->height;
+}
+
+static int step_number;
+
+static int check(int holds, const char* name) {
+  step_number += 1;
+  printf("%2d %s: %s\n", step_number, name, holds ? "ok" : "FAILED");
+  return holds;
+}
+
+int main(void) {
+  snag_snes_options options;
+  snag_snes* snes = NULL;
+  snag_region region = SNAG_REGION_PAL;
+  snag_joypad pad;
+  snag_joypad read_back;
+  uint8_t present = 0u;
+  int16_t audio[2u * 1024u];
+  size_t state_size = 0u;
+  uint8_t* state = NULL;
+  uint16_t hpos = 0xFFFFu, vpos = 0xFFFFu;
+  uint8_t field = 0xFFu;
+  snag_button button = SNAG_BUTTON_B;
+  snag_console_clock clock;
+  struct frame_count count = {0u, 0u, 0u};
+  int result = 0;
+
+  build_image();
+
+  memset(&options, 0, sizeof options);
+  options.size = sizeof options;
+  if (!check(snag_snes_options_default(&options) == SNAG_OK && options.region == SNAG_REGION_NTSC &&
+                 options.ipl_stub == 1u,
+             "options sized and defaulted")) {
+    return step_number;
+  }
+  options.rom = image;
+  options.rom_size = sizeof image;
+
+  if (!check(snag_snes_create(&options, &snes) == SNAG_OK && snes != NULL, "create")) {
+    return step_number;
+  }
+
+  if (!check(snag_snes_region(snes, &region) == SNAG_OK && region == SNAG_REGION_NTSC, "region")) {
+    result = step_number;
+    goto done;
+  }
+
+  memset(&pad, 0, sizeof pad);
+  pad.start = 1u;
+  memset(&read_back, 0, sizeof read_back);
+  if (!check(snag_snes_set_joypad(snes, SNAG_PORT_ONE, &pad) == SNAG_OK &&
+                 snag_snes_joypad(snes, SNAG_PORT_ONE, &read_back, &present) == SNAG_OK &&
+                 present == 1u && memcmp(&pad, &read_back, sizeof pad) == 0,
+             "a pad presented and read back")) {
+    result = step_number;
+    goto done;
+  }
+
+  if (!check(snag_snes_run(snes, NTSC_FRAME) == NTSC_FRAME, "one frame run")) {
+    result = step_number;
+    goto done;
+  }
+
+  {
+    const size_t drained = snag_snes_take_audio(snes, audio, 1024u);
+    if (!check(drained > 500u && drained < 600u, "a frame's audio drained")) {
+      result = step_number;
+      goto done;
+    }
+  }
+
+  state_size = snag_snes_state_size(snes);
+  if (!check(state_size == STATE_BYTES_NO_SAVE, "the state's size")) {
+    result = step_number;
+    goto done;
+  }
+
+  state = (uint8_t*)malloc(state_size);
+  if (!check(state != NULL && snag_snes_state_bytes(snes, state, state_size) == state_size,
+             "the state taken as bytes")) {
+    result = step_number;
+    goto done;
+  }
+
+  if (!check(snag_snes_restore_bytes(snes, state, state_size) == SNAG_OK, "the state restored")) {
+    result = step_number;
+    goto done;
+  }
+
+  if (!check(snag_snes_step(snes) > 0u, "one instruction stepped")) {
+    result = step_number;
+    goto done;
+  }
+
+  if (!check(snag_snes_beam(snes, &hpos, &vpos, &field) == SNAG_OK && hpos != 0xFFFFu &&
+                 vpos != 0xFFFFu && field <= 1u,
+             "the beam read")) {
+    result = step_number;
+    goto done;
+  }
+
+  if (!check(snag_button_name(SNAG_BUTTON_B) != NULL && strcmp(snag_button_name(SNAG_BUTTON_B), "b") == 0,
+             "a button's name")) {
+    result = step_number;
+    goto done;
+  }
+
+  if (!check(snag_button_from_name("R", &button) == 1 && button == SNAG_BUTTON_R, "a name's button")) {
+    result = step_number;
+    goto done;
+  }
+
+  if (!check(snag_console_clock_of(SNAG_REGION_NTSC, &clock) == SNAG_OK &&
+                 clock.master_cycles_per_frame == NTSC_FRAME,
+             "the console clock")) {
+    result = step_number;
+    goto done;
+  }
+
+  if (!check(snag_copier_header_bytes(image, sizeof image) == 0u, "no copier header")) {
+    result = step_number;
+    goto done;
+  }
+
+  if (!check(snag_api_version() == SNAG_API_VERSION, "the API version")) {
+    result = step_number;
+    goto done;
+  }
+
+  if (!check(snag_version() != NULL, "the library version")) {
+    result = step_number;
+    goto done;
+  }
+
+  if (!check(snag_snes_set_frame_callback(snes, count_frame, &count) == SNAG_OK &&
+                 snag_snes_run(snes, NTSC_FRAME) == NTSC_FRAME && count.frames == 1u &&
+                 count.width == 256u && count.height == 224u,
+             "a picture handed over")) {
+    result = step_number;
+    goto done;
+  }
+
+done:
+  free(state);
+  snag_snes_destroy(snes);
+  if (result == 0) printf("every step holds\n");
+  return result;
+}
