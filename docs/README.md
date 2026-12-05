@@ -18,6 +18,7 @@ The [project README](../README.md) carries the status table — what is live, wh
 | If you want to | Read |
 |---|---|
 | Build the project, or link the library into a program of your own | [build-and-consume.md](build-and-consume.md) |
+| Drive the console from C, or from a language that calls C | [c-api.md](c-api.md) |
 | Hear a cartridge or a dump | [spc-rendering.md](spc-rendering.md) |
 | Run a whole SNES machine | [snes-machine.md](snes-machine.md) |
 | See what a program put into the PPU — its registers, their latches, the memories and when they can be reached | [ppu.md](ppu.md) |
@@ -66,7 +67,8 @@ The [project README](../README.md) carries the status table — what is live, wh
 
 | Page | Covers |
 |---|---|
-| [build-and-consume.md](build-and-consume.md) | Building the project — the requirements, every target, the three configurations one tree supports and the options between them — and consuming it: linking the library from a parent build, what the library is and is not, driving the console and the audio unit from a program of your own, linking a tool library in process, the version identity, the dependencies and what each is for, the third-party test data and how it is pointed at, and the license |
+| [build-and-consume.md](build-and-consume.md) | Building the project — the requirements, every target, the three configurations one tree supports and the options between them — and consuming it: linking the library from a parent build, what the library is and is not, driving the console and the audio unit from a program of your own, consuming the C API, linking a tool library in process, the version identity, the dependencies and what each is for, the third-party test data and how it is pointed at, and the license |
+| [c-api.md](c-api.md) | The C API — the console from C and from any language that calls C: linking the shared library, the header and its two versions, the statuses, building a machine from one options value and the size rule that lets the value grow, running it to a cycle budget or one instruction and holding a run to the console's rate, the controllers and the button vocabulary, the picture, the audio drain and the save handed over through callbacks, the state as bytes and the two ways bytes are refused, the copier header, and a complete program |
 
 ## The machine
 

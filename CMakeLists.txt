@@ -39,7 +39,15 @@ option(SNAGGLETOOTH_BUILD_PLAYER "Build the player, which needs SDL3 and Dear Im
 # shader, and a machine given a device then throws.
 option(SNAGGLETOOTH_GPU_PPU "Compile the GPU PPU's shader into the library (needs the shader tools)" ON)
 
-add_library(snaggletooth STATIC
+# The C API (include/snaggletooth/snaggletooth.h) is a shared library, snaggletooth_c, built over
+# the core for a program written in C or a language that calls C. On by default when Snaggletooth
+# is the top-level project; off when it is vendored into a parent build, which asks for it with
+# -DSNAGGLETOOTH_C_API=ON. Switching it off leaves the static library exactly as it was.
+option(SNAGGLETOOTH_C_API "Build the C API, a shared library over the core" ${PROJECT_IS_TOP_LEVEL})
+
+# The core's sources: the static library below, and the C API's shared library, which compiles
+# them a second time.
+set(SNAGGLETOOTH_CORE_SOURCES
   src/version.cpp
   src/cpu65816.cpp
   src/spc700.cpp
@@ -54,6 +62,7 @@ add_library(snaggletooth STATIC
   src/gpu_ppu.cpp
   src/upd77c25.cpp
 )
+add_library(snaggletooth STATIC ${SNAGGLETOOTH_CORE_SOURCES})
 add_library(snaggletooth::snaggletooth ALIAS snaggletooth)
 
 target_compile_features(snaggletooth PUBLIC cxx_std_20)
@@ -87,6 +96,48 @@ if(MSVC)
   target_compile_options(snaggletooth PRIVATE /W4 /WX)
 else()
   target_compile_options(snaggletooth PRIVATE -Wall -Wextra -Werror)
+endif()
+
+# The C API: the core's sources compiled again, position-independent, with the C surface over
+# them, into one shared library that exports the snag_ symbols and nothing else. The C++ it is
+# written in is the target's own and reaches no consumer, which needs only a C compiler and the
+# header. GCC's C++ runtime is linked into it, so the one file is the whole library; on Windows it
+# runs on the Visual C++ runtime the build used. The shader is not compiled in, so a machine built
+# through the C API draws on the CPU.
+if(SNAGGLETOOTH_C_API)
+  enable_language(C)
+  add_library(snaggletooth_c SHARED ${SNAGGLETOOTH_CORE_SOURCES} src/snaggletooth_c.cpp)
+  add_library(snaggletooth::snaggletooth_c ALIAS snaggletooth_c)
+  target_compile_features(snaggletooth_c PRIVATE cxx_std_20)
+  set_target_properties(snaggletooth_c PROPERTIES
+    CXX_EXTENSIONS OFF
+    POSITION_INDEPENDENT_CODE ON
+    CXX_VISIBILITY_PRESET hidden
+    VISIBILITY_INLINES_HIDDEN ON)
+  target_include_directories(snaggletooth_c PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
+  target_compile_definitions(snaggletooth_c PRIVATE SNAG_BUILD)
+  target_link_libraries(snaggletooth_c PRIVATE Threads::Threads)
+  if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    # The runtime's own symbols stay inside the library, so the snag_ functions are its only
+    # exports there too.
+    target_link_options(snaggletooth_c PRIVATE -static-libstdc++ -static-libgcc -Wl,--exclude-libs,ALL)
+  endif()
+  # Outside a debug build the library drops the code nothing reaches from the snag_ functions and
+  # carries no local symbols. MSVC's release link already drops unreferenced code and keeps its
+  # symbols in a separate file.
+  if(APPLE)
+    target_link_options(snaggletooth_c PRIVATE $<$<NOT:$<CONFIG:Debug>>:-Wl,-dead_strip -Wl,-x>)
+  elseif(NOT MSVC)
+    target_compile_options(snaggletooth_c PRIVATE
+      $<$<NOT:$<CONFIG:Debug>>:-ffunction-sections -fdata-sections>)
+    target_link_options(snaggletooth_c PRIVATE $<$<NOT:$<CONFIG:Debug>>:-Wl,--gc-sections -s>)
+  endif()
+  if(MSVC)
+    target_compile_options(snaggletooth_c PRIVATE /W4 /WX)
+  else()
+    target_compile_options(snaggletooth_c PRIVATE -Wall -Wextra -Werror)
+  endif()
 endif()
 
 # The .spc tooling — the loader, the WAV writer, and the spc_render command-line
@@ -927,5 +978,34 @@ if(SNAGGLETOOTH_BUILD_TESTS)
       target_compile_options(snaggletooth_player_tests PRIVATE -Wall -Wextra -Werror)
     endif()
     gtest_discover_tests(snaggletooth_player_tests DISCOVERY_TIMEOUT 60)
+  endif()
+
+  # The C API's cases drive one cartridge through the C surface and through the C++ one side
+  # by side and hold the two to the same bytes. The C program is the ABI check: the header
+  # compiled as C by the platform's C compiler, linked against the shared library, and run. Both
+  # register on every platform, and the shared library lands in the directory the two programs
+  # are built in, where every platform's loader finds it.
+  if(SNAGGLETOOTH_C_API)
+    add_executable(snaggletooth_c_tests tests/c_api/console_test.cpp)
+    target_link_libraries(snaggletooth_c_tests PRIVATE
+      snaggletooth_c snaggletooth::snaggletooth GTest::gtest_main)
+    if(MSVC)
+      target_compile_options(snaggletooth_c_tests PRIVATE /W4 /WX)
+      target_link_options(snaggletooth_c_tests PRIVATE /STACK:8388608)
+    else()
+      target_compile_options(snaggletooth_c_tests PRIVATE -Wall -Wextra -Werror)
+    endif()
+    gtest_discover_tests(snaggletooth_c_tests DISCOVERY_TIMEOUT 60)
+
+    add_executable(snaggletooth_c_abi tests/c_api/abi_check.c)
+    target_link_libraries(snaggletooth_c_abi PRIVATE snaggletooth_c)
+    set_target_properties(snaggletooth_c_abi PROPERTIES
+      C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
+    if(MSVC)
+      target_compile_options(snaggletooth_c_abi PRIVATE /W4 /WX)
+    else()
+      target_compile_options(snaggletooth_c_abi PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    endif()
+    add_test(NAME SnagAbi.ACProgramDrivesTheMachine COMMAND snaggletooth_c_abi)
   endif()
 endif()
