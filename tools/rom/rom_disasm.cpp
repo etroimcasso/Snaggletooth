@@ -2401,9 +2401,13 @@ CartridgeDisassembly disassembleCartridge(const CartridgeRequest& request) {
   std::uint64_t firstInstructions = 0;
   std::uint64_t firstDivergences = 0;
   // This disassembly's own run, as the run gave it: the first run's
-  // observation and notes, and later the second run's outcomes, counts and
-  // notes. Empty without a run of its own.
-  std::optional<RunRecord> own;
+  // observation, the host's read in place where it handed one over, and later
+  // the second run's outcomes and counts where the run is kept as a record.
+  // Empty without a run of its own. Its notes and the enumeration's are kept
+  // beside it.
+  std::shared_ptr<RunObservation> own;
+  std::vector<std::string> ownNotes;
+  std::vector<std::string> ownEnumerationNotes;
   // The notes every run over the tree made, the records' as the fold holds
   // them and then this run's: each run's as it made them, without a note an
   // earlier run made.
@@ -2424,18 +2428,17 @@ CartridgeDisassembly disassembleCartridge(const CartridgeRequest& request) {
     // A host's run is taken as it was handed over, its notes where this
     // disassembly's own run would put them.
     if (ownRun(request)) {
-      own.emplace();
       if (request.observed != nullptr) {
-        own->observation = *request.observed;
-        own->notes.assign(request.observedNotes.begin(), request.observedNotes.end());
+        own = request.observed;
+        ownNotes.assign(request.observedNotes.begin(), request.observedNotes.end());
       } else {
-        own->observation =
-            observeRun(request.rom, request.runMasterCycles, request.input, own->notes, request.progress);
+        own = std::make_shared<RunObservation>(
+            observeRun(request.rom, request.runMasterCycles, request.input, ownNotes, request.progress));
       }
-      firstInstructions = own->observation.instructions;
-      firstDivergences = own->observation.divergences;
+      firstInstructions = own->instructions;
+      firstDivergences = own->divergences;
     }
-    sayRunNotes(&RunRecord::notes, own ? &own->notes : nullptr);
+    sayRunNotes(&RunRecord::notes, own ? &ownNotes : nullptr);
     // What the tree is made from: an observation over the records' fold, its
     // contents the fold's own, and this run joined to it — unless it is a run
     // a record already holds, which is not counted twice (`foldRecords`): a
@@ -2444,34 +2447,36 @@ CartridgeDisassembly disassembleCartridge(const CartridgeRequest& request) {
     // alone.
     RunObservation observation;
     if (records == nullptr) {
-      observation = request.recordRun ? own->observation : std::move(own->observation);
+      // The tree's lists are taken from its own copy, the contents shared by
+      // handle, so the run stands whole for the record.
+      observation = *own;
     } else if (!own) {
       observation = observationOver(request.records);
     } else {
       observation = observationOver(request.records);
-      const RunCounts counts = countsOf(own->observation);
+      const RunCounts counts = countsOf(*own);
       bool held = false;
       for (const RecordHead& head : records->heads) {
         if (!head.distinct || head.counts != counts) continue;
         std::string error;
         const std::optional<RunRecord> record = readRecord(head.file, request.rom, error);
         if (!record) throw std::runtime_error(error);
-        if (sameRun(record->observation, own->observation)) {
+        if (sameRun(record->observation, *own)) {
           held = true;
           break;
         }
       }
       if (held) {
         RunObservation outcomes;
-        outcomes.enumerated = own->observation.enumerated;
-        outcomes.variantsPlanned = own->observation.variantsPlanned;
-        outcomes.variantsRun = own->observation.variantsRun;
-        outcomes.variantsReturned = own->observation.variantsReturned;
-        outcomes.variantsConfined = own->observation.variantsConfined;
-        outcomes.enumerationCycles = own->observation.enumerationCycles;
+        outcomes.enumerated = own->enumerated;
+        outcomes.variantsPlanned = own->variantsPlanned;
+        outcomes.variantsRun = own->variantsRun;
+        outcomes.variantsReturned = own->variantsReturned;
+        outcomes.variantsConfined = own->variantsConfined;
+        outcomes.enumerationCycles = own->enumerationCycles;
         joinObservation(observation, outcomes);
       } else {
-        joinObservation(observation, own->observation);
+        joinObservation(observation, *own);
       }
     }
     keyed = std::move(observation.samples);
@@ -2897,17 +2902,17 @@ CartridgeDisassembly disassembleCartridge(const CartridgeRequest& request) {
         joinObservation(joined, more);
         out.enumerated = std::move(joined.enumerated);
       }
-      if (own) {
-        own->observation.enumerated = std::move(second->enumerated);
-        own->observation.variantsPlanned = second->variantsPlanned;
-        own->observation.variantsRun = second->variantsRun;
-        own->observation.variantsReturned = second->variantsReturned;
-        own->observation.variantsConfined = second->variantsConfined;
-        own->observation.enumerationCycles = second->enumerationCycles;
+      if (own && request.recordRun) {
+        own->enumerated = std::move(second->enumerated);
+        own->variantsPlanned = second->variantsPlanned;
+        own->variantsRun = second->variantsRun;
+        own->variantsReturned = second->variantsReturned;
+        own->variantsConfined = second->variantsConfined;
+        own->enumerationCycles = second->enumerationCycles;
       }
     }
     sayRunNotes(&RunRecord::enumerationNotes, own ? &enumerationNotes : nullptr);
-    if (own) own->enumerationNotes = std::move(enumerationNotes);
+    if (own) ownEnumerationNotes = std::move(enumerationNotes);
     noteProvenFromWorkRam(out);
   }
 
@@ -2922,7 +2927,11 @@ CartridgeDisassembly disassembleCartridge(const CartridgeRequest& request) {
   liftAssets(out, request);
   if (out.stopped) return out;
   writeSamples(out, request.rom, keyed);
-  if (own && request.recordRun) out.record = std::move(own);
+  if (own && request.recordRun) {
+    out.record = RunRecord{.observation = std::move(*own),
+                           .notes = std::move(ownNotes),
+                           .enumerationNotes = std::move(ownEnumerationNotes)};
+  }
   return out;
 }
 

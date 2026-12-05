@@ -419,13 +419,13 @@ void referenceTree(std::span<const std::uint8_t> rom, const std::filesystem::pat
     }
   }
   std::vector<std::string> notes;
-  const disasm::RunObservation observation = run.finish(notes);
+  disasm::RunObservation observation = run.finish(notes);
   machine.setFrameObserver(nullptr);
   bool found = false;
   std::string error;
   std::optional<disasm::CartridgeRequest> request = disasm::treeRequest(rom, directory, found, error);
   ASSERT_TRUE(request.has_value()) << error;
-  request->observed = &observation;
+  request->observed = std::make_shared<disasm::RunObservation>(std::move(observation));
   request->observedNotes = notes;
   request->captureSound = true;
   const disasm::CartridgeDisassembly disassembly = disasm::disassembleCartridge(*request);

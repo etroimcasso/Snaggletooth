@@ -3582,7 +3582,7 @@ CartridgeDisassembly disassembleHanded(std::span<const std::uint8_t> rom, const 
   CartridgeRequest given = exampleRequest(rom);
   given.observeRun = askedToRun;
   given.runMasterCycles = 1;
-  given.observed = &handed.observation;
+  given.observed = std::make_shared<RunObservation>(handed.observation);
   given.observedNotes = handed.notes;
   return disassembleCartridge(given);
 }
@@ -3633,6 +3633,55 @@ TEST(RomDisasm, AHostsRunPlansNoRoutine) {
   EXPECT_TRUE(handed.enumerated.empty());
   EXPECT_EQ(renderManifest(handed).find("\nenumerated "), std::string::npos);
   EXPECT_FALSE(handed.moved.empty()) << "the handed run's findings are there all the same";
+}
+
+// A host's run, handed over owned, is read in place: kept as the record, it is
+// moved into the record whole and the host's observation is left empty; not
+// kept, it is left as it was handed over.
+TEST(RomDisasm, AHostsObservationIsReadInPlaceAndKeptAsTheRecord) {
+  const std::vector<std::uint8_t> rom = examples::stagingImage();
+  CartridgeRequest given = exampleRequest(rom);
+  const HandedRun hosted = hostsRun(rom, given.runMasterCycles, InputScript{});
+  ASSERT_FALSE(hosted.observation.staged.empty()) << "the run carries staged contents";
+  given.observed = std::make_shared<RunObservation>(hosted.observation);
+  given.observedNotes = hosted.notes;
+  const std::shared_ptr<RunObservation> handed = given.observed;
+  const CartridgeDisassembly kept = disassembleCartridge(given);
+  ASSERT_TRUE(kept.record.has_value());
+  EXPECT_TRUE(kept.record->observation == hosted.observation) << "the record is the run as it was handed over";
+  EXPECT_EQ(kept.record->notes, hosted.notes);
+  EXPECT_TRUE(handed->staged.empty()) << "the run is moved into the record, not copied";
+  EXPECT_TRUE(handed->seen.empty()) << "the run is moved into the record, not copied";
+
+  given.observed = std::make_shared<RunObservation>(hosted.observation);
+  given.recordRun = false;
+  const std::shared_ptr<RunObservation> left = given.observed;
+  const CartridgeDisassembly unkept = disassembleCartridge(given);
+  EXPECT_FALSE(unkept.record.has_value());
+  EXPECT_TRUE(*left == hosted.observation) << "a run not kept is left as it was handed over";
+  EXPECT_EQ(renderManifest(unkept), renderManifest(kept)) << "the tree is the same either way";
+
+  // A run not kept whose values the host runs is left as it was handed over
+  // too: the values' outcomes go to the tree alone.
+  const std::vector<std::uint8_t> planned = examples::enumeratingImage();
+  CartridgeRequest asking = exampleRequest(planned);
+  const HandedRun played = hostsRun(planned, asking.runMasterCycles, InputScript{});
+  asking.observed = std::make_shared<RunObservation>(played.observation);
+  asking.observedNotes = played.notes;
+  asking.recordRun = false;
+  bool asked = false;
+  asking.enumerate = [&](const EnumerationPlan&, std::vector<std::string>&, const ProgressSink&) {
+    asked = true;
+    RunObservation values;
+    values.variantsPlanned = 3;
+    values.variantsRun = 2;
+    return values;
+  };
+  const std::shared_ptr<RunObservation> untouched = asking.observed;
+  const CartridgeDisassembly valued = disassembleCartridge(asking);
+  ASSERT_TRUE(asked) << "the run plans a routine";
+  EXPECT_EQ(valued.enumeration.planned, 3u);
+  EXPECT_TRUE(*untouched == played.observation) << "the values' outcomes are not written into a run not kept";
 }
 
 TEST(RomDisasm, TheTreesRequestIsReadFromItsDirectory) {

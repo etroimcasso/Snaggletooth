@@ -75,7 +75,7 @@ Toolkit toolkitOf(std::span<const std::uint8_t> rom, std::uint64_t cycles, const
   CartridgeRequest request;
   request.rom = rom;
   request.captureSound = false;
-  request.observed = &out.first;
+  request.observed = std::make_shared<RunObservation>(out.first);
   request.observedNotes = out.firstNotes;
   request.recordRun = false;
   out.plan = disassembleCartridge(request).plan;
@@ -651,7 +651,7 @@ TEST(RomValuesRequest, TheHostsFunctionRunsThePlan) {
   CartridgeRequest request;
   request.rom = rom;
   request.captureSound = false;
-  request.observed = &first;
+  request.observed = std::make_shared<RunObservation>(first);
   request.observedNotes = firstNotes;
 
   const CartridgeDisassembly without = disassembleCartridge(request);
@@ -664,6 +664,7 @@ TEST(RomValuesRequest, TheHostsFunctionRunsThePlan) {
   ASSERT_FALSE(answer.observation.enumerated.empty());
   std::optional<EnumerationPlan> given;
   CartridgeRequest asking = request;
+  asking.observed = std::make_shared<RunObservation>(first);
   asking.enumerate = [&](const EnumerationPlan& plan, std::vector<std::string>& notes, const ProgressSink&) {
     given = plan;
     notes.push_back("enumerate sub_008100: a note the host's function made");
@@ -694,7 +695,7 @@ TEST(RomValuesRequest, TheHostsFunctionRunsThePlan) {
   CartridgeRequest unplanned;
   unplanned.rom = other;
   unplanned.captureSound = false;
-  unplanned.observed = &otherFirst;
+  unplanned.observed = std::make_shared<RunObservation>(otherFirst);
   unplanned.observedNotes = otherNotes;
   int asked = 0;
   unplanned.enumerate = [&](const EnumerationPlan&, std::vector<std::string>&, const ProgressSink&) {
@@ -707,6 +708,7 @@ TEST(RomValuesRequest, TheHostsFunctionRunsThePlan) {
 
   bool liftTold = false;
   CartridgeRequest stopping = request;
+  stopping.observed = std::make_shared<RunObservation>(first);
   stopping.progress = [&](const Progress& p) {
     if (p.stage == "lifting the files") liftTold = true;
   };

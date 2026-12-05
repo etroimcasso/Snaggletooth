@@ -22,6 +22,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -92,6 +93,17 @@ struct FoldedRecords {
 // as the form above for that image.
 [[nodiscard]] std::string renderRecord(const RunRecord& record, std::size_t imageBytes,
                                        std::optional<std::uint16_t> checksum);
+
+// The record's text written to `sink` a piece at a time, in order; the pieces
+// joined are `renderRecord`'s text. A piece is a megabyte or a little more, so
+// the text is never held whole.
+void renderRecord(const RunRecord& record, std::size_t imageBytes, std::optional<std::uint16_t> checksum,
+                  const std::function<void(std::string_view)>& sink);
+
+// A record's text as one zstd frame, compressed in one call with the
+// parameters `writeRecord` writes: the bytes `writeRecord` writes for the same
+// text.
+[[nodiscard]] std::string zstdOf(std::string_view text);
 
 // Reads a record. Nothing, with `error` naming the line and what was expected,
 // when a line does not parse or names a kind the grammar does not hold. A
@@ -180,9 +192,13 @@ void joinObservation(RunObservation& into, const RunObservation& from);
 // the highest there, four digits or more, from `0001`, named `.snagrun.zst`:
 // the text as one zstd frame, compressed at level 19 with long-distance
 // matching over a 128 MB window and the frame's content size and checksum
-// written, on one thread, so one text is one file's bytes on every platform. A
-// record whose text a file there already holds is not written again. False,
-// with `error` set, when the file cannot be written.
+// written, on one thread, so one text is one file's bytes on every platform.
+// The text is compressed as it is rendered, its size counted by a render
+// before, and the frame is the one `zstdOf` gives for the whole text. A record
+// whose text a file there already holds is not written again: a file of these
+// bytes, or another compressor's frame of the text's length that decompresses,
+// compared as it goes against a render of the text, to the text. False, with
+// `error` set, when the file cannot be written.
 bool writeRecord(const RunRecord& record, std::span<const std::uint8_t> rom, const std::filesystem::path& directory,
                  std::string& error);
 

@@ -360,13 +360,13 @@ snaggletooth::Snes machine{snaggletooth::SnesConfig{.rom = image}};
 snaggletooth::disasm::ObservedRun run{machine, image};
 for (int second = 0; second < 60; ++second) machine.run(21'477'272u);  // the host's own loop
 std::vector<std::string> notes;
-const snaggletooth::disasm::RunObservation seen = run.finish(notes);
+snaggletooth::disasm::RunObservation seen = run.finish(notes);
 
 bool found = false;
 std::string error;
 std::optional<snaggletooth::disasm::CartridgeRequest> request =
     snaggletooth::disasm::treeRequest(image, "cartridge", found, error);  // the tree's entries and earlier runs
-request->observed = &seen;
+request->observed = std::make_shared<snaggletooth::disasm::RunObservation>(std::move(seen));  // handed over owned
 request->observedNotes = notes;
 snaggletooth::disasm::writeProject(snaggletooth::disasm::disassembleCartridge(*request), "cartridge", error);
 ```
@@ -848,7 +848,7 @@ snaggletooth::disasm::renderTree("cartridge", rendered, error);  // the bank fil
 | `observeRun` | [run the cartridge](#running-the-cartridge) and trace from what the run saw | `false`; `snes_disasm` sets it unless `--no-run` |
 | `runMasterCycles` | the bound on the run, in master cycles | sixty seconds of the master clock |
 | `input` | the [`InputScript`](input-script.md#6-library) replayed into the controller ports during the run | empty: the ports stay empty |
-| `observed`, `observedNotes` | a host's run (`ObservedRun` or `BufferedRun`) and its notes, which the disassembly takes as its own run; set, the cartridge is not booted for a run and `observeRun`, `runMasterCycles` and `input` are not read | none |
+| `observed`, `observedNotes` | a host's run (`ObservedRun` or `BufferedRun`), handed over owned, and its notes, which the disassembly takes as its own run; set, the cartridge is not booted for a run and `observeRun`, `runMasterCycles` and `input` are not read; the disassembly reads it in place and moves it into `CartridgeDisassembly::record` where `recordRun` is set | none |
 | `enumerate` | with `observed` set, how the plan's values are run: given the `EnumerationPlan`, the notes and the progress, it answers a `RunObservation` whose `enumerated` and five enumeration counts are the outcomes and counts of the values it ran, with the values' notes in the order made; the rest of the answer is not read. Not read for a run of the disassembly's own. | none: a host's run runs no routine again |
 | `records` | the [run records](run-record.md) the tree holds, folded as `treeRequest` reads them; the tree is made from the fold and this run together, a run a record already holds counted once | none |
 | `recordRun` | keep this disassembly's own run as `CartridgeDisassembly::record` | `true` |
@@ -1044,9 +1044,9 @@ machine.setJoypad(snaggletooth::JoypadPort::One, pad);
 run.joypad(snaggletooth::JoypadPort::One, pad);
 // ... then the tree:
 std::vector<std::string> notes;
-const disasm::RunObservation seen = run.finish(notes);
+disasm::RunObservation seen = run.finish(notes);
 disasm::CartridgeRequest request = *disasm::treeRequest(image, "cartridge", found, error);
-request.observed = &seen;
+request.observed = std::make_shared<disasm::RunObservation>(std::move(seen));
 request.observedNotes = notes;
 request.enumerate = [&run](const disasm::EnumerationPlan& plan, std::vector<std::string>& valueNotes,
                            const disasm::ProgressSink& progress) { return run.enumerate(plan, valueNotes, progress); };
