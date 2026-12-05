@@ -398,14 +398,18 @@ struct CartridgeRequest {
   // should not pay it. `snes_disasm` asks for it unless told `--no-run`.
   bool observeRun = false;
   std::uint64_t runMasterCycles = 60u * 21'477'272u;
-  // A run a host made (`ObservedRun`), which the disassembly takes as its own:
-  // set, the cartridge is not booted for a run, `observeRun`,
-  // `runMasterCycles` and `input` are not read, and `observedNotes` join the
-  // notes where the run's own notes would. The tree is the one the disassembly
-  // writes from a run of its own that saw what the host's run saw; the values
-  // of the planned routines are run by `enumerate` where the host gives one,
-  // and otherwise not run, the `enumerated` lines being the tree's records'.
-  const RunObservation* observed = nullptr;
+  // A run a host made (`ObservedRun`, `BufferedRun`), handed over owned, which
+  // the disassembly takes as its own: set, the cartridge is not booted for a
+  // run, `observeRun`, `runMasterCycles` and `input` are not read, and
+  // `observedNotes` join the notes where the run's own notes would. The
+  // disassembly reads it in place and, where it keeps the run as a record
+  // (`recordRun`), moves it into `CartridgeDisassembly::record`, so a host does
+  // not read it after `disassembleCartridge`. The tree is the one the
+  // disassembly writes from a run of its own that saw what the host's run saw;
+  // the values of the planned routines are run by `enumerate` where the host
+  // gives one, and otherwise not run, the `enumerated` lines being the tree's
+  // records'.
+  std::shared_ptr<RunObservation> observed;
   std::span<const std::string> observedNotes;
   // How the values of `plan` are run when the disassembly was handed a host's
   // run (`observed`): given the plan and the sinks, answers an observation

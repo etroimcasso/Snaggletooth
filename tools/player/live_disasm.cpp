@@ -541,14 +541,14 @@ struct LiveDisassembly::Impl {
   // tree from the middle of the session is given up at the next step it
   // begins once the close is asked for (`CartridgeRequest::stop`), since the
   // last tree is made from the whole run after it: false, with nothing written.
-  bool makeTree(const disasm::RunObservation& observation, const std::vector<std::string>& notes,
+  bool makeTree(disasm::RunObservation observation, const std::vector<std::string>& notes,
                 std::uint64_t playedMaster, bool last) {
     setWork(Work::Tree);
     std::string error = sessionError;
     try {
       std::optional<disasm::CartridgeRequest> request = sessionRequest;
       if (request) {
-        request->observed = &observation;
+        request->observed = std::make_shared<disasm::RunObservation>(std::move(observation));
         request->observedNotes = notes;
         // Only the last tree keeps the session's run as a record: it is the
         // whole run, of which every tree before it held a part.
@@ -643,13 +643,13 @@ struct LiveDisassembly::Impl {
       setWork(Work::Tree);
       setStep("ending the run");
       std::vector<std::string> notes;
-      const disasm::RunObservation observation = run->finish(notes);
+      disasm::RunObservation observation = run->finish(notes);
       noteFull();
       const std::string failure = run->failure();
       if (!failure.empty()) {
         always("the disassembly stopped early: " + failure + "; the tree holds what was played before it");
       }
-      static_cast<void>(makeTree(observation, notes, run->progress().playedMaster, true));
+      static_cast<void>(makeTree(std::move(observation), notes, run->progress().playedMaster, true));
     } catch (const std::exception& e) {
       always(e.what());
       std::lock_guard lock(mutex);
@@ -778,12 +778,12 @@ struct LiveDisassembly::Impl {
       keepClass();
       try {
         std::vector<std::string> notes;
-        const disasm::RunObservation observation = run->observation(notes);
+        disasm::RunObservation observation = run->observation(notes);
         const std::uint64_t playedMaster = run->progress().playedMaster;
         noteFull();
         const Found found = foundIn(observation);
         if (last && *last == found) continue;
-        if (makeTree(observation, notes, playedMaster, false)) last = found;
+        if (makeTree(std::move(observation), notes, playedMaster, false)) last = found;
       } catch (const std::exception& e) {
         always(e.what());
       }

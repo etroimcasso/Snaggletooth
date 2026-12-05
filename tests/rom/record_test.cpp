@@ -13,7 +13,9 @@
 #include <iterator>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <vector>
 
@@ -844,6 +846,139 @@ TEST(RomRecord, ARecordOfARunOfEachExampleCartridgeReadsBackEqual) {
   // byte for byte, on every platform.
   EXPECT_EQ(files, 4680697128569359145u) << "the 28 records' files, byte for byte";
   EXPECT_EQ(secondPass, 8570390983280928726u) << "second_pass's record file, byte for byte";
+}
+
+// The checksum the header of `rom` names, or nothing for an image with no header.
+std::optional<std::uint16_t> checksumOf(std::span<const std::uint8_t> rom) {
+  const std::optional<CartridgeHeader> header = parseCartridgeHeader(rom);
+  return header ? std::optional<std::uint16_t>(header->checksum) : std::nullopt;
+}
+
+// A record of every example's run of twelve frames, and the image it ran.
+struct ExampleRecord {
+  std::string name;
+  std::vector<std::uint8_t> rom;
+  RunRecord record;
+};
+const std::vector<ExampleRecord>& exampleRecords() {
+  static const std::vector<ExampleRecord> records = [] {
+    constexpr std::uint64_t kFrame = 357'366u;
+    std::vector<ExampleRecord> out;
+    for (const examples::Example& example : examples::examples()) {
+      ExampleRecord one{.name = std::string(example.name), .rom = example.build(), .record = {}};
+      one.record.observation = observeRun(one.rom, 12u * kFrame, InputScript{}, one.record.notes);
+      out.push_back(std::move(one));
+    }
+    return out;
+  }();
+  return records;
+}
+
+// A record whose text runs to several megabytes: forty thousand notes over the
+// lifting example's image.
+RunRecord largeRecord() {
+  RunRecord record;
+  for (int i = 0; i < 40'000; ++i) {
+    record.notes.push_back("a note of the run, number " + std::to_string(i) +
+                           ", long enough that forty thousand of them make megabytes of text");
+  }
+  return record;
+}
+
+TEST(RomRecord, TheSinkFormRendersTheText) {
+  for (const ExampleRecord& example : exampleRecords()) {
+    std::string joined;
+    renderRecord(example.record, example.rom.size(), checksumOf(example.rom),
+                 [&](std::string_view piece) { joined += piece; });
+    EXPECT_EQ(joined, renderRecord(example.record, example.rom)) << example.name;
+  }
+  // A text of several megabytes comes a megabyte or a little more at a time.
+  const std::vector<std::uint8_t> rom = liftingImage();
+  const RunRecord large = largeRecord();
+  std::vector<std::string> pieces;
+  renderRecord(large, rom.size(), checksumOf(rom), [&](std::string_view piece) { pieces.emplace_back(piece); });
+  ASSERT_GE(pieces.size(), 3u);
+  std::string all;
+  for (std::size_t i = 0; i < pieces.size(); ++i) {
+    if (i + 1u < pieces.size()) {
+      EXPECT_GE(pieces[i].size(), 1'000'000u) << "piece " << i;
+      EXPECT_LT(pieces[i].size(), 1'000'200u) << "piece " << i;
+    }
+    all += pieces[i];
+  }
+  EXPECT_EQ(all, renderRecord(large, rom));
+}
+
+TEST(RomRecord, TheStreamedFrameIsTheOneShotFrame) {
+  const std::filesystem::path dir = std::filesystem::temp_directory_path() / "snaggletooth_record_streamed_test";
+  std::error_code ec;
+  const auto streamedEqualsOneShot = [&](const RunRecord& record, const std::vector<std::uint8_t>& rom,
+                                         const std::string& name) {
+    std::filesystem::remove_all(dir, ec);
+    std::string error;
+    ASSERT_TRUE(writeRecord(record, rom, dir, error)) << name << ": " << error;
+    EXPECT_EQ(fileText(dir / "runs" / "0001.snagrun.zst"), zstdOf(renderRecord(record, rom))) << name;
+  };
+  for (const ExampleRecord& example : exampleRecords()) streamedEqualsOneShot(example.record, example.rom, example.name);
+  streamedEqualsOneShot(largeRecord(), liftingImage(), "a text of several megabytes");
+  std::filesystem::remove_all(dir, ec);
+}
+
+TEST(RomRecord, AnotherCompressorsFrameOfTheTextIsRecognizedWithoutTheText) {
+  const std::filesystem::path dir = std::filesystem::temp_directory_path() / "snaggletooth_record_foreign_test";
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+  std::filesystem::create_directories(dir / "runs", ec);
+  ASSERT_FALSE(ec) << ec.message();
+  const std::vector<std::uint8_t> rom = liftingImage();
+  const RunRecord large = largeRecord();
+  const std::string text = renderRecord(large, rom);
+  std::string error;
+
+  // Another compressor's frame of the text: the record is held, nothing written.
+  const std::string foreign = rawZstd(text);
+  ASSERT_NE(foreign, zstdOf(text));
+  putFile(dir / "runs" / "0001.snagrun.zst", foreign);
+  ASSERT_TRUE(writeRecord(large, rom, dir, error)) << error;
+  EXPECT_FALSE(std::filesystem::exists(dir / "runs" / "0002.snagrun.zst"));
+
+  // A frame of the text's length with one byte changed, early or late, is
+  // another text: the record is written beside it.
+  for (const std::size_t at : {std::size_t{100}, text.size() - 10u}) {
+    std::filesystem::remove_all(dir / "runs", ec);
+    std::filesystem::create_directories(dir / "runs", ec);
+    std::string changed = text;
+    changed[at] = changed[at] == 'x' ? 'y' : 'x';
+    putFile(dir / "runs" / "0001.snagrun.zst", rawZstd(changed));
+    ASSERT_TRUE(writeRecord(large, rom, dir, error)) << error;
+    EXPECT_TRUE(std::filesystem::exists(dir / "runs" / "0002.snagrun.zst")) << "a byte changed at " << at;
+  }
+
+  // A frame that says the text's length and holds a byte more is not the text.
+  std::filesystem::remove_all(dir / "runs", ec);
+  std::filesystem::create_directories(dir / "runs", ec);
+  std::string longer = rawZstd(text + "x");
+  for (int i = 0; i < 4; ++i) longer[5 + i] = static_cast<char>((text.size() >> (8 * i)) & 0xFFu);
+  putFile(dir / "runs" / "0001.snagrun.zst", longer);
+  ASSERT_TRUE(writeRecord(large, rom, dir, error)) << error;
+  EXPECT_TRUE(std::filesystem::exists(dir / "runs" / "0002.snagrun.zst")) << "a frame holding more than the text";
+  // zstd refuses such a frame before it hands over the byte past its size.
+  EXPECT_FALSE(readRecord(dir / "runs" / "0001.snagrun.zst", rom, error).has_value());
+  EXPECT_EQ(error, (dir / "runs" / "0001.snagrun.zst").string() + ": not a whole zstd file") << error;
+
+  // A frame of the text whose end does not read — a checksum that does not
+  // match, or bytes after the frame — is not the text.
+  std::string checked = rawZstd(text);
+  checked[4] = static_cast<char>(static_cast<std::uint8_t>(checked[4]) | 0x04u);  // the checksum flag
+  checked += std::string("\x01\x02\x03\x04", 4);
+  for (const std::string& ending : {checked, rawZstd(text) + "x"}) {
+    std::filesystem::remove_all(dir / "runs", ec);
+    std::filesystem::create_directories(dir / "runs", ec);
+    putFile(dir / "runs" / "0001.snagrun.zst", ending);
+    ASSERT_TRUE(writeRecord(large, rom, dir, error)) << error;
+    EXPECT_TRUE(std::filesystem::exists(dir / "runs" / "0002.snagrun.zst")) << "a frame whose end does not read";
+  }
+  std::filesystem::remove_all(dir, ec);
 }
 
 TEST(RomRecord, RecordsAreNumberedFilesUnderTheTreesRunsAndATextIsWrittenOnce) {

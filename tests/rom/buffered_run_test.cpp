@@ -213,7 +213,7 @@ EnumerationPlan toolkitPlan(std::span<const std::uint8_t> rom, std::uint64_t cyc
   CartridgeRequest request;
   request.rom = rom;
   request.captureSound = false;
-  request.observed = &first;
+  request.observed = std::make_shared<RunObservation>(first);
   request.observedNotes = notes;
   request.recordRun = false;
   return disassembleCartridge(request).plan;

@@ -665,32 +665,46 @@ std::optional<std::string> readText(const std::filesystem::path& path) {
 constexpr int kZstdLevel = 19;
 constexpr int kZstdWindowLog = 27;
 
-// A record's text as a zstd file: one frame.
-std::string zstdOf(std::string_view text) {
-  ZSTD_CCtx* const context = ZSTD_createCCtx();
-  if (context == nullptr) throw std::runtime_error("zstd could not begin a compression");
-  ZSTD_CCtx_setParameter(context, ZSTD_c_compressionLevel, kZstdLevel);
-  ZSTD_CCtx_setParameter(context, ZSTD_c_enableLongDistanceMatching, 1);
-  ZSTD_CCtx_setParameter(context, ZSTD_c_windowLog, kZstdWindowLog);
-  ZSTD_CCtx_setParameter(context, ZSTD_c_checksumFlag, 1);
-  ZSTD_CCtx_setParameter(context, ZSTD_c_contentSizeFlag, 1);
-  ZSTD_CCtx_setPledgedSrcSize(context, text.size());
-  std::string out;
+// A zstd compression context, freed when it goes.
+struct FreeCompressor {
+  void operator()(ZSTD_CCtx* context) const noexcept { ZSTD_freeCCtx(context); }
+};
+using Compressor = std::unique_ptr<ZSTD_CCtx, FreeCompressor>;
+
+// A context with the parameters every record is written with, `size` bytes of
+// text pledged. Throws `std::runtime_error` when zstd cannot begin one.
+Compressor recordCompressor(std::uint64_t size) {
+  Compressor context(ZSTD_createCCtx());
+  if (!context) throw std::runtime_error("zstd could not begin a compression");
+  ZSTD_CCtx_setParameter(context.get(), ZSTD_c_compressionLevel, kZstdLevel);
+  ZSTD_CCtx_setParameter(context.get(), ZSTD_c_enableLongDistanceMatching, 1);
+  ZSTD_CCtx_setParameter(context.get(), ZSTD_c_windowLog, kZstdWindowLog);
+  ZSTD_CCtx_setParameter(context.get(), ZSTD_c_checksumFlag, 1);
+  ZSTD_CCtx_setParameter(context.get(), ZSTD_c_contentSizeFlag, 1);
+  ZSTD_CCtx_setPledgedSrcSize(context.get(), size);
+  return context;
+}
+
+// Hands `text` to `context` and appends what it gives to `out`: with
+// `ZSTD_e_continue` until every byte of `text` is taken, with `ZSTD_e_end`
+// until the frame is whole. Throws `std::runtime_error` when zstd refuses.
+void compressInto(ZSTD_CCtx* context, std::string_view text, ZSTD_EndDirective mode, std::string& out) {
   std::string part(ZSTD_CStreamOutSize(), '\0');
   ZSTD_inBuffer in{text.data(), text.size(), 0};
   for (;;) {
     ZSTD_outBuffer to{part.data(), part.size(), 0};
-    const std::size_t left = ZSTD_compressStream2(context, &to, &in, ZSTD_e_end);
+    const std::size_t left = ZSTD_compressStream2(context, &to, &in, mode);
     if (ZSTD_isError(left)) {
-      ZSTD_freeCCtx(context);
       throw std::runtime_error(std::string("zstd could not compress a record: ") + ZSTD_getErrorName(left));
     }
     out.append(part.data(), to.pos);
-    if (left == 0u) break;
+    if (mode == ZSTD_e_end ? left == 0u : in.pos == in.size) break;
   }
-  ZSTD_freeCCtx(context);
-  return out;
 }
+
+// The size of the pieces `renderRecord` hands its sink: a piece is handed once
+// it holds this many bytes, so each is this or a line more.
+constexpr std::size_t kRenderPiece = 1'000'000;
 
 // What a zstd file holds, or nothing, with `error` set, when the bytes are not
 // one whole frame. With `most`, only that many bytes of what it holds are read
@@ -760,13 +774,33 @@ std::vector<std::pair<std::uint64_t, std::filesystem::path>> recordFiles(const s
 
 }  // namespace
 
+std::string zstdOf(std::string_view text) {
+  const Compressor context = recordCompressor(text.size());
+  std::string out;
+  compressInto(context.get(), text, ZSTD_e_end, out);
+  return out;
+}
+
 std::string renderRecord(const RunRecord& record, std::span<const std::uint8_t> rom) {
   return renderRecord(record, rom.size(), imageChecksum(rom));
 }
 
 std::string renderRecord(const RunRecord& record, std::size_t imageBytes, std::optional<std::uint16_t> checksum) {
+  std::string text;
+  renderRecord(record, imageBytes, checksum, [&](std::string_view piece) { text += piece; });
+  return text;
+}
+
+void renderRecord(const RunRecord& record, std::size_t imageBytes, std::optional<std::uint16_t> checksum,
+                  const std::function<void(std::string_view)>& sink) {
   const RunObservation& o = record.observation;
+  // The lines `sink` has not been handed, handed once they make a piece.
   std::string out;
+  const auto hand = [&] {
+    if (out.size() < kRenderPiece) return;
+    sink(out);
+    out.clear();
+  };
   out += std::string(kFirstLine) + "\n";
   out += "image " + std::to_string(imageBytes) + " checksum " + (checksum ? "$" + hex(*checksum, 4) : std::string("none")) +
          "\n";
@@ -781,19 +815,27 @@ std::string renderRecord(const RunRecord& record, std::size_t imageBytes, std::o
          std::to_string(o.variantsConfined) + " enumeration-cycles " + std::to_string(o.enumerationCycles) + "\n";
 
   if (!record.notes.empty()) out += "\n";
-  for (const std::string& note : record.notes) out += "note " + note + "\n";
+  for (const std::string& note : record.notes) {
+    out += "note " + note + "\n";
+    hand();
+  }
   if (!record.enumerationNotes.empty()) out += "\n";
-  for (const std::string& note : record.enumerationNotes) out += "enumeration-note " + note + "\n";
+  for (const std::string& note : record.enumerationNotes) {
+    out += "enumeration-note " + note + "\n";
+    hand();
+  }
 
   if (!o.reached.empty()) out += "\n";
   for (const ReachedTarget& seen : o.reached) {
     out += "reached " + address24(seen.target) + " " + modeText(seen.mode) + " from " + address24(seen.site) +
            (seen.call ? " call" : " jump") + "\n";
+    hand();
   }
   if (!o.ran.empty()) out += "\n";
   for (const Landing& landing : o.ran) {
     out += "ran " + address24(landing.target) + " " + modeText(landing.mode) + " from " + address24(landing.site) +
            "\n";
+    hand();
   }
   if (!o.moved.empty()) out += "\n";
   for (const MovedRange& range : o.moved) {
@@ -802,15 +844,20 @@ std::string renderRecord(const RunRecord& record, std::size_t imageBytes, std::o
            " memory " + address24(range.memory) + " " + std::string(movedStepName(range.step)) + " bytes " +
            std::to_string(range.bytes) + " as " + std::string(movedKindName(range.kind)) + " times " +
            std::to_string(range.times) + "\n";
+    hand();
   }
   if (!o.palettes.empty()) out += "\n";
-  for (const std::vector<std::uint8_t>& palette : o.palettes) out += "palette " + bytesText(palette) + "\n";
+  for (const std::vector<std::uint8_t>& palette : o.palettes) {
+    out += "palette " + bytesText(palette) + "\n";
+    hand();
+  }
   if (!o.landed.empty()) out += "\n";
   for (const LandedRange& landed : o.landed) {
     out += "landed " + address24(landed.site) + " channel " + std::to_string(landed.channel) + " memory " +
            address24(landed.memory) + " bytes " + std::to_string(landed.bytes) + " as " +
            std::string(movedKindName(landed.kind)) + " times " + std::to_string(landed.times) + " at " +
            landingText(landed.landing) + "\n";
+    hand();
   }
   if (!o.walked.empty()) out += "\n";
   for (const WalkedRange& walk : o.walked) {
@@ -818,6 +865,7 @@ std::string renderRecord(const RunRecord& record, std::size_t imageBytes, std::o
            address24(walk.memory) + " bytes " + std::to_string(walk.bytes) + " as " +
            std::string(movedKindName(walk.kind)) + " unit " + std::to_string(walk.unit) +
            (walk.indirect ? " indirect" : " direct") + " times " + std::to_string(walk.times) + "\n";
+    hand();
   }
   const auto seenList = [](const auto& values, int digits) {
     if (values.empty()) return std::string("none");
@@ -831,6 +879,7 @@ std::string renderRecord(const RunRecord& record, std::size_t imageBytes, std::o
   if (!o.seen.empty()) out += "\n";
   for (const SeenState& seen : o.seen) {
     out += "seen " + address24(seen.address) + " D=" + seenList(seen.d, 4) + " DBR=" + seenList(seen.dbr, 2) + "\n";
+    hand();
   }
   if (!o.staged.empty()) out += "\n";
   for (const StagedRange& range : o.staged) {
@@ -840,6 +889,7 @@ std::string renderRecord(const RunRecord& record, std::size_t imageBytes, std::o
       out += "  writer " + address24(writer.writer.site) + (writer.writer.engine ? " engine" : " instruction") +
              (writer.unwritten ? " unwritten" : " written") + " bytes " + std::to_string(writer.bytes) +
              " sources " + intervalsText(writer.sources) + " origin " + originText(writer.origin) + "\n";
+      hand();
     }
     for (const std::shared_ptr<const CarriedContent>& held : range.contents) {
       const CarriedContent& content = *held;
@@ -850,7 +900,9 @@ std::string renderRecord(const RunRecord& record, std::size_t imageBytes, std::o
              originText(content.origin) + "\n";
       content.byteOrigins.each(o.origins, [&](std::uint32_t bytes, const ir::OriginSet& set) {
         out += "    from " + std::to_string(bytes) + " origin " + originText(set) + "\n";
+        hand();
       });
+      hand();
     }
   }
   if (!o.streamed.empty()) out += "\n";
@@ -860,11 +912,13 @@ std::string renderRecord(const RunRecord& record, std::size_t imageBytes, std::o
            std::to_string(stream.times) + " source " + intervalText(stream.source) + " memory " +
            (stream.memory ? address24(*stream.memory) : std::string("none")) + " at " +
            (stream.landing ? landingText(*stream.landing) : std::string("none")) + "\n";
+    hand();
   }
   if (!o.samples.empty()) out += "\n";
   for (const KeyedSample& sample : o.samples) {
     out += "sample " + text::address16(sample.start) + " loop " + text::address16(sample.loop) + " times " +
            std::to_string(sample.times) + " bytes " + bytesText(sample.bytes) + "\n";
+    hand();
   }
   if (!o.enumerated.empty()) out += "\n";
   for (const EnumeratedRun& run : o.enumerated) {
@@ -878,10 +932,13 @@ std::string renderRecord(const RunRecord& record, std::size_t imageBytes, std::o
       for (const OwnCarry& carry : extent.carried) {
         out += "    carried " + classText(carry.cls) + " as " + std::string(movedKindName(carry.kind)) +
                " register " + address24(carry.registerAddress) + " from " + address24(carry.site) + "\n";
+        hand();
       }
+      hand();
     }
+    hand();
   }
-  return out;
+  if (!out.empty()) sink(out);
 }
 
 std::optional<RunRecord> parseRecord(std::string_view text, std::string& error) {
@@ -1624,9 +1681,77 @@ bool writeRecord(const RunRecord& record, std::span<const std::uint8_t> rom, con
   return writeRecord(record, rom.size(), imageChecksum(rom), directory, error);
 }
 
+namespace {
+
+// A zstd decompression context, freed when it goes.
+struct FreeDecompressor {
+  void operator()(ZSTD_DCtx* context) const noexcept { ZSTD_freeDCtx(context); }
+};
+
+// Whether the zstd file `bytes` holds exactly the text `render` hands its sink,
+// decompressed a block at a time and compared as each piece of the text comes:
+// only the decompressed bytes awaiting their compare are held, and the text is never
+// held whole. False for a file that is not one whole frame or holds bytes past
+// it.
+bool holdsText(std::string_view bytes, const std::function<void(const std::function<void(std::string_view)>&)>& render) {
+  const std::unique_ptr<ZSTD_DCtx, FreeDecompressor> context(ZSTD_createDCtx());
+  if (!context) return false;
+  ZSTD_DCtx_setParameter(context.get(), ZSTD_d_windowLogMax, kZstdWindowLog);
+  std::string part(ZSTD_DStreamOutSize(), '\0');
+  ZSTD_inBuffer in{bytes.data(), bytes.size(), 0};
+  std::string_view unmatched;  // decompressed, awaiting its compare
+  bool whole = false;          // the frame has ended
+  bool same = true;
+  // The next block out of the frame into `unmatched`; false once nothing more
+  // comes out.
+  const auto more = [&] {
+    while (!whole) {
+      ZSTD_outBuffer to{part.data(), part.size(), 0};
+      const std::size_t left = ZSTD_decompressStream(context.get(), &to, &in);
+      if (ZSTD_isError(left)) return false;
+      whole = left == 0u;
+      if (to.pos != 0u) {
+        unmatched = std::string_view(part.data(), to.pos);
+        return true;
+      }
+      if (in.pos == in.size) return false;  // nothing more to read, and nothing came out
+    }
+    return false;
+  };
+  render([&](std::string_view piece) {
+    while (same && !piece.empty()) {
+      if (unmatched.empty() && !more()) {
+        same = false;
+        break;
+      }
+      const std::size_t n = std::min(unmatched.size(), piece.size());
+      if (unmatched.substr(0, n) != piece.substr(0, n)) same = false;
+      unmatched.remove_prefix(n);
+      piece.remove_prefix(n);
+    }
+  });
+  if (!same || !unmatched.empty()) return false;
+  if (!whole && more()) return false;  // the frame holds more than the text
+  return whole && in.pos == in.size;
+}
+
+}  // namespace
+
 bool writeRecord(const RunRecord& record, std::size_t imageBytes, std::optional<std::uint16_t> checksum,
                  const std::filesystem::path& directory, std::string& error) {
-  const std::string text = renderRecord(record, imageBytes, checksum);
+  const auto render = [&](const std::function<void(std::string_view)>& sink) {
+    renderRecord(record, imageBytes, checksum, sink);
+  };
+  // The text's size first, by a render that counts; then the frame, compressed
+  // as a second render hands each piece over.
+  std::uint64_t size = 0;
+  render([&](std::string_view piece) { size += piece.size(); });
+  std::string packed;
+  {
+    const Compressor context = recordCompressor(size);
+    render([&](std::string_view piece) { compressInto(context.get(), piece, ZSTD_e_continue, packed); });
+    compressInto(context.get(), {}, ZSTD_e_end, packed);
+  }
   const std::filesystem::path runs = directory / "runs";
   std::error_code ec;
   std::filesystem::create_directories(runs, ec);
@@ -1641,7 +1766,6 @@ bool writeRecord(const RunRecord& record, std::size_t imageBytes, std::optional<
   }
   // A file holds the text when its bytes are the ones written here, or when
   // they decompress to it.
-  const std::string packed = zstdOf(text);
   std::uint64_t highest = 0;
   for (const auto& [number, path] : files) {
     highest = std::max(highest, number);
@@ -1649,10 +1773,9 @@ bool writeRecord(const RunRecord& record, std::size_t imageBytes, std::optional<
     if (!bytes) continue;
     if (*bytes == packed) return true;
     // Another compressor's file of the same text: its frame says the length, and
-    // only a file of the text's length is read out to compare.
-    if (ZSTD_getFrameContentSize(bytes->data(), bytes->size()) != text.size()) continue;
-    std::string unread;
-    if (unzstd(*bytes, unread) == text) return true;
+    // only a file of the text's length is decompressed, against a third render.
+    if (ZSTD_getFrameContentSize(bytes->data(), bytes->size()) != size) continue;
+    if (holdsText(*bytes, render)) return true;
   }
   std::string name = std::to_string(highest + 1u);
   if (name.size() < 4u) name.insert(0, 4u - name.size(), '0');
