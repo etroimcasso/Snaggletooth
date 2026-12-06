@@ -103,10 +103,11 @@ endif()
 # written in is the target's own and reaches no consumer, which needs only a C compiler and the
 # header. GCC's C++ runtime is linked into it, so the one file is the whole library; on Windows it
 # runs on the Visual C++ runtime the build used. The shader is not compiled in, so a machine built
-# through the C API draws on the CPU.
+# through the C API draws on the CPU. The surface's sources are under src/c_api/, one a part of
+# the surface, over a private header holding the handle and the adapters.
 if(SNAGGLETOOTH_C_API)
   enable_language(C)
-  add_library(snaggletooth_c SHARED ${SNAGGLETOOTH_CORE_SOURCES} src/snaggletooth_c.cpp)
+  add_library(snaggletooth_c SHARED ${SNAGGLETOOTH_CORE_SOURCES} src/c_api/console.cpp)
   add_library(snaggletooth::snaggletooth_c ALIAS snaggletooth_c)
   target_compile_features(snaggletooth_c PRIVATE cxx_std_20)
   set_target_properties(snaggletooth_c PROPERTIES
