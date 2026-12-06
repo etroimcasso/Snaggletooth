@@ -1,9 +1,10 @@
 /*
  * The C API's header compiled as C by the platform's C compiler and the shared library driven
  * from C, which is what every binding does. It builds a machine over a small cartridge, runs it,
- * drains its audio, takes and restores its state, presents a pad and takes a picture, checking
- * each answer. Each step prints its name; the program returns 0 when every step holds and the
- * failing step's number otherwise.
+ * drains its audio, takes and restores its state, presents a pad, takes a picture, reaches into its
+ * memory, registers and register file, and reads the cartridge's board and where an address lands,
+ * checking each answer. Each step prints its name; the program returns 0 when every step holds and
+ * the failing step's number otherwise.
  */
 
 #include <stddef.h>
@@ -199,6 +200,78 @@ int main(void) {
              "a picture handed over")) {
     result = step_number;
     goto done;
+  }
+
+  {
+    uint8_t byte = 0u;
+    if (!check(snag_snes_peek(snes, 0x7E0012u, &byte) == SNAG_OK && byte > 0u,
+               "the frame count peeked")) {
+      result = step_number;
+      goto done;
+    }
+    if (!check(snag_snes_poke(snes, 0x7E0012u, 0u) == 1 && snag_snes_peek(snes, 0x7E0012u, &byte) == SNAG_OK &&
+                   byte == 0u,
+               "the frame count poked")) {
+      result = step_number;
+      goto done;
+    }
+    if (!check(snag_snes_peek_register(snes, 0x004210u, &byte) == SNAG_OK, "a register's value")) {
+      result = step_number;
+      goto done;
+    }
+  }
+
+  {
+    snag_physical place;
+    memset(&place, 0, sizeof place);
+    if (!check(snag_snes_physical(snes, 0x000012u, &place) == SNAG_OK &&
+                   place.space == SNAG_SPACE_WORK_RAM && place.index == 0x12u,
+               "the byte an address reaches")) {
+      result = step_number;
+      goto done;
+    }
+  }
+
+  if (!check(snag_snes_vram(snes) != NULL, "VRAM read in place")) {
+    result = step_number;
+    goto done;
+  }
+
+  {
+    uint8_t file[SNAG_CPU_STATE_BYTES];
+    if (!check(snag_snes_cpu_state(snes, file, sizeof file) == SNAG_CPU_STATE_BYTES,
+               "the CPU's register file")) {
+      result = step_number;
+      goto done;
+    }
+  }
+
+  {
+    snag_cartridge_board board;
+    snag_cartridge_region where = SNAG_CARTRIDGE_SYSTEM;
+    size_t offset = 1u;
+    snag_copier_header copier;
+    memset(&board, 0, sizeof board);
+    if (!check(snag_cartridge_board_of(image, IMAGE_BYTES, &board) == SNAG_OK && board.map == SNAG_MAP_LOROM &&
+                   board.save_ram_bytes == 0u,
+               "the cartridge's board")) {
+      result = step_number;
+      goto done;
+    }
+    if (!check(snag_cartridge_region_of(&board, 0x008000u, &where) == SNAG_OK && where == SNAG_CARTRIDGE_ROM,
+               "where an address lands")) {
+      result = step_number;
+      goto done;
+    }
+    if (!check(snag_rom_offset(&board, 0x008000u, IMAGE_BYTES, &offset) == SNAG_OK && offset == 0u,
+               "the image byte an address reads")) {
+      result = step_number;
+      goto done;
+    }
+    if (!check(snag_copier_header_of(image, IMAGE_BYTES, &copier) == SNAG_NOT_FOUND, "no copier header read")) {
+      result = step_number;
+      goto done;
+    }
   }
 
 done:

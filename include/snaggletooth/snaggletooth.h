@@ -21,7 +21,7 @@ extern "C" {
 
 /* The version of this header's declarations: 1 for the first, one more each time a function or
  * a struct field is added. snag_api_version() answers the one the library was built with. */
-#define SNAG_API_VERSION 1u
+#define SNAG_API_VERSION 2u
 
 #if defined(_WIN32)
 #  if defined(SNAG_BUILD)
@@ -41,7 +41,8 @@ typedef enum snag_status {
   SNAG_BAD_ARGUMENT = 3,      /* a value outside its range: an enum past its last, a port past the second, a flag other than 0 or 1 */
   SNAG_OUT_OF_MEMORY = 4,     /* the machine, or the state a restore reads into, could not be allocated */
   SNAG_REFUSED_BYTES = 5,     /* state bytes snag_snes_state_bytes could not have written */
-  SNAG_SAVE_SIZE_DIFFERS = 6  /* a state whose save is another size than the machine's */
+  SNAG_SAVE_SIZE_DIFFERS = 6, /* a state whose save is another size than the machine's */
+  SNAG_NOT_FOUND = 7          /* nothing is at the place the arguments name */
 } snag_status;
 
 /* A sentence saying what a status means, in static storage; "unknown status" for a value past the
@@ -308,6 +309,394 @@ SNAG_API snag_status snag_snes_set_save_callback(snag_snes* snes, snag_save_call
  * or, where none signed it, by the file's length being 512 past a multiple of 1 KB. 0 for a file
  * shorter than a header and for NULL. */
 SNAG_API size_t snag_copier_header_bytes(const uint8_t* file, size_t size);
+
+/* ---- Reaching into the machine ----
+ *
+ * A host reads and writes the machine's memory by 24-bit bus address without spending a cycle and
+ * without a register's side effect, reads a register's value with nothing moved, reaches the
+ * memories the bus cannot name, and reads and writes the CPU's register file. Each is called
+ * between calls, or from inside a callback on the calling thread. */
+
+/* Writes the byte a bus address holds into `out`: work RAM, the cartridge's image, or its save. On a
+ * machine built with an empty image the image's addresses read 0. SNAG_NOT_FOUND, writing nothing,
+ * for a register (snag_snes_peek_register reads those) or an address the cartridge leaves open;
+ * SNAG_NULL_ARGUMENT for a NULL handle or `out`. */
+SNAG_API snag_status snag_snes_peek(const snag_snes* snes, uint32_t address, uint8_t* out);
+
+/* Writes the byte a bus address holds and answers 1: work RAM, the save, or the machine's own copy
+ * of the image, the byte a read of the address finds. A poke to the image never reaches a file and
+ * is not in the state's bytes, which do not carry the image; a poke to the save is the host's own
+ * write and is not reported to the save callback. 0, writing nothing, for a register, an address
+ * the cartridge leaves open, an image address of a machine built with an empty image, or NULL. */
+SNAG_API int snag_snes_poke(snag_snes* snes, uint32_t address, uint8_t value);
+
+/* 1 when each of the `bytes` bytes from `address` is a byte snag_snes_peek answers, so the two
+ * never disagree about an address; 1 for 0 bytes; else 0, and 0 for NULL. */
+SNAG_API int snag_snes_addressable(const snag_snes* snes, uint32_t address, size_t bytes);
+
+/* Writes the byte a read of the register at `address` would return, computed as the read computes
+ * it, with nothing moved: no flag cleared, no port clocked, no address stepped, no latch or
+ * flip-flop touched, no counter latched, and the data bus left holding what it held. A read ticks
+ * the beam before it answers and this does not, so a bit the beam decides ($4212's blank flags,
+ * the field bit of $213F) is answered at the position the machine stands at. SNAG_NOT_FOUND,
+ * writing nothing, for an address that is not a register: memory and open bus are snag_snes_peek's.
+ * SNAG_NULL_ARGUMENT for a NULL handle or `out`. */
+SNAG_API snag_status snag_snes_peek_register(const snag_snes* snes, uint32_t address, uint8_t* out);
+
+/* The memory a bus address reaches. */
+typedef enum snag_space {
+  SNAG_SPACE_WORK_RAM = 0,
+  SNAG_SPACE_REGISTER = 1,
+  SNAG_SPACE_SAVE_RAM = 2,
+  SNAG_SPACE_CARTRIDGE_ROM = 3,
+  SNAG_SPACE_OPEN_BUS = 4      /* an address that reaches no byte */
+} snag_space;
+
+/* The byte a bus address reaches, as the machine reads it. */
+typedef struct snag_physical {
+  snag_space space;
+  uint32_t index;  /* the byte's offset in the 128 KB of work RAM, the register's 16-bit offset, the offset into the save or into the image, or, for open bus, the address itself */
+} snag_physical;
+
+/* Writes the byte a bus address reaches. Two addresses that reach the same byte classify the same:
+ * the low 8 KB of work RAM at $7E:0000-$1FFF and at $0000-$1FFF of every system bank, a register at
+ * its offset in every system bank, the save reduced to its size across its window, the image at the
+ * offset the map and its mirroring reach. Every address classifies; no cycle is spent and no
+ * register is touched. SNAG_NULL_ARGUMENT for a NULL handle or `out`. */
+SNAG_API snag_status snag_snes_physical(const snag_snes* snes, uint32_t address, snag_physical* out);
+
+/* The picture processor's three memories. */
+#define SNAG_VRAM_BYTES 65536u  /* 32K words of tiles and tilemaps */
+#define SNAG_CGRAM_BYTES 512u   /* 256 palette words */
+#define SNAG_OAM_BYTES 544u     /* 128 four-byte sprite entries, then 32 bytes of their high bits */
+
+/* Each memory read in place: SNAG_VRAM_BYTES, SNAG_CGRAM_BYTES or SNAG_OAM_BYTES bytes of the
+ * machine's own storage, the same pointer for the handle's life. The bytes move as the machine runs
+ * and a restore replaces them in place; read them between calls or from inside a callback on the
+ * calling thread. NULL for NULL. */
+SNAG_API const uint8_t* snag_snes_vram(const snag_snes* snes);
+SNAG_API const uint8_t* snag_snes_cgram(const snag_snes* snes);
+SNAG_API const uint8_t* snag_snes_oam(const snag_snes* snes);
+
+/* Each writes one byte of a memory the bus cannot name, the way the chip reads it: no port address
+ * steps, no latch moves, nothing else changes. The picture reads the three video memories at every
+ * dot, so a write shows at the next one. snag_snes_write_apu_ram writes the audio unit's 64 KB of
+ * RAM. Each waits for the thread that draws the picture or runs the audio unit, on a machine that
+ * runs one. Every 16-bit address is in VRAM and in the audio unit's RAM; SNAG_BAD_ARGUMENT, writing
+ * nothing, for a CGRAM address past 511 or an OAM address past 543. SNAG_NULL_ARGUMENT for NULL. */
+SNAG_API snag_status snag_snes_write_vram(snag_snes* snes, uint16_t address, uint8_t value);
+SNAG_API snag_status snag_snes_write_cgram(snag_snes* snes, uint16_t address, uint8_t value);
+SNAG_API snag_status snag_snes_write_oam(snag_snes* snes, uint16_t address, uint8_t value);
+SNAG_API snag_status snag_snes_write_apu_ram(snag_snes* snes, uint16_t address, uint8_t value);
+
+/* Sets comm port `index` from the console's side, exactly as the CPU's store to $2140 + index does:
+ * the byte the sound CPU reads at $F4 + index. The byte the sound CPU wrote, which
+ * snag_snes_peek_register reads at $2140 + index, stays as it stands, and nothing else moves.
+ * `index` is taken modulo 4, as the bus mirrors the four ports across $2140-$217F.
+ * SNAG_NULL_ARGUMENT for NULL. */
+SNAG_API snag_status snag_snes_write_apu_port(snag_snes* snes, uint8_t index, uint8_t value);
+
+/* Writes DSP register `index` (0x00-0x7F) from the host's side, exactly as the sound CPU's write
+ * through DSPDATA does: the byte is stored, a write to ENDX (0x7C) acknowledges every end flag
+ * instead, a write to KON (0x4C) arms the key-on the DSP's next poll takes, and a write to a
+ * register the DSP itself writes carries the DSP's standing cycle, so the DSP's own write in the
+ * two cycles after it loses to this one. It spends no cycle. SNAG_BAD_ARGUMENT, writing nothing,
+ * for an index past 0x7F; SNAG_NULL_ARGUMENT for NULL. */
+SNAG_API snag_status snag_snes_write_apu_dsp_register(snag_snes* snes, uint8_t index, uint8_t value);
+
+/* Writes the audio unit's byte at `address` without a fetch: its RAM, or the boot ROM where one is
+ * mapped, and at 0x00F0-0x00FF the RAM beneath the registers. It waits for the audio unit's thread
+ * to reach the console's time, on a machine that runs one. SNAG_NULL_ARGUMENT for a NULL handle or
+ * `out`. */
+SNAG_API snag_status snag_snes_peek_apu(const snag_snes* snes, uint16_t address, uint8_t* out);
+
+/* Writes the byte the sound CPU's read of the register at `address` (0x00F0-0x00FF) would return,
+ * with nothing moved, waiting for the audio unit's thread as snag_snes_peek_apu does.
+ * SNAG_NOT_FOUND, writing nothing, for any other address; SNAG_NULL_ARGUMENT for a NULL handle or
+ * `out`. */
+SNAG_API snag_status snag_snes_peek_apu_register(const snag_snes* snes, uint16_t address,
+                                                 uint8_t* out);
+
+/* The 65816's register file as bytes, the form the machine's state carries it in, each word
+ * little-endian:
+ *
+ *    0  pc           the program counter, within the program bank (a word)
+ *    2  s            the stack pointer (a word)
+ *    4  a            the accumulator, A the low byte and B the high (a word)
+ *    6  x            X (a word)
+ *    8  y            Y (a word)
+ *   10  d            the direct-page register (a word)
+ *   12  p            the processor status
+ *   13  dbr          the data bank
+ *   14  pbr          the program bank
+ *   15  e            emulation mode, 0 or 1
+ *   16  ir           the instruction being executed
+ *   17  tcu          the cycle within it, 0 when the next cycle fetches
+ *   18  ea           the effective address being formed (four bytes)
+ *   22  ptr          the indirect pointer being read (a word)
+ *   24  tmp          a low data byte held while the high one is read (a word)
+ *   26  page_cross   an index addition carried past a page, 0 or 1
+ *   27  nmi_pending  an NMI edge latched, 0 or 1
+ *   28  irq_line     the IRQ line's level, 0 or 1
+ *   29  servicing    the hardware interrupt sequence in progress: 0 none, 1 IRQ, 2 NMI
+ *   30  run          0 running, 1 waiting at WAI, 2 stopped at STP
+ *
+ * Bytes 16 to 29 are how far into an instruction or an interrupt sequence the CPU is, so a file
+ * taken part-way through one resumes exactly there. */
+#define SNAG_CPU_STATE_BYTES 31u
+
+/* Writes the CPU's register file as it stands into `out` and answers SNAG_CPU_STATE_BYTES; writes
+ * nothing and answers 0 when `size` is shorter, or for a NULL handle or `out`. */
+SNAG_API size_t snag_snes_cpu_state(const snag_snes* snes, uint8_t* out, size_t size);
+
+/* Loads the CPU's register file from SNAG_CPU_STATE_BYTES bytes, live for the next cycle. The
+ * interrupt lines are taken again from the machine's own registers and nothing else moves.
+ * SNAG_REFUSED_BYTES, changing nothing, for bytes snag_snes_cpu_state could not have written:
+ * another length, a flag byte other than 0 or 1, or an enum byte past its last. SNAG_NULL_ARGUMENT
+ * for a NULL handle or `bytes`. Call it between calls. */
+SNAG_API snag_status snag_snes_set_cpu_state(snag_snes* snes, const uint8_t* bytes, size_t size);
+
+/* ---- The cartridge ----
+ *
+ * A cartridge image read as a value: its header, the map it uses, the board it is on, and where
+ * each bus address lands, both ways; and the header a copier wrote ahead of a dump. Each function
+ * reads only the bytes it is handed and needs no machine, so a tool reads an image before building
+ * one. An image is `rom` and `size`; NULL with a size of 0 is the empty image. */
+
+/* The coprocessor a cartridge's chipset byte names. A low nibble below 0x3 names none; otherwise the
+ * high nibble picks one of the seven from SNAG_COPROCESSOR_DSP to SNAG_COPROCESSOR_OTHER, and 0xF
+ * names a custom chip that the sub-type byte at $FFBF tells apart. */
+typedef enum snag_coprocessor {
+  SNAG_COPROCESSOR_NONE = 0,
+  SNAG_COPROCESSOR_DSP = 1,      /* DSP-1 to DSP-4 */
+  SNAG_COPROCESSOR_GSU = 2,      /* the SuperFX family */
+  SNAG_COPROCESSOR_OBC1 = 3,
+  SNAG_COPROCESSOR_SA1 = 4,
+  SNAG_COPROCESSOR_SDD1 = 5,
+  SNAG_COPROCESSOR_SRTC = 6,
+  SNAG_COPROCESSOR_OTHER = 7,    /* the Super Game Boy and the Satellaview BIOS */
+  SNAG_COPROCESSOR_SPC7110 = 8,  /* custom, sub-type 0x00 */
+  SNAG_COPROCESSOR_ST010 = 9,    /* custom, sub-type 0x01: the ST010 and the ST011 */
+  SNAG_COPROCESSOR_ST018 = 10,   /* custom, sub-type 0x02 */
+  SNAG_COPROCESSOR_CX4 = 11,     /* custom, sub-type 0x10 */
+  SNAG_COPROCESSOR_UNKNOWN = 12  /* a code the header's layout does not list */
+} snag_coprocessor;
+
+/* The video standard a cartridge's country byte implies. */
+typedef enum snag_video_standard {
+  SNAG_VIDEO_NTSC = 0,
+  SNAG_VIDEO_PAL = 1,
+  SNAG_VIDEO_UNKNOWN = 2
+} snag_video_standard;
+
+/* The sixteen bytes ahead of the header, at $FFB0-$FFBE, which a cartridge carries when its
+ * developer byte is 0x33. */
+typedef struct snag_extended_header {
+  char maker_code[3];                  /* the two characters at $FFB0 and a NUL */
+  char game_code[5];                   /* the four characters at $FFB2, trailing spaces and zero bytes removed, and a NUL */
+  uint8_t expansion_flash_size_code;   /* $FFBC as written */
+  uint8_t expansion_ram_size_code;     /* $FFBD as written */
+  size_t expansion_ram_bytes;          /* the bytes that code declares, by the save's rule */
+  uint8_t special_version;             /* $FFBE as written */
+} snag_extended_header;
+
+/* The interrupt vectors the CPU reads in native mode, from $00:FFE4-$00:FFEF, each the 16-bit
+ * address of a handler in bank $00. */
+typedef struct snag_native_vectors {
+  uint16_t cop, brk, abort, nmi, irq;
+} snag_native_vectors;
+
+/* The interrupt vectors the CPU reads in emulation mode, from $00:FFF4-$00:FFFF. The CPU powers on
+ * in emulation mode, so `reset` is where every cartridge starts; `irq` is shared with BRK. */
+typedef struct snag_emulation_vectors {
+  uint16_t cop, abort, nmi, reset, irq;
+} snag_emulation_vectors;
+
+/* What a cartridge header says, read from the site its map puts it at. A text field is NUL-
+ * terminated; a zero byte inside the text ends it there. */
+typedef struct snag_cartridge_header {
+  size_t offset;                     /* where in the image the header sits */
+  snag_map map;                      /* the map of the site it was found at: SNAG_MAP_LOROM, SNAG_MAP_HIROM or SNAG_MAP_EXHIROM */
+  char title[22];                    /* the 21-byte title, trailing spaces and zero bytes removed, and a NUL */
+  uint8_t map_mode;                  /* the map-mode byte as written */
+  uint8_t fast_rom;                  /* 1: bit 4 of the map-mode byte, the cartridge runs at the fast rate in banks $80-$FF */
+  uint8_t chipset;                   /* the chipset byte as written */
+  snag_coprocessor coprocessor;      /* what the chipset byte names */
+  uint8_t has_ram;                   /* 1: the chipset byte says the cartridge carries RAM */
+  uint8_t has_battery;               /* 1: and a battery */
+  uint8_t has_clock;                 /* 1: and a real-time clock beside its coprocessor */
+  uint8_t chipset_subtype;           /* the byte at $FFBF as written */
+  uint8_t rom_size_code;             /* the ROM size code as written */
+  size_t rom_size_bytes;             /* the bytes that code declares */
+  uint8_t save_size_code;            /* the save-RAM size code as written */
+  size_t save_ram_bytes;             /* the bytes of save RAM that code declares */
+  uint8_t country;                   /* the country byte as written */
+  snag_video_standard video;         /* what that country runs at */
+  uint8_t developer;                 /* the developer byte as written; 0x33 says an extended header follows */
+  uint8_t version;                   /* the version byte as written */
+  uint16_t complement;               /* the checksum's complement */
+  uint16_t checksum;                 /* the checksum */
+  uint8_t checksum_agrees;           /* 1: the two are each other's complement */
+  uint8_t extended_set;              /* 1: the developer byte is 0x33 and `extended` is filled; 0 with `extended` zeroed */
+  snag_extended_header extended;
+  snag_native_vectors native;
+  snag_emulation_vectors emulation;
+} snag_cartridge_header;
+
+/* Writes the header the image carries, read from the site that reads best as one. Each map puts
+ * the header at its own site (LoROM at $7FC0, HiROM at $FFC0, ExHiROM at $40FFC0) and the sites
+ * are scored against each other: a header whose checksum agrees with its complement, whose map-mode
+ * byte names the site it sits in, and whose title reads as text is the real one. When two sites
+ * read equally well, the one addressing more of the image wins, and between LoROM and HiROM,
+ * LoROM. The bytes at the winning site are reported as they are, so `checksum_agrees` and `title`
+ * say how much to trust them.
+ *
+ * The chipset byte's low nibble says what sits beside the ROM (0x0 nothing, 0x1 RAM, 0x2 RAM and a
+ * battery, 0x3 a coprocessor, 0x4 with RAM, 0x5 with RAM and a battery, 0x6 with a battery, 0x9
+ * with RAM, a battery and a clock, 0xA as 0x5) and the high nibble which coprocessor; a low nibble
+ * of 0x2 under a nonzero high nibble reads as 0x5, and a nibble the layout does not list is
+ * SNAG_COPROCESSOR_UNKNOWN with no RAM, battery or clock. The two size codes are 1 KB shifted left
+ * by the code: a code past 0x0F is not a size and reads as 0, and a ROM size past 8 MB is clamped
+ * to it.
+ *
+ * SNAG_NOT_FOUND, writing nothing, for an image too small to hold a header at any site, the empty
+ * image among them; SNAG_NULL_ARGUMENT for a NULL `out`, or a NULL `rom` with a size other than 0;
+ * SNAG_OUT_OF_MEMORY when the header's text cannot be allocated. */
+SNAG_API snag_status snag_cartridge_header_of(const uint8_t* rom, size_t size,
+                                              snag_cartridge_header* out);
+
+/* Writes the map the image uses, read from its header: SNAG_MAP_LOROM, SNAG_MAP_HIROM or
+ * SNAG_MAP_EXHIROM, never SNAG_MAP_FROM_HEADER. An image with no header, the empty image among
+ * them, is LoROM, the denser layout. SNAG_NULL_ARGUMENT for a NULL `out`, or a NULL `rom` with a
+ * size other than 0. */
+SNAG_API snag_status snag_cartridge_map(const uint8_t* rom, size_t size, snag_map* out);
+
+/* The bytes of save RAM the image's header declares: 0 for a cartridge with none, otherwise 1 KB
+ * shifted by the size code, clamped to 128 KB. 0 for an image with no header, and for a NULL `rom`
+ * with a size other than 0. */
+SNAG_API size_t snag_declared_save_ram_bytes(const uint8_t* rom, size_t size);
+
+/* The copier that wrote a dump's own file header, 512 bytes ahead of the image that the console
+ * never sees. SNAG_COPIER_UNNAMED is a header no copier signed, known only by the file's length. */
+typedef enum snag_copier {
+  SNAG_COPIER_SUPER_WILD_CARD = 0,
+  SNAG_COPIER_PRO_FIGHTER = 1,
+  SNAG_COPIER_GAME_DOCTOR = 2,
+  SNAG_COPIER_SUPER_UFO = 3,
+  SNAG_COPIER_UNNAMED = 4
+} snag_copier;
+
+/* Every copier's header is this long, and the image starts right after it. */
+#define SNAG_COPIER_HEADER_BYTES 512u
+
+/* What a copier's header says. Which fields a copier writes depends on the copier: the Super Wild
+ * Card and the Pro Fighter declare the ROM size and the mapping; the Game Doctor and the Super UFO
+ * carry an ID and nothing read here. A field the copier does not write is 0, and a field it may
+ * leave unwritten comes with a flag, 1 when the field is written. */
+typedef struct snag_copier_header {
+  snag_copier copier;
+  size_t declared_rom_bytes;      /* bytes 0-1 in 8 KB units: the Super Wild Card, the Pro Fighter, and an unnamed header */
+  uint8_t program_mapping_set;    /* 1: `program_mapping` is written */
+  snag_map program_mapping;       /* SNAG_MAP_LOROM or SNAG_MAP_HIROM: the Super Wild Card's mode bit 4, the Pro Fighter's byte 3 */
+  uint8_t save_mapping_set;       /* 1: `save_mapping` is written */
+  snag_map save_mapping;          /* the Super Wild Card's mode bit 5 */
+  uint8_t save_ram_set;           /* 1: `save_ram_bytes` is written */
+  size_t save_ram_bytes;          /* the Super Wild Card's mode bits 3-2: 32 KB, 8 KB, 2 KB or 0 */
+  uint8_t jump_entry;             /* 1: the Super Wild Card's mode bit 7, start at $8000 rather than at the reset vector */
+  uint8_t multi_file;             /* 1: further files follow; the Super Wild Card's mode bit 6, the Pro Fighter's byte 2 */
+  uint8_t file_type;              /* the Super Wild Card's byte 10 as written: 0x04 a program, 0x05 a battery save, 0x08 a real-time save */
+  uint16_t mode_word;             /* the Pro Fighter's bytes 4-5 as written: 0x8377 ROM, 0x8347 ROM and a DSP-1, 0x82FD ROM, a DSP-1 and save RAM */
+  uint8_t dsp1;                   /* 1: the Pro Fighter's mode word names a DSP-1 */
+  uint8_t has_save_ram;           /* 1: the Pro Fighter's mode word names save RAM */
+} snag_copier_header;
+
+/* Writes the copier header a file carries ahead of its image. A copier is named by its own bytes:
+ * the Super Wild Card by its file ID at bytes 8-9, the Game Doctor by the sixteen-byte ID it opens
+ * with, the Super UFO by the ID at bytes 8-15, the Pro Fighter by one of its three mode words at
+ * bytes 4-5 under a ROM-mode byte at 3 of 0x00 or 0x80. A file none of them signed carries an
+ * unnamed header when its length is 512 past a multiple of 1 KB. SNAG_NOT_FOUND, writing nothing,
+ * for a file that begins with its image, a file shorter than a header among them;
+ * SNAG_NULL_ARGUMENT for a NULL `out`, or a NULL `file` with a size other than 0. */
+SNAG_API snag_status snag_copier_header_of(const uint8_t* file, size_t size,
+                                           snag_copier_header* out);
+
+/* One line saying what the header is and declares, for a tool's report: the copier, the ROM size
+ * it declares, the mappings and save it names, and, when the image of `image_bytes` that follows is
+ * not the size declared, the difference. The line goes into `out`, cut to `size` - 1 characters
+ * and ended with a NUL, and its whole length without the NUL into `length` where `length` is not
+ * NULL, so a NULL `out` with a `size` of 0 measures it.
+ *
+ * SNAG_NULL_ARGUMENT for a NULL `header`, or a NULL `out` with a size other than 0;
+ * SNAG_BAD_ARGUMENT, writing nothing, for a copier past the last, a flag other than 0 or 1, a
+ * mapping whose flag is 1 that is not SNAG_MAP_LOROM, SNAG_MAP_HIROM or SNAG_MAP_EXHIROM, or a
+ * Super Wild Card header with a save size other than 0 whose save mapping is not written;
+ * SNAG_OUT_OF_MEMORY when the line cannot be allocated. */
+SNAG_API snag_status snag_copier_header_text(const snag_copier_header* header, size_t image_bytes,
+                                             char* out, size_t size, size_t* length);
+
+/* The board a cartridge is on: the map the image lays across the bus under, the chip beside the ROM,
+ * and the save. What a bus address reaches depends on all three: a LoROM board with no save reads
+ * the image through its save window, and a coprocessor's board gives lower halves of its cartridge
+ * banks to the chip. */
+typedef struct snag_cartridge_board {
+  snag_map map;                  /* SNAG_MAP_LOROM, SNAG_MAP_HIROM or SNAG_MAP_EXHIROM */
+  snag_coprocessor coprocessor;
+  size_t save_ram_bytes;         /* 0 for a cartridge with no save */
+} snag_cartridge_board;
+
+/* Writes the board the image's header declares: the map as snag_cartridge_map reads it, the
+ * coprocessor from the chipset byte as snag_cartridge_header_of reads it, and the save as
+ * snag_declared_save_ram_bytes reads it. An image with no header is a plain LoROM board with no
+ * save. SNAG_NULL_ARGUMENT for a NULL `out`, or a NULL `rom` with a size other than 0. */
+SNAG_API snag_status snag_cartridge_board_of(const uint8_t* rom, size_t size,
+                                             snag_cartridge_board* out);
+
+/* What a bus address reaches on a board. */
+typedef enum snag_cartridge_region {
+  SNAG_CARTRIDGE_SYSTEM = 0,      /* the lower half of a system bank: the work-RAM mirror, the registers, the expansion area */
+  SNAG_CARTRIDGE_WORK_RAM = 1,    /* banks $7E-$7F */
+  SNAG_CARTRIDGE_ROM = 2,         /* the cartridge's image */
+  SNAG_CARTRIDGE_SAVE_RAM = 3,    /* the cartridge's save, in the map's window */
+  SNAG_CARTRIDGE_COPROCESSOR = 4  /* the lower half of a LoROM cartridge bank a coprocessor's board gives to the chip */
+} snag_cartridge_region;
+
+/* The four functions below take a board as snag_cartridge_board_of writes one, or, for
+ * snag_rom_address, a map. Each answers SNAG_NULL_ARGUMENT for a NULL board or `out`, and
+ * SNAG_BAD_ARGUMENT, writing nothing, for a map that is not SNAG_MAP_LOROM, SNAG_MAP_HIROM or
+ * SNAG_MAP_EXHIROM or a coprocessor past the last. */
+
+/* Writes the region a 24-bit bus address lands in on `board`. Under LoROM the lower half of a
+ * cartridge bank ($40-$7D and $C0-$FF below $8000) is the image on a plain board, reaching the bytes
+ * the bank's upper half reaches; on a coprocessor's board every such half outside the save window
+ * is the chip's. The save window is SNAG_CARTRIDGE_SAVE_RAM only on a board with a save. With none,
+ * LoROM's window is the image on a plain board and the chip's on a coprocessor's, and HiROM's and
+ * ExHiROM's are SNAG_CARTRIDGE_SYSTEM, which reads open bus. A coprocessor on a HiROM or ExHiROM
+ * board changes nothing here. */
+SNAG_API snag_status snag_cartridge_region_of(const snag_cartridge_board* board, uint32_t address,
+                                              snag_cartridge_region* out);
+
+/* Writes the image offset a ROM address reads on `board`, for an image of `image_bytes`. Through a
+ * LoROM save window with no save it is the upper half's byte. An address past the image repeats it
+ * the way the board does: a cartridge carries one chip per power of two in its size, wired one
+ * after another, and an address past a chip reads that chip again. SNAG_NOT_FOUND, writing nothing,
+ * when the address is not the image on the board (a save window with a save behind it, a chip's
+ * half) or the image is empty. */
+SNAG_API snag_status snag_rom_offset(const snag_cartridge_board* board, uint32_t address,
+                                     size_t image_bytes, size_t* out);
+
+/* Writes the bus address that reads image offset `offset` whole under `map`, in the banks that carry
+ * the image without a gap: $00-$7D and $FE-$FF under LoROM, $C0-$FF under HiROM, and under ExHiROM
+ * $C0-$FF for the first 4 MB then $40-$7D. SNAG_NOT_FOUND, writing nothing, when no address reads
+ * the offset: one beyond what the map can address, or one that lands where the console keeps its
+ * work RAM. */
+SNAG_API snag_status snag_rom_address(snag_map map, size_t offset, uint32_t* out);
+
+/* Writes the offset into the save an address reaches on `board`, before it is reduced to the
+ * save's size. LoROM keeps the save in the lower halves of banks $70-$7D and $F0-$FF, HiROM in
+ * $20-$3F and $A0-$BF at $6000-$7FFF, ExHiROM in $80-$BF at $6000-$7FFF. SNAG_NOT_FOUND, writing
+ * nothing, for an address outside the save window or a board with no save. */
+SNAG_API snag_status snag_save_ram_offset(const snag_cartridge_board* board, uint32_t address,
+                                          size_t* out);
 
 #ifdef __cplusplus
 }

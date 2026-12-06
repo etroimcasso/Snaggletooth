@@ -20,7 +20,18 @@ It is a thin layer over the C++ library. Each function checks its arguments, con
 - [The audio](#the-audio)
 - [The save](#the-save)
 - [The state as bytes](#the-state-as-bytes)
-- [The copier header](#the-copier-header)
+- [Reaching into the machine](#reaching-into-the-machine)
+  - [Memory by bus address](#memory-by-bus-address)
+  - [A register's value](#a-registers-value)
+  - [The byte an address reaches](#the-byte-an-address-reaches)
+  - [The memories the bus cannot name](#the-memories-the-bus-cannot-name)
+  - [The audio unit's port, RAM and DSP register](#the-audio-units-port-ram-and-dsp-register)
+  - [The CPU's register file](#the-cpus-register-file)
+- [The cartridge header, the board and the copier header](#the-cartridge-header-the-board-and-the-copier-header)
+  - [The header](#the-header)
+  - [The map, the save and the board](#the-map-the-save-and-the-board)
+  - [Where an address lands](#where-an-address-lands)
+  - [The copier header](#the-copier-header)
 - [A complete program](#a-complete-program)
 - [Gotchas](#gotchas)
 - [What the C surface does not cover](#what-the-c-surface-does-not-cover)
@@ -63,12 +74,13 @@ A function that can refuse a call answers a `snag_status`, and a refused call ch
 | `SNAG_OK` | the call did what it says |
 | `SNAG_NULL_ARGUMENT` | a handle or a required pointer is `NULL` |
 | `SNAG_SHORT_STRUCT` | an options struct's `size` is less than the first version's ([The size rule](#the-size-rule)) |
-| `SNAG_BAD_ARGUMENT` | a value outside its range: an enum value past its last, a port past the second, a flag or a button byte other than 0 or 1, a `NULL` image with a length |
-| `SNAG_OUT_OF_MEMORY` | the machine, or the state a restore reads into, could not be allocated |
-| `SNAG_REFUSED_BYTES` | state bytes `snag_snes_state_bytes` could not have written ([The state as bytes](#the-state-as-bytes)) |
+| `SNAG_BAD_ARGUMENT` | a value outside its range: an enum value past its last, a port past the second, a flag or a button byte other than 0 or 1, a `NULL` image with a length, an address past a memory's end, a map that names no map where one is read |
+| `SNAG_OUT_OF_MEMORY` | the machine, the state a restore reads into, or the text a cartridge function builds could not be allocated |
+| `SNAG_REFUSED_BYTES` | state bytes `snag_snes_state_bytes` could not have written ([The state as bytes](#the-state-as-bytes)), or a register file `snag_snes_cpu_state` could not have written ([The CPU's register file](#the-cpus-register-file)) |
 | `SNAG_SAVE_SIZE_DIFFERS` | a state whose save is another size than the machine's |
+| `SNAG_NOT_FOUND` | nothing is at the place the arguments name: an address that is not memory, or not a register, an image with no header, a file that begins with its image, an address no image or save byte answers, an offset no address reads |
 
-The functions that answer a count or a value instead of a status — `snag_snes_run`, `snag_snes_step`, `snag_snes_take_audio`, `snag_snes_state_size`, `snag_snes_state_bytes`, `snag_joypad_bits`, `snag_frame_owed_at`, `snag_frame_whole_nanos`, `snag_copier_header_bytes` — answer 0 for a `NULL` handle or buffer, and for a region past the last. Nothing here throws, and a status is the whole of what a failure says: there is no error string kept on a handle.
+The functions that answer a count or a value instead of a status — `snag_snes_run`, `snag_snes_step`, `snag_snes_take_audio`, `snag_snes_state_size`, `snag_snes_state_bytes`, `snag_snes_cpu_state`, `snag_joypad_bits`, `snag_frame_owed_at`, `snag_frame_whole_nanos`, `snag_copier_header_bytes`, `snag_declared_save_ram_bytes` — answer 0 for a `NULL` handle or buffer, and for a region past the last. `snag_snes_poke` and `snag_snes_addressable` answer 1 or 0, and 0 for `NULL`; `snag_snes_vram`, `snag_snes_cgram` and `snag_snes_oam` answer `NULL` for `NULL`. Nothing here throws, and a status is the whole of what a failure says: there is no error string kept on a handle.
 
 ## Building a machine
 
@@ -246,9 +258,177 @@ snag_status status = snag_snes_restore_bytes(snes, bytes, size);
 
 The layout of the bytes is [snes-machine.md §The state as bytes](snes-machine.md#the-state-as-bytes): they begin with the layout version and the save's length, and work RAM follows at byte 6, so a host that reads a work-RAM byte between calls reads it there.
 
-## The copier header
+## Reaching into the machine
 
-A copier wrote 512 bytes of its own ahead of a cartridge dump, which the console never sees. `snag_copier_header_bytes(file, size)` answers 512 when the file carries one and 0 when it begins with the image, so a host hands `snag_snes_create` the file from that offset on:
+A host reads and writes the machine's memory by bus address without spending a cycle and without a register's side effect, reads a register's value with nothing moved, reaches the memories the bus cannot name, and reads and writes the CPU's register file. Each function is called between calls, or from inside a callback on the calling thread. The C++ face these forward to is [snes-machine.md §Reaching into the machine](snes-machine.md#reaching-into-the-machine).
+
+### Memory by bus address
+
+```c
+uint8_t byte;
+if (snag_snes_peek(snes, 0x7E0010u, &byte) == SNAG_OK) {
+  printf("$7E:0010 holds %02X\n", byte);
+}
+snag_snes_poke(snes, 0x7E0010u, 0x42u);                 /* answers 1: work RAM takes it */
+int whole = snag_snes_addressable(snes, 0x7E0000u, 16u); /* 1: every one of the 16 bytes is memory */
+```
+
+`snag_snes_peek` writes the byte a 24-bit bus address holds: work RAM, the cartridge's image, or its save. A register, and an address the cartridge leaves open, are `SNAG_NOT_FOUND` with `out` untouched; [A register's value](#a-registers-value) reads the registers. On a machine built with an empty image, the image's addresses read 0.
+
+`snag_snes_poke` writes the same byte and answers 1, or 0 with nothing written for a register, open bus, and an image address of a machine built with an empty image. A poke to the image changes the machine's own copy, never a file, and the state's bytes do not carry it, since they do not carry the image. A poke to the save is the host's own write, and the save callback is not told of it.
+
+`snag_snes_addressable(snes, address, bytes)` answers 1 when each of the `bytes` bytes from `address` is a byte `snag_snes_peek` answers, so the two never disagree about an address; 0 bytes answer 1.
+
+### A register's value
+
+```c
+uint8_t status_byte;
+snag_snes_peek_register(snes, 0x004210u, &status_byte);  /* $4210 read, its flag left set */
+```
+
+`snag_snes_peek_register` writes the byte a read of the register would return, computed as the read computes it, with nothing moved: no flag cleared, no port clocked, no address stepped, no latch or flip-flop touched, no counter latched, and the data bus left holding what it held. A read ticks the beam before it answers and this does not, so a bit the beam decides — `$4212`'s blank flags, the field bit of `$213F` — is answered at the position the machine stands at. An address that is not a register, memory and open bus alike, is `SNAG_NOT_FOUND`.
+
+### The byte an address reaches
+
+`snag_snes_physical(snes, address, &place)` writes the memory a bus address reaches, a `snag_space`, and where in it, `index`:
+
+| `space` | `index` is |
+|---|---|
+| `SNAG_SPACE_WORK_RAM` | the byte's offset in the 128 KB of work RAM |
+| `SNAG_SPACE_REGISTER` | the register's 16-bit offset |
+| `SNAG_SPACE_SAVE_RAM` | the offset into the save |
+| `SNAG_SPACE_CARTRIDGE_ROM` | the offset into the image |
+| `SNAG_SPACE_OPEN_BUS` | the address itself: an address that reaches no byte |
+
+Two addresses that reach the same byte classify the same: the low 8 KB of work RAM at `$7E:0000-$1FFF` and at `$0000-$1FFF` of every system bank, a register at its offset in every system bank, the save reduced to its size across its window, the image at the offset the map and its mirroring reach. Every address classifies, and no cycle is spent.
+
+```c
+snag_physical a, b;
+snag_snes_physical(snes, 0x000010u, &a);
+snag_snes_physical(snes, 0x7E0010u, &b);
+/* a and b are both SNAG_SPACE_WORK_RAM, index 0x10 */
+```
+
+### The memories the bus cannot name
+
+The picture processor's three memories are read in place:
+
+```c
+const uint8_t* vram = snag_snes_vram(snes);    /* SNAG_VRAM_BYTES, 65536: 32K words of tiles and tilemaps */
+const uint8_t* cgram = snag_snes_cgram(snes);  /* SNAG_CGRAM_BYTES, 512: 256 palette words */
+const uint8_t* oam = snag_snes_oam(snes);      /* SNAG_OAM_BYTES, 544: 128 sprite entries, then their high bits */
+uint16_t color0 = (uint16_t)(cgram[0] | (cgram[1] << 8));
+```
+
+Each pointer is the machine's own storage, the same pointer for the handle's life. The bytes move as the machine runs, and a restore replaces them in place, so a host reads them between calls or from inside a callback on the calling thread and copies what it keeps.
+
+Four functions each write one byte the way the chip reads it, with no port address stepped and no latch moved: `snag_snes_write_vram`, `snag_snes_write_cgram`, `snag_snes_write_oam`, and `snag_snes_write_apu_ram` for the audio unit's 64 KB of RAM. The picture reads the three video memories at every dot, so a write shows at the next one. Every 16-bit address is in VRAM and in the audio RAM; a CGRAM address past 511 or an OAM address past 543 is `SNAG_BAD_ARGUMENT` with nothing written. Each waits for the thread that draws the picture or runs the audio unit, on a machine that runs one.
+
+### The audio unit's port, RAM and DSP register
+
+| Function | Does |
+|---|---|
+| `snag_snes_write_apu_port(snes, index, value)` | Sets comm port `index` from the console's side, exactly as the CPU's store to `$2140 + index` does: the byte the sound CPU reads at `$F4 + index`. The byte the sound CPU wrote, which `snag_snes_peek_register` reads at `$2140 + index`, stays as it stands. `index` is taken modulo 4, as the bus mirrors the four ports across `$2140-$217F`. |
+| `snag_snes_write_apu_dsp_register(snes, index, value)` | Writes DSP register `index` (`0x00-0x7F`) as the sound CPU's write through DSPDATA does: a write to ENDX (`0x7C`) acknowledges every end flag, a write to KON (`0x4C`) arms the key-on the DSP's next poll takes, and a write to a register the DSP itself writes wins over the DSP's own write in the two cycles after it. It spends no cycle. An index past `0x7F` is `SNAG_BAD_ARGUMENT`. |
+| `snag_snes_peek_apu(snes, address, &byte)` | The audio unit's byte without a fetch: its RAM, or the boot ROM where one is mapped, and at `0x00F0-0x00FF` the RAM beneath the registers |
+| `snag_snes_peek_apu_register(snes, address, &byte)` | The byte the sound CPU's read of a register at `0x00F0-0x00FF` would return, with nothing moved; `SNAG_NOT_FOUND` for any other address |
+
+Each waits for the audio unit's thread to reach the console's time, on a machine built with `apu_thread` 1. [snes-machine.md §A communication port from the console's side](snes-machine.md#a-communication-port-from-the-consoles-side) and [§A DSP register from the host's side](snes-machine.md#a-dsp-register-from-the-hosts-side) describe the two writes in full.
+
+### The CPU's register file
+
+The 65816's registers cross as the 31 bytes the machine's state carries them in, `SNAG_CPU_STATE_BYTES`, each word little-endian:
+
+| Byte | Field | Is |
+|---|---|---|
+| 0 | `pc` | the program counter, within the program bank (a word) |
+| 2 | `s` | the stack pointer (a word) |
+| 4 | `a` | the accumulator, A the low byte and B the high (a word) |
+| 6 | `x` | X (a word) |
+| 8 | `y` | Y (a word) |
+| 10 | `d` | the direct-page register (a word) |
+| 12 | `p` | the processor status |
+| 13 | `dbr` | the data bank |
+| 14 | `pbr` | the program bank |
+| 15 | `e` | emulation mode, 0 or 1 |
+| 16 | `ir` | the instruction being executed |
+| 17 | `tcu` | the cycle within it, 0 when the next cycle fetches |
+| 18 | `ea` | the effective address being formed (four bytes) |
+| 22 | `ptr` | the indirect pointer being read (a word) |
+| 24 | `tmp` | a low data byte held while the high one is read (a word) |
+| 26 | `page_cross` | an index addition carried past a page, 0 or 1 |
+| 27 | `nmi_pending` | an NMI edge latched, 0 or 1 |
+| 28 | `irq_line` | the IRQ line's level, 0 or 1 |
+| 29 | `servicing` | the hardware interrupt sequence in progress: 0 none, 1 IRQ, 2 NMI |
+| 30 | `run` | 0 running, 1 waiting at `WAI`, 2 stopped at `STP` |
+
+Bytes 16 to 29 are how far into an instruction or an interrupt sequence the CPU is, so a file taken part-way through one resumes exactly there. [65816-cpu.md §State](65816-cpu.md#state) describes each field.
+
+```c
+uint8_t file[SNAG_CPU_STATE_BYTES];
+snag_snes_cpu_state(snes, file, sizeof file);    /* answers SNAG_CPU_STATE_BYTES */
+file[0] = 0x00u;                                 /* the program counter to $8100 */
+file[1] = 0x81u;
+snag_status status = snag_snes_set_cpu_state(snes, file, sizeof file);
+```
+
+`snag_snes_cpu_state` writes nothing and answers 0 when the buffer is shorter. `snag_snes_set_cpu_state` loads the file, live for the next cycle; the interrupt lines are taken again from the machine's own registers and nothing else moves. Bytes `snag_snes_cpu_state` could not have written — another length, a flag byte other than 0 or 1, an enum byte past its last — are `SNAG_REFUSED_BYTES` and change nothing. Set it between calls.
+
+## The cartridge header, the board and the copier header
+
+A cartridge image read as a value: its header, the map it uses, the board it is on, where each bus address lands, and the header a copier wrote ahead of a dump. These functions read only the bytes they are handed and need no machine, so a tool reads an image before it builds one. An image is a pointer and a length; `NULL` with a length of 0 is the empty image, and `NULL` with any other length is `SNAG_NULL_ARGUMENT`. [snes-cartridge.md](snes-cartridge.md) describes the header's layout, the three maps and the boards in full.
+
+### The header
+
+```c
+snag_cartridge_header header;
+if (snag_cartridge_header_of(image, image_size, &header) == SNAG_OK) {
+  printf("%s, %s, checksum %s\n", header.title, header.map == SNAG_MAP_HIROM ? "HiROM" : "LoROM",
+         header.checksum_agrees ? "agrees" : "does not agree");
+}
+```
+
+`snag_cartridge_header_of` writes the header the image carries, read from the site that reads best as one: each map puts it at its own site (LoROM at `$7FC0`, HiROM at `$FFC0`, ExHiROM at `$40FFC0`), and a header whose checksum agrees with its complement, whose map-mode byte names the site it sits in, and whose title reads as text is the real one. The bytes at the winning site are reported as they are, so `checksum_agrees` and `title` say how much to trust them. Only an image too small to hold a header at any site, the empty image among them, is `SNAG_NOT_FOUND`.
+
+`snag_cartridge_header` carries every field of the C++ `CartridgeHeader` ([snes-cartridge.md §The header](snes-cartridge.md#the-header)), each byte as written beside what it declares: the map-mode byte and `fast_rom`, the chipset byte and the `coprocessor`, `has_ram`, `has_battery` and `has_clock` it names, the two size codes and the bytes they declare, the country and the `video` standard it implies, the checksum pair, and the native and emulation vectors. `title` is the 21-byte title with trailing spaces and zero bytes removed, and NUL-terminated; a zero byte inside the title ends the C string there. A cartridge whose developer byte is `0x33` carries an extended header: `extended_set` is 1 and `extended` holds the two-character `maker_code`, the four-character `game_code`, the two expansion size codes and the special version; otherwise `extended_set` is 0 and `extended` is zeroed.
+
+### The map, the save and the board
+
+| Function | Answers |
+|---|---|
+| `snag_cartridge_map(image, size, &map)` | the map the image uses, read from its header: `SNAG_MAP_LOROM`, `SNAG_MAP_HIROM` or `SNAG_MAP_EXHIROM`, never `SNAG_MAP_FROM_HEADER`; an image with no header is LoROM |
+| `snag_declared_save_ram_bytes(image, size)` | the bytes of save RAM the header declares: 0 for none, otherwise 1 KB shifted by the size code, clamped to 128 KB |
+| `snag_cartridge_board_of(image, size, &board)` | the board: the map, the coprocessor and the save, each as the three above read them; an image with no header is a plain LoROM board with no save |
+
+These are what `snag_snes_create` reads from an image under `SNAG_MAP_FROM_HEADER` with `save_ram_set` 0, so a host that reads the board first knows the map and the save the machine will be built with.
+
+### Where an address lands
+
+A `snag_cartridge_board` is all the four functions below need. A host writes one with `snag_cartridge_board_of`, or fills one itself to ask about a board no image declares. A map that is not `SNAG_MAP_LOROM`, `SNAG_MAP_HIROM` or `SNAG_MAP_EXHIROM`, or a coprocessor past the last, is `SNAG_BAD_ARGUMENT`.
+
+```c
+snag_cartridge_board board;
+snag_cartridge_board_of(image, image_size, &board);
+size_t offset;
+if (snag_rom_offset(&board, 0x008000u, image_size, &offset) == SNAG_OK) {
+  /* image[offset] is the byte the CPU reads at $00:8000 */
+}
+uint32_t address;
+snag_rom_address(board.map, 0x1234u, &address);   /* an address that reads offset 0x1234 */
+```
+
+| Function | Answers |
+|---|---|
+| `snag_cartridge_region_of(&board, address, &region)` | what the address reaches: `SNAG_CARTRIDGE_SYSTEM` (the lower half of a system bank), `SNAG_CARTRIDGE_WORK_RAM`, `SNAG_CARTRIDGE_ROM`, `SNAG_CARTRIDGE_SAVE_RAM`, or `SNAG_CARTRIDGE_COPROCESSOR` (the lower half of a LoROM cartridge bank a coprocessor's board gives to the chip) |
+| `snag_rom_offset(&board, address, image_bytes, &offset)` | the image offset a ROM address reads, repeating a chip past the image's end as the board does; `SNAG_NOT_FOUND` where the address is not the image or the image is empty |
+| `snag_rom_address(map, offset, &address)` | the bus address that reads the offset whole, in the banks that carry the image without a gap; `SNAG_NOT_FOUND` for an offset beyond what the map addresses or one that lands where the console keeps its work RAM |
+| `snag_save_ram_offset(&board, address, &offset)` | the offset into the save, before it is reduced to the save's size; `SNAG_NOT_FOUND` outside the save window or on a board with no save |
+
+[snes-cartridge.md §Where an address lands](snes-cartridge.md#where-an-address-lands) and [§Save RAM](snes-cartridge.md#save-ram) give the rules each map follows.
+
+### The copier header
+
+A copier wrote 512 bytes of its own ahead of a cartridge dump, `SNAG_COPIER_HEADER_BYTES`, which the console never sees. `snag_copier_header_bytes(file, size)` answers 512 when the file carries one and 0 when it begins with the image, so a host hands `snag_snes_create` the file from that offset on:
 
 ```c
 const size_t skip = snag_copier_header_bytes(file, file_size);
@@ -256,7 +436,21 @@ options.rom = file + skip;
 options.rom_size = file_size - skip;
 ```
 
-A header is named by a copier's own bytes, or, where none signed it, by the file's length being 512 past a multiple of 1 KB ([snes-cartridge.md](snes-cartridge.md)). A file shorter than a header, and `NULL`, answer 0.
+A header is named by a copier's own bytes, or, where none signed it, by the file's length being 512 past a multiple of 1 KB ([snes-cartridge.md §A copier's header](snes-cartridge.md#a-copiers-header)). A file shorter than a header, and `NULL`, answer 0.
+
+`snag_copier_header_of(file, size, &copier)` reads the header whole: the `copier` that wrote it, the ROM size it declares, and each copier's own fields. A field a copier may leave unwritten comes with a flag that is 1 when it is written: `program_mapping_set`, `save_mapping_set` and `save_ram_set`. A file that begins with its image is `SNAG_NOT_FOUND`. `snag_copier_header_text` writes one line saying what the header is and declares, for a tool's report:
+
+```c
+snag_copier_header copier;
+if (snag_copier_header_of(file, file_size, &copier) == SNAG_OK) {
+  char line[256];
+  size_t length;
+  snag_copier_header_text(&copier, file_size - SNAG_COPIER_HEADER_BYTES, line, sizeof line, &length);
+  printf("%s\n", line);   /* e.g. "a Super Wild Card header: 1 MB, LoROM, no save RAM, a program" */
+}
+```
+
+The line is cut to the buffer's size less one and ended with a NUL, and `length` is its whole length without the NUL, so a `NULL` buffer with a size of 0 measures it. The second argument is the length of the image that follows: where it is not the size declared, the line says by how much. A header the reader could not have written — a copier past the last, a flag other than 0 or 1, a mapping that is not one of the three maps, a Super Wild Card header with a save but no save mapping — is `SNAG_BAD_ARGUMENT`.
 
 ## A complete program
 
@@ -406,14 +600,15 @@ The program sees one picture a frame and about 532 stereo frames of audio a fram
 - **`snag_snes_step` after a `snag_snes_run` that stopped inside an instruction finishes that instruction**, so it answers the cycles left of it, not a whole instruction's.
 - **Drain the audio.** The queue grows by about 532 frames a frame until it is drained.
 - **No picture is drawn with no frame callback set**, and the state is the same either way, so a callback set part-way through a run sees the next frame the machine finishes.
+- **The three video memories are read in place.** The pointers `snag_snes_vram`, `snag_snes_cgram` and `snag_snes_oam` answer are the machine's own storage, valid for the handle's life, and their bytes move as the machine runs and are replaced by a restore: copy what you keep.
+- **A poke to the image is not in the state's bytes**, which never carry the image, and a poke to the save is not reported to the save callback.
 - **A handle is driven from one thread at a time.** The machine's own threads, where `apu_thread` or `ppu_thread` turns them on, are inside the calls; the callbacks arrive on the thread that made the call.
 
 ## What the C surface does not cover
 
 The C API covers the console as this page describes it. The rest of the console's surface is the C++ API's, on the pages that carry it:
 
-- the host face — reading and writing any place the machine holds, its registers, the video memories and the audio unit's memory — and calling a routine the cartridge holds ([snes-machine.md](snes-machine.md));
-- the bus, instruction, timeline and audio observers, and the access and instruction watchers ([snes-machine.md](snes-machine.md), [apu-machine.md §The observer](apu-machine.md#the-observer));
+- the bus, instruction, timeline and audio observers, the access and instruction watchers, the line-reuse counts, and calling a routine the cartridge holds ([snes-machine.md](snes-machine.md), [apu-machine.md §The observer](apu-machine.md#the-observer));
 - the GPU device ([gpu-ppu.md](gpu-ppu.md));
 - the audio unit alone ([apu-machine.md](apu-machine.md)) and the S-DSP alone ([dsp.md](dsp.md)).
 
@@ -422,4 +617,5 @@ The C API covers the console as this page describes it. The rest of the console'
 - [snes-machine.md](snes-machine.md) — the machine every function here drives, in full
 - [build-and-consume.md](build-and-consume.md) — building the library and linking it, from C++ and from C
 - [ppu.md §The picture](ppu.md#the-picture) — the picture a frame callback is handed
-- [snes-cartridge.md](snes-cartridge.md) — the maps, the header and the copier headers
+- [snes-cartridge.md](snes-cartridge.md) — the maps, the header, the boards and the copier headers
+- [65816-cpu.md §State](65816-cpu.md#state) — the fields of the 65816's register file

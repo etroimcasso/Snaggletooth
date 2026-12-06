@@ -29,6 +29,7 @@ const char* snag_status_text(snag_status status) {
     case SNAG_OUT_OF_MEMORY: return "memory for the machine or its state could not be allocated";
     case SNAG_REFUSED_BYTES: return "the bytes are not a state the machine could have written";
     case SNAG_SAVE_SIZE_DIFFERS: return "the state's save is another size than the machine's";
+    case SNAG_NOT_FOUND: return "nothing is at the place the arguments name";
     default: return "unknown status";
   }
 }

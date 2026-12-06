@@ -161,7 +161,7 @@ target_link_libraries(your_program PRIVATE snaggletooth::snaggletooth_c)
 
 The build produces `libsnaggletooth_c.so` on Linux, `libsnaggletooth_c.dylib` on macOS and `snaggletooth_c.dll` with its import library on Windows, built from the core's own sources with the code the C functions never reach left out and no local symbols. On Linux the C++ runtime is linked into it, so the one file is the whole library; on Windows it runs on the Visual C++ runtime the build used; on macOS on the system's. A program that runs it from elsewhere ships the file beside it or where the platform's loader looks.
 
-The C API is a surface over the console: building a machine, running it, its controllers, its picture, its audio, its save and its state as bytes. The host face, the observers and the watchers, the GPU device and the two standalone components are the C++ API's. [c-api.md](c-api.md) describes the surface, its statuses and its rules, with a complete program.
+The C API is a surface over the console: building a machine, running it, its controllers, its picture, its audio, its save and its state as bytes; reaching into its memory and registers; and the cartridge header, the board and the copier header. The observers and the watchers, the calls into the guest, the GPU device and the two standalone components are the C++ API's. [c-api.md](c-api.md) describes the surface, its statuses and its rules, with a complete program.
 
 ### Linking a tool library
 
