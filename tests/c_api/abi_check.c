@@ -1,9 +1,11 @@
 /*
  * The C API's header compiled as C by the platform's C compiler and the shared library driven
  * from C, which is what every binding does. It builds a machine over a small cartridge, runs it,
- * drains its audio, takes and restores its state, presents a pad and takes a picture, checking
- * each answer. Each step prints its name; the program returns 0 when every step holds and the
- * failing step's number otherwise.
+ * drains its audio, takes and restores its state, presents a pad, takes a picture, reaches into its
+ * memory, registers and register file, counts what its callbacks are told, answers an access, watches
+ * an instruction, calls a routine of its own, and reads the cartridge's board and where an address
+ * lands, checking each answer. Each step prints its name; the program returns 0 when every step holds and
+ * the failing step's number otherwise.
  */
 
 #include <stddef.h>
@@ -28,6 +30,8 @@
  *   $8010  LDA $4210    ; the NMI handler: acknowledge, count the frame
  *          INC $0012
  *   $8016  RTI          ; also the IRQ handler
+ *   $8020  INC $0014    ; a routine the host calls
+ *          RTS
  *
  * Vectors (emulation mode): NMI $FFFA -> $8010, reset $FFFC -> $8000, IRQ $FFFE -> $8016.
  */
@@ -36,9 +40,11 @@ static uint8_t image[IMAGE_BYTES];
 static void build_image(void) {
   static const uint8_t reset_code[] = {0xA9, 0x81, 0x8D, 0x00, 0x42, 0xCB, 0x80, 0xFD};
   static const uint8_t nmi_code[] = {0xAD, 0x10, 0x42, 0xEE, 0x12, 0x00, 0x40};
+  static const uint8_t routine_code[] = {0xEE, 0x14, 0x00, 0x60};
   memset(image, 0, sizeof image);
   memcpy(image + 0x0000u, reset_code, sizeof reset_code);
   memcpy(image + 0x0010u, nmi_code, sizeof nmi_code);
+  memcpy(image + 0x0020u, routine_code, sizeof routine_code);
   image[0x7FFAu] = 0x10u;
   image[0x7FFBu] = 0x80u;
   image[0x7FFCu] = 0x00u;
@@ -58,6 +64,45 @@ static void count_frame(void* user, const snag_video_frame* frame) {
   count->frames += 1u;
   count->width = frame->width;
   count->height = frame->height;
+}
+
+static void count_access(void* user, const snag_bus_access* access) {
+  (void)access;
+  *(unsigned long*)user += 1u;
+}
+
+struct watch_count {
+  unsigned long reads;
+  unsigned long writes;
+};
+
+static snag_access_action count_read(void* user, uint32_t address, uint8_t value, snag_access_source source,
+                                     snag_cycle_kind kind, uint8_t cycle, uint8_t* instead) {
+  (void)address;
+  (void)value;
+  (void)source;
+  (void)kind;
+  (void)cycle;
+  (void)instead;
+  ((struct watch_count*)user)->reads += 1u;
+  return SNAG_ACCESS_PROCEED;
+}
+
+static snag_access_action count_write(void* user, uint32_t address, uint8_t value, snag_access_source source,
+                                      snag_cycle_kind kind, uint8_t cycle, uint8_t* instead) {
+  (void)address;
+  (void)value;
+  (void)source;
+  (void)kind;
+  (void)cycle;
+  (void)instead;
+  ((struct watch_count*)user)->writes += 1u;
+  return SNAG_ACCESS_PROCEED;
+}
+
+static void count_reached(void* user, uint32_t address) {
+  (void)address;
+  *(unsigned long*)user += 1u;
 }
 
 static int step_number;
@@ -199,6 +244,125 @@ int main(void) {
              "a picture handed over")) {
     result = step_number;
     goto done;
+  }
+
+  {
+    uint8_t byte = 0u;
+    if (!check(snag_snes_peek(snes, 0x7E0012u, &byte) == SNAG_OK && byte > 0u,
+               "the frame count peeked")) {
+      result = step_number;
+      goto done;
+    }
+    if (!check(snag_snes_poke(snes, 0x7E0012u, 0u) == 1 && snag_snes_peek(snes, 0x7E0012u, &byte) == SNAG_OK &&
+                   byte == 0u,
+               "the frame count poked")) {
+      result = step_number;
+      goto done;
+    }
+    if (!check(snag_snes_peek_register(snes, 0x004210u, &byte) == SNAG_OK, "a register's value")) {
+      result = step_number;
+      goto done;
+    }
+  }
+
+  {
+    snag_physical place;
+    memset(&place, 0, sizeof place);
+    if (!check(snag_snes_physical(snes, 0x000012u, &place) == SNAG_OK &&
+                   place.space == SNAG_SPACE_WORK_RAM && place.index == 0x12u,
+               "the byte an address reaches")) {
+      result = step_number;
+      goto done;
+    }
+  }
+
+  if (!check(snag_snes_vram(snes) != NULL, "VRAM read in place")) {
+    result = step_number;
+    goto done;
+  }
+
+  {
+    uint8_t file[SNAG_CPU_STATE_BYTES];
+    if (!check(snag_snes_cpu_state(snes, file, sizeof file) == SNAG_CPU_STATE_BYTES,
+               "the CPU's register file")) {
+      result = step_number;
+      goto done;
+    }
+  }
+
+  {
+    unsigned long accesses = 0u;
+    if (!check(snag_snes_set_bus_callbacks(snes, count_access, NULL, &accesses) == SNAG_OK &&
+                   snag_snes_run(snes, NTSC_FRAME) == NTSC_FRAME && accesses > 0u &&
+                   snag_snes_set_bus_callbacks(snes, NULL, NULL, NULL) == SNAG_OK,
+               "a frame's bus accesses told")) {
+      result = step_number;
+      goto done;
+    }
+  }
+
+  {
+    struct watch_count watched = {0u, 0u};
+    if (!check(snag_snes_set_access_watcher(snes, count_read, count_write, &watched) == SNAG_OK &&
+                   snag_snes_watch_access(snes, 0x7E0012u, 1u, 0u, 1u) == SNAG_OK &&
+                   snag_snes_run(snes, NTSC_FRAME) == NTSC_FRAME && watched.writes > 0u && watched.reads == 0u &&
+                   snag_snes_unwatch_access(snes, 0x7E0012u, 1u, 0u, 1u) == SNAG_OK &&
+                   snag_snes_set_access_watcher(snes, NULL, NULL, NULL) == SNAG_OK,
+               "the frame count's store watched")) {
+      result = step_number;
+      goto done;
+    }
+  }
+
+  {
+    unsigned long reached = 0u;
+    if (!check(snag_snes_set_instruction_watcher(snes, count_reached, &reached) == SNAG_OK &&
+                   snag_snes_watch_instruction(snes, 0x008010u, SNAG_STANDIN_NONE) == SNAG_OK &&
+                   snag_snes_run(snes, NTSC_FRAME) == NTSC_FRAME && reached > 0u &&
+                   snag_snes_unwatch_instruction(snes, 0x008010u) == SNAG_OK &&
+                   snag_snes_set_instruction_watcher(snes, NULL, NULL) == SNAG_OK,
+               "the handler's first instruction watched")) {
+      result = step_number;
+      goto done;
+    }
+  }
+
+  {
+    uint8_t byte = 0u;
+    if (!check(snag_snes_call_in_context(snes, 0x008020u, SNAG_STANDIN_NEAR, 100u) == 1 &&
+                   snag_snes_peek(snes, 0x7E0014u, &byte) == SNAG_OK && byte == 1u,
+               "a routine called")) {
+      result = step_number;
+      goto done;
+    }
+  }
+
+  {
+    snag_cartridge_board board;
+    snag_cartridge_region where = SNAG_CARTRIDGE_SYSTEM;
+    size_t offset = 1u;
+    snag_copier_header copier;
+    memset(&board, 0, sizeof board);
+    if (!check(snag_cartridge_board_of(image, IMAGE_BYTES, &board) == SNAG_OK && board.map == SNAG_MAP_LOROM &&
+                   board.save_ram_bytes == 0u,
+               "the cartridge's board")) {
+      result = step_number;
+      goto done;
+    }
+    if (!check(snag_cartridge_region_of(&board, 0x008000u, &where) == SNAG_OK && where == SNAG_CARTRIDGE_ROM,
+               "where an address lands")) {
+      result = step_number;
+      goto done;
+    }
+    if (!check(snag_rom_offset(&board, 0x008000u, IMAGE_BYTES, &offset) == SNAG_OK && offset == 0u,
+               "the image byte an address reads")) {
+      result = step_number;
+      goto done;
+    }
+    if (!check(snag_copier_header_of(image, IMAGE_BYTES, &copier) == SNAG_NOT_FOUND, "no copier header read")) {
+      result = step_number;
+      goto done;
+    }
   }
 
 done:
