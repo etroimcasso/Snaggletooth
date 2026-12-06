@@ -201,6 +201,54 @@ static_assert(st::kCopierHeaderBytes == SNAG_COPIER_HEADER_BYTES);
   return SNAG_CARTRIDGE_SYSTEM;
 }
 
+[[nodiscard]] inline snag_cycle_kind kindOf(st::CycleKind kind) noexcept {
+  switch (kind) {
+    case st::CycleKind::OpcodeFetch: return SNAG_CYCLE_OPCODE_FETCH;
+    case st::CycleKind::OperandFetch: return SNAG_CYCLE_OPERAND_FETCH;
+    case st::CycleKind::DataRead: return SNAG_CYCLE_DATA_READ;
+    case st::CycleKind::DataWrite: return SNAG_CYCLE_DATA_WRITE;
+    case st::CycleKind::RmwRead: return SNAG_CYCLE_RMW_READ;
+    case st::CycleKind::RmwWrite: return SNAG_CYCLE_RMW_WRITE;
+    case st::CycleKind::RmwModify: return SNAG_CYCLE_RMW_MODIFY;
+    case st::CycleKind::RmwModifyWrite: return SNAG_CYCLE_RMW_MODIFY_WRITE;
+    case st::CycleKind::VectorRead: return SNAG_CYCLE_VECTOR_READ;
+  }
+  return SNAG_CYCLE_DATA_READ;
+}
+
+[[nodiscard]] inline snag_access_source sourceOf(st::AccessSource source) noexcept {
+  switch (source) {
+    case st::AccessSource::Cpu: return SNAG_SOURCE_CPU;
+    case st::AccessSource::Dma: return SNAG_SOURCE_DMA;
+    case st::AccessSource::Hdma: return SNAG_SOURCE_HDMA;
+    case st::AccessSource::WramPort: return SNAG_SOURCE_WRAM_PORT;
+  }
+  return SNAG_SOURCE_CPU;
+}
+
+[[nodiscard]] inline std::optional<st::Standin> standinOf(snag_standin standin) noexcept {
+  switch (raw(standin)) {
+    case SNAG_STANDIN_NONE: return st::Standin::None;
+    case SNAG_STANDIN_NEAR: return st::Standin::Near;
+    case SNAG_STANDIN_LONG: return st::Standin::Long;
+    default: return std::nullopt;
+  }
+}
+
+// What a C callback's action answers: SNAG_ACCESS_VETO a veto, SNAG_ACCESS_INSTEAD the byte the
+// callback left, and any other value, the header's own three among them, the access as it would
+// happen.
+[[nodiscard]] inline st::AccessAnswer answerOf(snag_access_action action, std::uint8_t instead) noexcept {
+  switch (raw(action)) {
+    case SNAG_ACCESS_VETO: return st::AccessAnswer::veto();
+    case SNAG_ACCESS_INSTEAD: return st::AccessAnswer::instead(instead);
+    default: return st::AccessAnswer::proceed();
+  }
+}
+
+// The sound CPU's register file crosses as its byte form too.
+static_assert(st::Spc700State::byteSize() == SNAG_SPC700_STATE_BYTES);
+
 // Hands each finished frame to the C callback, and does nothing else.
 class FrameAdapter final : public st::FrameObserver {
  public:
@@ -225,9 +273,109 @@ class SaveAdapter final : public st::SaveObserver {
   }
 };
 
+// Hands each bus access and each internal cycle to the C callback set for it, either of which may
+// be absent.
+class BusAdapter final : public st::BusObserver {
+ public:
+  snag_bus_access_callback onAccess = nullptr;
+  snag_bus_internal_callback onInternal = nullptr;
+  void* user = nullptr;
+
+  void access(const st::BusAccess& made) override {
+    if (onAccess == nullptr) return;
+    const snag_bus_access view{made.address,
+                               made.value,
+                               flagOf(made.write),
+                               kindOf(made.kind),
+                               sourceOf(made.source),
+                               made.channel,
+                               flagOf(made.table),
+                               flagOf(made.pastTableEnd),
+                               flagOf(made.landed.has_value()),
+                               made.landed.value_or(std::uint16_t{0})};
+    onAccess(user, &view);
+  }
+  void internal(std::uint32_t address, std::optional<st::CycleKind> kind) override {
+    if (onInternal == nullptr) return;
+    onInternal(user, address, flagOf(kind.has_value()),
+             kind ? kindOf(*kind) : SNAG_CYCLE_OPCODE_FETCH);
+  }
+};
+
+// Hands each instruction boundary to the C callback, the two register files as their bytes.
+class InstructionAdapter final : public st::InstructionObserver {
+ public:
+  snag_instruction_callback callback = nullptr;
+  void* user = nullptr;
+
+  void instruction(const st::Cpu65816State& before, const st::Cpu65816State& after,
+                   std::uint32_t masterCycles) override {
+    std::array<std::uint8_t, SNAG_CPU_STATE_BYTES> was{};
+    std::array<std::uint8_t, SNAG_CPU_STATE_BYTES> is{};
+    (void)before.asBytes(std::span<std::uint8_t>(was));
+    (void)after.asBytes(std::span<std::uint8_t>(is));
+    callback(user, was.data(), is.data(), masterCycles);
+  }
+};
+
+// Hands each of the sound CPU's accesses and boundaries to the C callback set for it, either of
+// which may be absent; the two register files as their bytes.
+class ApuAdapter final : public st::ApuObserver {
+ public:
+  snag_apu_access_callback onAccess = nullptr;
+  snag_apu_instruction_callback onInstruction = nullptr;
+  void* user = nullptr;
+
+  void access(std::uint16_t address, std::uint8_t value, bool write) override {
+    if (onAccess != nullptr) onAccess(user, address, value, flagOf(write));
+  }
+  void instruction(const st::Spc700State& before, const st::Spc700State& after,
+                   std::uint32_t cycles) override {
+    if (onInstruction == nullptr) return;
+    std::array<std::uint8_t, SNAG_SPC700_STATE_BYTES> was{};
+    std::array<std::uint8_t, SNAG_SPC700_STATE_BYTES> is{};
+    (void)before.asBytes(std::span<std::uint8_t>(was));
+    (void)after.asBytes(std::span<std::uint8_t>(is));
+    onInstruction(user, was.data(), is.data(), cycles);
+  }
+};
+
+// Asks the C callbacks what each watched access does. `instead` starts as the access's own byte,
+// so a callback that answers SNAG_ACCESS_INSTEAD without writing it puts the same byte back.
+class AccessAdapter final : public st::AccessWatcher {
+ public:
+  snag_access_read_callback onRead = nullptr;
+  snag_access_write_callback onWrite = nullptr;
+  void* user = nullptr;
+
+  st::AccessAnswer read(std::uint32_t address, std::uint8_t value, st::AccessSource source,
+                        st::CycleKind kind, std::uint8_t cycle) override {
+    std::uint8_t instead = value;
+    const snag_access_action action =
+        onRead(user, address, value, sourceOf(source), kindOf(kind), cycle, &instead);
+    return answerOf(action, instead);
+  }
+  st::AccessAnswer write(std::uint32_t address, std::uint8_t value, st::AccessSource source,
+                         st::CycleKind kind, std::uint8_t cycle) override {
+    std::uint8_t instead = value;
+    const snag_access_action action =
+        onWrite(user, address, value, sourceOf(source), kindOf(kind), cycle, &instead);
+    return answerOf(action, instead);
+  }
+};
+
+// Tells the C callback each watched instruction the CPU reaches.
+class ReachedAdapter final : public st::InstructionWatcher {
+ public:
+  snag_reached_callback callback = nullptr;
+  void* user = nullptr;
+
+  void reached(std::uint32_t address) override { callback(user, address); }
+};
+
 }  // namespace snag_c
 
-// A handle: the machine, the two callbacks' adapters, and the state a restore reads bytes into,
+// A handle: the machine, the callbacks' adapters, and the state a restore reads bytes into,
 // allocated at the first restore and kept for the handle's life.
 struct snag_snes {
   explicit snag_snes(snaggletooth::SnesConfig config) : machine(std::move(config)) {}
@@ -235,6 +383,11 @@ struct snag_snes {
   snaggletooth::Snes machine;
   snag_c::FrameAdapter frames;
   snag_c::SaveAdapter saves;
+  snag_c::BusAdapter bus;
+  snag_c::InstructionAdapter instructions;
+  snag_c::ApuAdapter apu;
+  snag_c::AccessAdapter accesses;
+  snag_c::ReachedAdapter reached;
   std::unique_ptr<snaggletooth::SnesState> scratch;
 };
 

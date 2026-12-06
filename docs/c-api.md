@@ -2,7 +2,7 @@
 
 The C API is the console from C and from any language that calls C: Python through ctypes or cffi, Rust, Go, Zig, C#, Swift, Lua and the rest. It is one header, [`include/snaggletooth/snaggletooth.h`](../include/snaggletooth/snaggletooth.h), and one shared library, `snaggletooth_c`, that exports the header's functions and nothing else.
 
-It is a thin layer over the C++ library. Each function checks its arguments, converts each value to the C++ one and makes one call into the same machine [snes-machine.md](snes-machine.md) describes, so a machine driven through C is the machine driven through C++: the same cartridge under the same budgets, pads and callbacks gives the same state bytes at every return, the same audio, the same pictures and the same save reports. One handle is one machine. Every value crosses as a fixed-width integer or a `size_t`, and a function that can refuse a call answers a status.
+It is a thin layer over the C++ library. Each function checks its arguments, converts each value to the C++ one and makes one call into the same machine [snes-machine.md](snes-machine.md) describes, its memory, its observers and its watchers among it, so a machine driven through C is the machine driven through C++: the same cartridge under the same budgets, pads and callbacks gives the same state bytes at every return, the same audio, the same pictures, the same save reports and the same reports to every observer and watcher. One handle is one machine. Every value crosses as a fixed-width integer or a `size_t`, and a function that can refuse a call answers a status.
 
 ## Contents
 
@@ -27,6 +27,14 @@ It is a thin layer over the C++ library. Each function checks its arguments, con
   - [The memories the bus cannot name](#the-memories-the-bus-cannot-name)
   - [The audio unit's port, RAM and DSP register](#the-audio-units-port-ram-and-dsp-register)
   - [The CPU's register file](#the-cpus-register-file)
+- [The bus callbacks](#the-bus-callbacks)
+- [The instruction callback](#the-instruction-callback)
+- [The audio unit's callbacks](#the-audio-units-callbacks)
+- [How the picture lines were drawn](#how-the-picture-lines-were-drawn)
+- [Answering an access](#answering-an-access)
+  - [A watch is on the byte](#a-watch-is-on-the-byte)
+- [Standing in for a routine](#standing-in-for-a-routine)
+- [Calling into the guest](#calling-into-the-guest)
 - [The cartridge header, the board and the copier header](#the-cartridge-header-the-board-and-the-copier-header)
   - [The header](#the-header)
   - [The map, the save and the board](#the-map-the-save-and-the-board)
@@ -74,13 +82,13 @@ A function that can refuse a call answers a `snag_status`, and a refused call ch
 | `SNAG_OK` | the call did what it says |
 | `SNAG_NULL_ARGUMENT` | a handle or a required pointer is `NULL` |
 | `SNAG_SHORT_STRUCT` | an options struct's `size` is less than the first version's ([The size rule](#the-size-rule)) |
-| `SNAG_BAD_ARGUMENT` | a value outside its range: an enum value past its last, a port past the second, a flag or a button byte other than 0 or 1, a `NULL` image with a length, an address past a memory's end, a map that names no map where one is read |
-| `SNAG_OUT_OF_MEMORY` | the machine, the state a restore reads into, or the text a cartridge function builds could not be allocated |
+| `SNAG_BAD_ARGUMENT` | a value outside its range: an enum value past its last, a port past the second, a flag or a button byte other than 0 or 1, a `NULL` image with a length, an address past a memory's end, a map that names no map where one is read, an access watcher's two callbacks not set together |
+| `SNAG_OUT_OF_MEMORY` | the machine, the state a restore reads into, the text a cartridge function builds, or the table a watch arms could not be allocated |
 | `SNAG_REFUSED_BYTES` | state bytes `snag_snes_state_bytes` could not have written ([The state as bytes](#the-state-as-bytes)), or a register file `snag_snes_cpu_state` could not have written ([The CPU's register file](#the-cpus-register-file)) |
 | `SNAG_SAVE_SIZE_DIFFERS` | a state whose save is another size than the machine's |
 | `SNAG_NOT_FOUND` | nothing is at the place the arguments name: an address that is not memory, or not a register, an image with no header, a file that begins with its image, an address no image or save byte answers, an offset no address reads |
 
-The functions that answer a count or a value instead of a status — `snag_snes_run`, `snag_snes_step`, `snag_snes_take_audio`, `snag_snes_state_size`, `snag_snes_state_bytes`, `snag_snes_cpu_state`, `snag_joypad_bits`, `snag_frame_owed_at`, `snag_frame_whole_nanos`, `snag_copier_header_bytes`, `snag_declared_save_ram_bytes` — answer 0 for a `NULL` handle or buffer, and for a region past the last. `snag_snes_poke` and `snag_snes_addressable` answer 1 or 0, and 0 for `NULL`; `snag_snes_vram`, `snag_snes_cgram` and `snag_snes_oam` answer `NULL` for `NULL`. Nothing here throws, and a status is the whole of what a failure says: there is no error string kept on a handle.
+The functions that answer a count or a value instead of a status — `snag_snes_run`, `snag_snes_step`, `snag_snes_take_audio`, `snag_snes_state_size`, `snag_snes_state_bytes`, `snag_snes_cpu_state`, `snag_joypad_bits`, `snag_frame_owed_at`, `snag_frame_whole_nanos`, `snag_copier_header_bytes`, `snag_declared_save_ram_bytes` — answer 0 for a `NULL` handle or buffer, and for a region past the last. `snag_snes_poke`, `snag_snes_addressable`, `snag_snes_call_in_context` and `snag_snes_call_on_stack` answer 1 or 0, and 0 for `NULL`; `snag_snes_vram`, `snag_snes_cgram` and `snag_snes_oam` answer `NULL` for `NULL`. Nothing here throws, and a status is the whole of what a failure says: there is no error string kept on a handle.
 
 ## Building a machine
 
@@ -372,7 +380,228 @@ file[1] = 0x81u;
 snag_status status = snag_snes_set_cpu_state(snes, file, sizeof file);
 ```
 
-`snag_snes_cpu_state` writes nothing and answers 0 when the buffer is shorter. `snag_snes_set_cpu_state` loads the file, live for the next cycle; the interrupt lines are taken again from the machine's own registers and nothing else moves. Bytes `snag_snes_cpu_state` could not have written — another length, a flag byte other than 0 or 1, an enum byte past its last — are `SNAG_REFUSED_BYTES` and change nothing. Set it between calls.
+`snag_snes_cpu_state` writes nothing and answers 0 when the buffer is shorter. `snag_snes_set_cpu_state` loads the file, live for the next cycle; the interrupt lines are taken again from the machine's own registers and nothing else moves. Bytes `snag_snes_cpu_state` could not have written — another length, a flag byte other than 0 or 1, an enum byte past its last — are `SNAG_REFUSED_BYTES` and change nothing. Set it between calls, or from inside an instruction-watcher callback, where the file it loads is the one the watched instruction runs under ([Standing in for a routine](#standing-in-for-a-routine)).
+
+## The bus callbacks
+
+Two callbacks tell a host every access the machine's bus carries and every CPU cycle that drives an address without one. Between them they are the machine's whole observable behavior: which addresses were read and written in what order, and how many cycles the CPU spent between two instruction boundaries. A halted cycle drives nothing and is not told, and neither are a transfer engine's overhead cycles; the transfer's bytes are. The C++ observer these forward to is [snes-machine.md §The bus observer](snes-machine.md#the-bus-observer).
+
+```c
+static void on_access(void* user, const snag_bus_access* access) {
+  unsigned long* stores = user;
+  if (access->write && access->address == 0x7E0010u) *stores += 1u;
+}
+
+unsigned long stores = 0;
+snag_snes_set_bus_callbacks(snes, on_access, NULL, &stores);
+snag_snes_run(snes, 357366u);                       /* a frame: every store to $7E:0010 counted */
+snag_snes_set_bus_callbacks(snes, NULL, NULL, NULL);
+```
+
+The access callback is handed each access after its value settled, as a `snag_bus_access` valid for the call:
+
+| Field | Is |
+|---|---|
+| `address` | the 24-bit bus address |
+| `value` | a read's byte as the bus answered it, a write's as the source drove it |
+| `write` | 1 for a write, 0 for a read |
+| `kind` | what the cycle was for, a `snag_cycle_kind`: `SNAG_CYCLE_OPCODE_FETCH`, `_OPERAND_FETCH`, `_DATA_READ`, `_DATA_WRITE`, `_RMW_READ`, `_RMW_WRITE`, `_RMW_MODIFY_WRITE` or `_VECTOR_READ`. A transfer engine's accesses and the work-RAM port's are plain data reads and writes. |
+| `source` | who made it, a `snag_access_source`: `SNAG_SOURCE_CPU`; `SNAG_SOURCE_DMA` or `SNAG_SOURCE_HDMA`, the two transfer engines, which make their accesses while the CPU is held off the bus; or `SNAG_SOURCE_WRAM_PORT`, the work-RAM port reaching work RAM on its own behalf when a program or a transfer moves a byte through `$2180` |
+| `channel` | the channel a transfer engine's access served, 0 to 7; 0 for the CPU's and the port's |
+| `table` | 1 for the HDMA engine reading its table — a line count, a direct table's value, an indirect entry's pointer — rather than a byte an indirect entry points at |
+| `past_table_end` | 1 for a table read past the table's end: the one or two bytes an indirect channel whose count came up `0x00` reads where a pointer would be |
+| `landed_set`, `landed` | for a write to a video data port, `landed_set` is 1 and `landed` says where the byte went, which the address and the value alone cannot: the VRAM word for `$2118` or `$2119` after any address translation, the palette word for `$2122`, the OAM byte for `$2104` within the 544; 0 and 0 on every other access |
+
+The internal callback is handed each CPU cycle that drove an address without a valid access: `internal(user, address, has_kind, kind)`. `has_kind` is 1 when the pins say what the cycle was for — `SNAG_CYCLE_RMW_MODIFY`, a read-modify-write's modify cycle, where the byte changes inside the chip and nothing crosses the bus — and 0 for a plain internal cycle, with `kind` `SNAG_CYCLE_OPCODE_FETCH`.
+
+Either callback may be `NULL`; both `NULL` clear them, which is how the machine starts. Both are called on the calling thread, from inside `snag_snes_run`, `snag_snes_step` and the calls into the guest. With neither set an access costs one test.
+
+## The instruction callback
+
+The instruction callback is told every boundary `snag_snes_step` returns at, and told it from `snag_snes_run` and the calls into the guest alike, so a machine run a budget at a time is told the boundaries a stepped one returns at. A boundary is the end of a CPU instruction; one idle cycle of a halted core; or a cycle a transfer engine held the bus for while the CPU stood between instructions, an HDMA event, told with the program counter where it was. A memory refresh is not one, and its cycles count toward the boundary after it. The C++ observer is [snes-machine.md §The instruction observer](snes-machine.md#the-instruction-observer).
+
+```c
+static void on_instruction(void* user, const uint8_t* before, const uint8_t* after,
+                           uint32_t master_cycles) {
+  (void)before;
+  FILE* trace = user;
+  /* where the CPU stands now: the program bank (byte 14) and the program counter (bytes 0-1) */
+  fprintf(trace, "%02X:%04X +%u\n", after[14], (unsigned)(after[0] | (after[1] << 8)),
+          (unsigned)master_cycles);
+}
+
+snag_snes_set_instruction_callback(snes, on_instruction, stdout);
+```
+
+`before` and `after` are the register file as `SNAG_CPU_STATE_BYTES` bytes in the layout of [The CPU's register file](#the-cpus-register-file), valid for the call. `after` is the file at this boundary; `before` is the file at the boundary before, or as it stood when the callback was set or after the last restore, reset or `snag_snes_set_cpu_state`, so the file the machine holds as the callback is set is the first call's `before`. `master_cycles` is the master cycles from the one to the other, which is what `snag_snes_step` answers for the instruction it runs.
+
+The call comes on the calling thread once the cycle has closed, after any frame or save callback that cycle owed. Inside it `snag_snes_cpu_state` reads `after`. Nothing that moves the machine is called from it — no run, step, restore, reset or `snag_snes_set_cpu_state` — and a call into the guest made from it is refused. A `NULL` callback clears it; with none set, `snag_snes_step` and `snag_snes_run` each pay one test a call, never one a cycle.
+
+## The audio unit's callbacks
+
+Two callbacks tell a host what the audio unit's sound CPU does: every access it makes through its bus, after the value settled, and every instruction boundary it crosses. The C++ observer is [apu-machine.md §The observer](apu-machine.md#the-observer).
+
+```c
+static void on_apu_access(void* user, uint16_t address, uint8_t value, uint8_t write) {
+  uint8_t* last_port0 = user;
+  if (write && address == 0x00F4u) *last_port0 = value;   /* what the sound CPU sends on port 0 */
+}
+
+uint8_t last_port0 = 0;
+snag_snes_set_apu_callbacks(snes, on_apu_access, NULL, &last_port0);
+```
+
+The access callback is handed the 16-bit address, the byte and `write`, 1 for a write: a read carries what the bus answered — a register's value at `0x00F0-0x00FF`, the boot ROM where it is mapped — and a write what the CPU drove. The instruction's own fetches are told like any other read.
+
+The instruction callback is handed the register file at the boundary before and at this one, `SNAG_SPC700_STATE_BYTES` bytes each, valid for the call, and the cycles between: the whole cost of the instruction that ran, however many calls into the machine it spanned. A halted core crosses a boundary every cycle, told with no access between and the same file on both sides. The file's layout, each word little-endian:
+
+| Byte | Field | Is |
+|---|---|---|
+| 0 | `pc` | the program counter (a word) |
+| 2 | `a` | the accumulator |
+| 3 | `x` | X |
+| 4 | `y` | Y |
+| 5 | `sp` | the stack pointer, within page `0x01` |
+| 6 | `psw` | the program status word |
+| 7 | `run` | 0 running, 1 sleeping at `SLEEP`, 2 stopped at `STOP` |
+| 8 | `ir` | the instruction being executed |
+| 9 | `tcu` | the cycle within it, 0 when the next cycle fetches |
+| 10 | `ea` | the effective address being formed (a word) |
+| 12 | `ptr` | a pointer or a second address (a word) |
+| 14 | `tmp` | a byte in flight, an operand or a value (a word) |
+| 16 | `taken` | a branch condition, settled before the cycles it prices, 0 or 1 |
+
+Bytes 8 to 16 are how far into an instruction the CPU is. [spc700-cpu.md §State](spc700-cpu.md#state) describes each field.
+
+The callbacks are called from inside `snag_snes_run`, `snag_snes_step` and the calls into the guest, in the order the sound CPU made its accesses and crossed its boundaries, on the thread the audio unit's cycles run on. That is the calling thread, or, on a machine built with `apu_thread` 1, the machine's audio thread while the calling thread runs on beside it. There a callback must be safe to call on that thread, and the only functions it calls on the handle are `snag_snes_peek_apu` and `snag_snes_peek_apu_register`, which answer the audio unit as it stands. A call into the guest made from either callback is refused on either thread. Either callback may be `NULL`; both `NULL` clear them. Setting them waits for the audio thread, on a machine that runs one.
+
+## How the picture lines were drawn
+
+The machine draws a picture line again only when it changes, and takes it from the frame before otherwise ([snes-machine.md §A line drawn again only when it changes](snes-machine.md#a-line-drawn-again-only-when-it-changes)). `snag_snes_line_reuse` writes how the lines of the last finished frame were drawn:
+
+```c
+snag_line_reuse counts;
+snag_snes_line_reuse(snes, &counts);
+printf("%u lines taken from the frame before, %u drawn\n", counts.reused, counts.drawn);
+```
+
+| Field | Counts the lines |
+|---|---|
+| `reused` | taken from the frame before, nothing drawn |
+| `drawn` | drawn dot by dot; the counts below say why, and the reasons sum to it |
+| `first_drawn` | with nothing to take: the first frame, a restore or a reset since, or a line last drawn by a machine nobody watched |
+| `registers` | where a register the picture reads changed |
+| `scroll_only` | of `registers`, where the ten scroll words alone changed |
+| `sprites` | where the sprites gathered for the line changed |
+| `vram` | where a VRAM page the line reads was written |
+| `cgram` | where a palette group the line reads was written |
+| `mid_line` | where a write the line's dots read landed inside its picture dots, so it was drawn to its end and not kept |
+| `returned` | where the frame before could stand in, but a call returned inside the line, so it was drawn up to the beam there and on to its end |
+| `mismatches` | with `ppu_verify` 1: drawn and found to disagree with what the frame before recorded |
+
+The counts are read between calls or from inside a frame callback. On a machine built with `ppu_thread` 1 the call waits for the picture thread.
+
+## Answering an access
+
+A host arms a watch on a place and is told before each access to it takes effect, and answers what happens: let it happen, prevent it, or put another byte in its place. The C++ face is [snes-machine.md §Answering an access](snes-machine.md#answering-an-access).
+
+```c
+/* Every read of $7E:0DBE answers 9, whatever work RAM holds. */
+static snag_access_action read_nine(void* user, uint32_t address, uint8_t value,
+                                    snag_access_source source, snag_cycle_kind kind, uint8_t cycle,
+                                    uint8_t* instead) {
+  (void)user; (void)address; (void)value; (void)source; (void)kind; (void)cycle;
+  *instead = 9u;
+  return SNAG_ACCESS_INSTEAD;
+}
+
+static snag_access_action let_write(void* user, uint32_t address, uint8_t value,
+                                    snag_access_source source, snag_cycle_kind kind, uint8_t cycle,
+                                    uint8_t* instead) {
+  (void)user; (void)address; (void)value; (void)source; (void)kind; (void)cycle; (void)instead;
+  return SNAG_ACCESS_PROCEED;
+}
+
+snag_snes_set_access_watcher(snes, read_nine, let_write, NULL);
+snag_snes_watch_access(snes, 0x7E0DBEu, 1u, 1u, 0u);   /* reads only */
+```
+
+| Action | A read | A write |
+|---|---|---|
+| `SNAG_ACCESS_PROCEED` | delivers its own byte | stores the value the source drove |
+| `SNAG_ACCESS_VETO` | still delivers its own byte: nothing stops a CPU receiving a byte | stores nothing |
+| `SNAG_ACCESS_INSTEAD` | delivers the byte the callback left in `*instead` | stores that byte |
+
+`*instead` holds the access's own value on entry, and is read only for `SNAG_ACCESS_INSTEAD`. An action other than the three is read as `SNAG_ACCESS_PROCEED`.
+
+The read callback is called before a watched read takes effect, where the machine would answer `value`; the write callback before a watched write of `value`. Both are handed the 24-bit address the access drove, the `source` that made it and the `kind` of cycle, so an opcode fetch and a data read of one address are told apart, and the read half of a read-modify-write from a load. `cycle` is which cycle of the instruction the access is, counted as the chip spends them: 0 is the opcode fetch, and every cycle counts whether or not it reaches the bus, so a 16-bit load's low byte is at one cycle and its high byte at the next, a 16-bit push writes its high byte first, a native 16-bit read-modify-write reads low then high and writes back high then low, and an emulation-mode read-modify-write writes its address twice, the byte it read (`SNAG_CYCLE_RMW_MODIFY_WRITE`) and then the new one (`SNAG_CYCLE_RMW_WRITE`). For a transfer engine, `cycle` is the byte's position in the channel's transfer pattern, and a table read carries 0 for a line count or a pointer's low byte and 1 for its high byte. The work-RAM port's own access carries the cycle of the access to `$2180` that drove it. Width is not told — the chip does not know it at the bus — so a host answering one byte of a two-byte access answers that byte alone.
+
+A register with a read side effect has had it when its read is told: a read of `$4210` has cleared the NMI flag, a read of `$2140-$2143` has taken the port's byte. The answer changes only what the program receives; no answer undoes the effect.
+
+`snag_snes_set_access_watcher(snes, read, write, user)` sets both callbacks, which are set together or cleared together with both `NULL`; one `NULL` and the other not is `SNAG_BAD_ARGUMENT`. The bus callbacks still tell every settled access after the watcher has answered it.
+
+`snag_snes_watch_access(snes, address, bytes, on_read, on_write)` arms `bytes` bytes from `address` for reads where `on_read` is 1 and for writes where `on_write` is 1, and `snag_snes_unwatch_access` with the same arguments disarms them. The two directions are independent, so a host that wants writes does not make the machine pay for reads. Arming a place already armed, or disarming one not armed, does nothing; a flag other than 0 or 1 is `SNAG_BAD_ARGUMENT`. A machine that has never armed a place holds no table at all, and disarming the last place frees it; arming answers `SNAG_OUT_OF_MEMORY` when the table cannot be allocated. With no watcher set, or nothing armed, an access pays one test.
+
+### A watch is on the byte
+
+A watch is on the byte an address reaches, the place [`snag_snes_physical`](#the-byte-an-address-reaches) names, not on the address. The low 8 KB of work RAM answers at `$7E:0000-$1FFF` and at `$0000-$1FFF` of every system bank, every register at its offset in all 128 system banks, and the image and the save repeat across the banks the map gives them, so arming any one of a byte's addresses arms every access to it through any of them, and disarming through another alias disarms it. The callback is told the address the access drove, whichever alias it was. A watch sees every access to the place: the CPU's, either transfer engine's, and the work-RAM port's.
+
+## Standing in for a routine
+
+An instruction watch tells a host that the CPU has reached a watched instruction, before it runs, and can stand a return in its place so the routine there never runs. The C++ face is [snes-machine.md §Standing in for a routine](snes-machine.md#standing-in-for-a-routine).
+
+| `snag_standin` | Stands at the watched instruction |
+|---|---|
+| `SNAG_STANDIN_NONE` | nothing: the instruction runs after the host is told |
+| `SNAG_STANDIN_NEAR` | a return within the bank (`RTS`), for a routine a `JSR` entered |
+| `SNAG_STANDIN_LONG` | a return across banks (`RTL`), for one a `JSL` entered |
+
+A return answers the fetch that begins the instruction with the return's opcode in place of the byte the cartridge holds, so the one instruction that runs is the return: the routine's body never runs, the caller resumes as it would after the routine returned, and the return spends exactly what a real one spends. The cartridge is never written: `snag_snes_peek` and a data read of the byte answer the cartridge, and disarming has nothing to put back.
+
+```c
+/* The routine at $00:8100 replaced by the host: A becomes 1 and the routine returns at once. */
+static void on_reached(void* user, uint32_t address) {
+  snag_snes* snes = user;
+  uint8_t file[SNAG_CPU_STATE_BYTES];
+  (void)address;
+  snag_snes_cpu_state(snes, file, sizeof file);   /* live at the instruction */
+  file[4] = 1u;                                   /* A */
+  snag_snes_set_cpu_state(snes, file, sizeof file);
+}
+
+snag_snes_set_instruction_watcher(snes, on_reached, snes);
+snag_snes_watch_instruction(snes, 0x008100u, SNAG_STANDIN_NEAR);
+```
+
+The callback is told once for each instruction the CPU begins at a watched address — a block move begins each byte it moves as an instruction of its own — at a boundary the CPU takes as one: not while a transfer engine holds the bus, not while the core is halted, and not at a boundary a hardware interrupt takes, where the interrupted instruction is told when the handler returns to it. A watch is on the byte the address reaches, as an access watch is, so a routine is heard entered through any alias, and the callback is told the 24-bit address the fetch drives.
+
+The machine's clock has not moved for the call. Inside it `snag_snes_cpu_state` reads the register file live at the instruction, `snag_snes_set_cpu_state` loads the file the instruction, or the return standing in for it, runs under, and the two calls into the guest run.
+
+`snag_snes_watch_instruction(snes, address, standin)` arms the place, or replaces what stands at an armed one; a stand-in past the last is `SNAG_BAD_ARGUMENT`, and `SNAG_OUT_OF_MEMORY` answers a table that cannot be allocated. `snag_snes_unwatch_instruction(snes, address)` disarms it, and disarming a place not armed does nothing. A stand-in stands whether or not a callback is set. A `NULL` callback clears the watcher; with none set, or nothing armed, a cycle pays one test.
+
+## Calling into the guest
+
+A host runs one of the guest's routines and is answered 1 when it returned, 0 when the guard tripped or the call was refused. The routine is the machine running: its cycles are real and priced by region, the beam moves, the audio unit is paced, a transfer the routine arms runs and a hardware interrupt due is taken. The cycles are spent from the budget the host runs, so the next `snag_snes_run` runs that much less, and the audio unit stands at the console's time when the call returns. The C++ face is [snes-machine.md §Calling into the guest](snes-machine.md#calling-into-the-guest).
+
+```c
+/* The routine at $00:8100, which ends with RTS, run in the guest's own context. */
+if (snag_snes_call_in_context(snes, 0x008100u, SNAG_STANDIN_NEAR, 10000u) != 1) {
+  fprintf(stderr, "the routine did not return within 10000 instructions\n");
+}
+```
+
+| Form | Runs the routine | Afterwards |
+|---|---|---|
+| `snag_snes_call_in_context(snes, entry, returns, guard)` | in the guest's own context: the registers and the stack pointer as they stand, the landing pushed where the guest's own call would push it | the whole register file is put back, so the interrupted program carries on unaware; what the routine changed in memory stands |
+| `snag_snes_call_on_stack(snes, entry, stack_top, returns, guard)` | in a frame of the host's own: the register file the host loaded with `snag_snes_set_cpu_state`, the stack pointer starting at `stack_top` | nothing is put back: `snag_snes_cpu_state` reads the file the routine left, or the one where it was abandoned |
+
+A host that wants the registers a routine leaves under `snag_snes_call_in_context` reads them live inside an instruction watch on the routine's return (`SNAG_STANDIN_NONE`), before the file goes back.
+
+`returns` names the return the routine ends with: `SNAG_STANDIN_NEAR` pushes two bytes for a routine an `RTS` leaves, `SNAG_STANDIN_LONG` three for one an `RTL` leaves. The landing is the program counter as it stands, in the entry's bank for a near return and the current bank for a long one, and nothing there runs. The call ends at the first instruction boundary where the stack pointer is back at its value before the push and the program counter is at the landing — both, so a routine that branches through the landing without returning does not end it, and an interrupt taken inside the routine returns into it. The landing's bytes are pushed as `snag_snes_poke` writes, spending no cycle.
+
+`guard` bounds a routine that never returns, in instructions the routine may run, its return counted and an idle cycle of a halted core counting as one. On overrun the routine is abandoned at its boundary and the call answers 0; a guard of 0 runs nothing. A machine a `snag_snes_run` stopped inside an instruction, a refresh, a transfer or an interrupt sequence is first run to the next instruction boundary, as `snag_snes_step` runs it; those cycles are the guest's own, and `snag_snes_call_in_context` puts back the file at that boundary.
+
+The call is refused, answering 0 with nothing done, for `returns` `SNAG_STANDIN_NONE` or past the last, for an entry its own bank does not map (`snag_snes_addressable(snes, entry, 1)` is 0), for `NULL`, and for a call made from inside a bus callback, an access-watcher callback, an audio callback or the instruction callback. From inside an instruction-watcher callback, a frame callback or a save callback it runs, and a frame the routine finishes is told inside the call. A call is refused after the finishing cycles, with them spent and nothing pushed, when the stack the landing would land on is not memory `snag_snes_poke` reaches.
 
 ## The cartridge header, the board and the copier header
 
@@ -602,15 +831,19 @@ The program sees one picture a frame and about 532 stereo frames of audio a fram
 - **No picture is drawn with no frame callback set**, and the state is the same either way, so a callback set part-way through a run sees the next frame the machine finishes.
 - **The three video memories are read in place.** The pointers `snag_snes_vram`, `snag_snes_cgram` and `snag_snes_oam` answer are the machine's own storage, valid for the handle's life, and their bytes move as the machine runs and are replaced by a restore: copy what you keep.
 - **A poke to the image is not in the state's bytes**, which never carry the image, and a poke to the save is not reported to the save callback.
-- **A handle is driven from one thread at a time.** The machine's own threads, where `apu_thread` or `ppu_thread` turns them on, are inside the calls; the callbacks arrive on the thread that made the call.
+- **A handle is driven from one thread at a time.** The machine's own threads, where `apu_thread` or `ppu_thread` turns them on, are inside the calls; every callback arrives on the thread that made the call, except the audio unit's two on a machine built with `apu_thread` 1.
+- **An audio callback on the audio thread calls only the two audio peeks on the handle**, `snag_snes_peek_apu` and `snag_snes_peek_apu_register`, and must itself be safe to run on that thread.
+- **A stand-in or a `returns` past the last is refused, not reported**: `snag_snes_watch_instruction` answers `SNAG_BAD_ARGUMENT`, and the two calls into the guest answer 0 with nothing done.
+- **`*instead` holds the access's own byte on entry**, so a callback that answers `SNAG_ACCESS_INSTEAD` without writing it puts the same byte back.
+- **A call into the guest from inside a callback made during a cycle is refused** — the bus callbacks, the access watcher, the audio callbacks and the instruction callback — and runs from inside an instruction-watcher, frame or save callback.
 
 ## What the C surface does not cover
 
 The C API covers the console as this page describes it. The rest of the console's surface is the C++ API's, on the pages that carry it:
 
-- the bus, instruction, timeline and audio observers, the access and instruction watchers, the line-reuse counts, and calling a routine the cartridge holds ([snes-machine.md](snes-machine.md), [apu-machine.md §The observer](apu-machine.md#the-observer));
-- the GPU device ([gpu-ppu.md](gpu-ppu.md));
-- the audio unit alone ([apu-machine.md](apu-machine.md)) and the S-DSP alone ([dsp.md](dsp.md)).
+- the timeline observer and the GPU device ([snes-machine.md §The timeline observer](snes-machine.md#the-timeline-observer), [gpu-ppu.md](gpu-ppu.md));
+- the audio unit alone ([apu-machine.md](apu-machine.md));
+- the S-DSP alone ([dsp.md](dsp.md)).
 
 ## See also
 
@@ -619,3 +852,5 @@ The C API covers the console as this page describes it. The rest of the console'
 - [ppu.md §The picture](ppu.md#the-picture) — the picture a frame callback is handed
 - [snes-cartridge.md](snes-cartridge.md) — the maps, the header, the boards and the copier headers
 - [65816-cpu.md §State](65816-cpu.md#state) — the fields of the 65816's register file
+- [apu-machine.md](apu-machine.md) — the audio unit, its observer and its register overlay
+- [spc700-cpu.md §State](spc700-cpu.md#state) — the fields of the sound CPU's register file

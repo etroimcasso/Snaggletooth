@@ -108,7 +108,7 @@ endif()
 if(SNAGGLETOOTH_C_API)
   enable_language(C)
   add_library(snaggletooth_c SHARED ${SNAGGLETOOTH_CORE_SOURCES} src/c_api/console.cpp
-    src/c_api/memory.cpp src/c_api/cartridge.cpp)
+    src/c_api/memory.cpp src/c_api/cartridge.cpp src/c_api/observers.cpp src/c_api/watchers.cpp)
   add_library(snaggletooth::snaggletooth_c ALIAS snaggletooth_c)
   target_compile_features(snaggletooth_c PRIVATE cxx_std_20)
   set_target_properties(snaggletooth_c PROPERTIES
@@ -989,7 +989,7 @@ if(SNAGGLETOOTH_BUILD_TESTS)
   # are built in, where every platform's loader finds it.
   if(SNAGGLETOOTH_C_API)
     add_executable(snaggletooth_c_tests tests/c_api/console_test.cpp tests/c_api/host_face_test.cpp
-      tests/c_api/cartridge_test.cpp)
+      tests/c_api/cartridge_test.cpp tests/c_api/observers_test.cpp tests/c_api/watchers_test.cpp)
     target_link_libraries(snaggletooth_c_tests PRIVATE
       snaggletooth_c snaggletooth::snaggletooth GTest::gtest_main)
     if(MSVC)
