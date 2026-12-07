@@ -133,8 +133,16 @@ if(SNAGGLETOOTH_C_API)
   target_link_libraries(snaggletooth_c PRIVATE Threads::Threads)
   if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
     # The runtime's own symbols stay inside the library, so the snag_ functions are its only
-    # exports there too.
-    target_link_options(snaggletooth_c PRIVATE -static-libstdc++ -static-libgcc -Wl,--exclude-libs,ALL)
+    # exports there too: Apple's linker is given the snag_ names to export, GNU ld told to export
+    # nothing from the archives it links. On macOS GCC's driver adds four helpers of its runtime
+    # to the exports of every library it links: __emutls_get_address, __emutls_register_common,
+    # __gcc_nested_func_ptr_created and __gcc_nested_func_ptr_deleted.
+    target_link_options(snaggletooth_c PRIVATE -static-libstdc++ -static-libgcc)
+    if(APPLE)
+      target_link_options(snaggletooth_c PRIVATE "-Wl,-exported_symbol,_snag_*")
+    else()
+      target_link_options(snaggletooth_c PRIVATE -Wl,--exclude-libs,ALL)
+    endif()
   endif()
   # Outside a debug build the library drops the code nothing reaches from the snag_ functions and
   # carries no local symbols. MSVC's release link already drops unreferenced code and keeps its

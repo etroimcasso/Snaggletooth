@@ -639,12 +639,12 @@ struct Recorder final : BusObserver, ir::CarrySink {
       stage(extentStart(open->range), open->range.bytes, open->writers);
       // What the extent held, in address order: a range read downward was
       // read from its highest byte first.
-      std::vector<std::uint8_t> values = open->values;
-      std::vector<ContentOrigin> byteOrigins = open->byteOrigins;
-      if (open->range.step == MovedStep::Decrement) {
-        std::reverse(values.begin(), values.end());
-        std::reverse(byteOrigins.begin(), byteOrigins.end());
-      }
+      const bool downward = open->range.step == MovedStep::Decrement;
+      std::vector<std::uint8_t> values =
+          downward ? std::vector<std::uint8_t>(open->values.rbegin(), open->values.rend()) : open->values;
+      const std::vector<ContentOrigin> byteOrigins =
+          downward ? std::vector<ContentOrigin>(open->byteOrigins.rbegin(), open->byteOrigins.rend())
+                   : open->byteOrigins;
       if (open->range.registerClass) {
         carryOut({extentStart(open->range), open->range.bytes},
                 CarriedContent{.bytes = std::move(values),

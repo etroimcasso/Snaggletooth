@@ -10,6 +10,7 @@
 // work RAM; the auto-read is observed on the machine state after a run of exact
 // length.
 
+#include <array>
 #include <cctype>
 #include <cstddef>
 #include <cstdint>
@@ -395,24 +396,21 @@ TEST(SnesController, TheAutoReadClocksTheSameRegisterTheSerialPortReads) {
 // the serial port once while the read is in progress, waits for the busy bit to
 // clear, and stores $4218/$4219.
 std::vector<std::uint8_t> readDuringAutoRead(bool readInside) {
-  std::vector<std::uint8_t> p = {
-      0xA9u, 0x01u, 0x8Du, 0x00u, 0x42u,  // $8000 LDA #$01 / STA $4200   auto-read on
-      0xADu, 0x12u, 0x42u,                // $8005 LDA $4212
-      0x29u, 0x01u,                       // $8008 AND #$01
-      0xF0u, 0xF9u};                      // $800A BEQ $8005              until busy
-  if (readInside) {
-    p.insert(p.end(), {0xADu, 0x16u, 0x40u});  // $800C LDA $4016          one clock, inside the window
-  } else {
-    p.insert(p.end(), {0xEAu, 0xEAu, 0xEAu});  // $800C NOP NOP NOP
-  }
-  p.insert(p.end(), {0x8Du, 0x10u, 0x00u,      // $800F STA $0010
-                     0xADu, 0x12u, 0x42u,      // $8012 LDA $4212
-                     0x29u, 0x01u,             // $8015 AND #$01
-                     0xD0u, 0xF9u,             // $8017 BNE $8012          until done
-                     0xADu, 0x18u, 0x42u, 0x8Du, 0x11u, 0x00u,  // LDA $4218 / STA $0011
-                     0xADu, 0x19u, 0x42u, 0x8Du, 0x12u, 0x00u,  // LDA $4219 / STA $0012
-                     0xDBu});
-  return p;
+  using Three = std::array<std::uint8_t, 3>;
+  const Three at800C = readInside ? Three{0xADu, 0x16u, 0x40u}   // LDA $4016  one clock, inside the window
+                                  : Three{0xEAu, 0xEAu, 0xEAu};  // NOP NOP NOP
+  return {0xA9u, 0x01u, 0x8Du, 0x00u, 0x42u,  // $8000 LDA #$01 / STA $4200   auto-read on
+          0xADu, 0x12u, 0x42u,                // $8005 LDA $4212
+          0x29u, 0x01u,                       // $8008 AND #$01
+          0xF0u, 0xF9u,                       // $800A BEQ $8005              until busy
+          at800C[0], at800C[1], at800C[2],    // $800C
+          0x8Du, 0x10u, 0x00u,                // $800F STA $0010
+          0xADu, 0x12u, 0x42u,                // $8012 LDA $4212
+          0x29u, 0x01u,                       // $8015 AND #$01
+          0xD0u, 0xF9u,                       // $8017 BNE $8012          until done
+          0xADu, 0x18u, 0x42u, 0x8Du, 0x11u, 0x00u,  // LDA $4218 / STA $0011
+          0xADu, 0x19u, 0x42u, 0x8Du, 0x12u, 0x00u,  // LDA $4219 / STA $0012
+          0xDBu};
 }
 
 TEST(SnesController, ASerialReadInsideTheWindowTakesAClockFromTheAutoRead) {
