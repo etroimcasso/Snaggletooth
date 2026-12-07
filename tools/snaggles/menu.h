@@ -1,0 +1,140 @@
+#pragma once
+
+// Snaggles's menus as data: what each menu holds, in order, with each item's
+// title, chord, command, and whether it is enabled and checked, for the state the
+// application is in. Each platform's menu bar is drawn from this — AppKit's on the
+// Mac, a Win32 menu on Windows, a menu bar drawn with Dear ImGui on Linux — and is
+// asked for it again whenever the state changes:
+//
+//   snaggles::MenuState state;
+//   state.hasGame = true;
+//   state.running = true;
+//   state.pauseChord = snaggles::MenuChord{.modifiers = player::kModifierCmd, .key = "P"};
+//   const std::vector<snaggles::Menu> bar = snaggles::menuBar(state, snaggles::Platform::Mac);
+//
+// The Mac's bar is the application menu (About Snaggles, Settings…, Services, Hide
+// Snaggles, Hide Others, Show All, Quit Snaggles), File, Emulation, View and
+// Window. Windows and Linux have File, Emulation, View and Window, Settings… and
+// Exit (Quit on Linux) at the end of File, and on Windows `&` marks each item's
+// mnemonic. Nothing here opens a window or reads a key.
+
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "player/display.h"
+#include "snaggles/settings.h"
+
+namespace snaggletooth::snaggles {
+
+enum class Platform : std::uint8_t { Mac, Windows, Linux };
+
+// The platform this was compiled for.
+[[nodiscard]] constexpr Platform thisPlatform() noexcept {
+#if defined(__APPLE__)
+  return Platform::Mac;
+#elif defined(_WIN32)
+  return Platform::Windows;
+#else
+  return Platform::Linux;
+#endif
+}
+
+// What choosing an item does. The Mac's standard items, from Services to Bring
+// All to Front, are performed by AppKit itself.
+enum class Command : std::uint8_t {
+  None,
+  About,
+  Settings,
+  OpenGame,
+  NewDisassembly,
+  OpenDisassembly,
+  ToggleStats,
+  OpenRecent,  // `MenuItem::value` is the entry's place in the recent list
+  ClearRecent,
+  CloseWindow,  // the Mac
+  CloseGame,    // Windows and Linux
+  Quit,
+  Resume,
+  Pause,
+  Stop,
+  Reset,
+  Speed,       // `MenuItem::value` is the percent, or 0 for Unlimited
+  WindowSize,  // `MenuItem::value` is the multiple, 1 to 6
+  Services,
+  Hide,
+  HideOthers,
+  ShowAll,
+  Minimize,
+  Zoom,
+  BringAllToFront,
+};
+
+// A chord as a menu carries it: the modifiers as `player::KeyModifier` bits, and
+// the key as SDL names it — `P`, `,`, `F5`.
+struct MenuChord {
+  std::uint8_t modifiers = 0;
+  std::string key;
+  friend bool operator==(const MenuChord&, const MenuChord&) = default;
+};
+
+// A chord as the platform's menus show it: `⌘P` and `⌥⌘H` on the Mac, the
+// modifiers in the order Control, Option, Shift, Command; `Ctrl+P` elsewhere, in
+// the order Ctrl, Alt, Shift, then Win on Windows and Super on Linux.
+[[nodiscard]] std::string chordLabel(const MenuChord& chord, Platform platform);
+
+// Whether the platform's menu carries `chord` as a key equivalent and acts on it
+// itself: on the Mac, where its key is a single printable character; never on
+// Windows or Linux, where the keys stay with the game's window.
+[[nodiscard]] bool menuCarries(const MenuChord& chord, Platform platform);
+
+struct MenuItem {
+  std::string title;   // empty for a separator
+  std::string chord;   // the chord as the platform shows it beside the title; empty for none
+  std::optional<MenuChord> keys;  // the chord itself, where the item has one
+  Command command = Command::None;
+  int value = 0;
+  bool enabled = true;
+  bool checked = false;
+  bool separator = false;
+  std::vector<MenuItem> submenu;  // a submenu's items; an item with one opens it
+};
+
+struct Menu {
+  std::string title;
+  std::vector<MenuItem> items;
+};
+
+// What the menus are drawn from.
+struct MenuState {
+  bool hasGame = false;
+  bool running = false;    // the game runs: Pause answers
+  bool resumable = false;  // the game is stopped and Resume answers (`player::SessionStatus`)
+  bool closing = false;    // the game is ending: Stop and Reset are dimmed
+  bool disassembling = false;
+  bool statsShown = false;  // the disassembly's stats window shows
+  // A window of Snaggles's own, the Settings window, has the keyboard: on the Mac,
+  // Close Window closes it, game or no game.
+  bool ownWindowFocused = false;
+  player::Speed speed;
+  unsigned scale = 3;
+  std::vector<std::string> recent;  // the recent list's titles, newest first (`recentTitles`)
+  std::optional<MenuChord> pauseChord;  // the mapping's first pause chord, which Resume and Pause carry
+  std::optional<MenuChord> resetChord;  // and its first reset chord, which Reset carries
+  friend bool operator==(const MenuState&, const MenuState&) = default;
+};
+
+// The percents the Speed menu offers, before Unlimited.
+inline constexpr unsigned kSpeedPercents[] = {50u, 75u, 100u, 150u, 200u, 300u};
+// The most the window is, in multiples of the picture.
+inline constexpr unsigned kMostScale = 6u;
+
+[[nodiscard]] std::vector<Menu> menuBar(const MenuState& state, Platform platform);
+
+// The recent list's titles: a game's image file name; a disassembly's folder name
+// followed by ` — Disassembly`; and where two entries would read the same, each
+// followed by ` — ` and the name of the folder it is in.
+[[nodiscard]] std::vector<std::string> recentTitles(const std::vector<Recent>& recent);
+
+}  // namespace snaggletooth::snaggles

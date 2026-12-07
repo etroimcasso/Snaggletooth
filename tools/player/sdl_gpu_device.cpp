@@ -98,19 +98,29 @@ bool SdlGpuDevice::claim(SDL_Window* window, bool waitForRefresh, std::string& e
     return false;
   }
   window_ = window;
-  presentMode_ = SDL_GPU_PRESENTMODE_VSYNC;
-  if (!waitForRefresh) {
-    if (SDL_WindowSupportsGPUPresentMode(device_, window, SDL_GPU_PRESENTMODE_IMMEDIATE)) {
-      presentMode_ = SDL_GPU_PRESENTMODE_IMMEDIATE;
-    } else if (SDL_WindowSupportsGPUPresentMode(device_, window, SDL_GPU_PRESENTMODE_MAILBOX)) {
-      presentMode_ = SDL_GPU_PRESENTMODE_MAILBOX;
-    }
-  }
-  if (!SDL_SetGPUSwapchainParameters(device_, window, SDL_GPU_SWAPCHAINCOMPOSITION_SDR, presentMode_)) {
+  if (!presentWith(waitForRefresh)) {
     error = SDL_GetError();
     return false;
   }
   return true;
+}
+
+bool SdlGpuDevice::setWaitForRefresh(bool waitForRefresh) {
+  if (window_ == nullptr) return false;
+  SDL_WaitForGPUIdle(device_);
+  return presentWith(waitForRefresh);
+}
+
+bool SdlGpuDevice::presentWith(bool waitForRefresh) {
+  presentMode_ = SDL_GPU_PRESENTMODE_VSYNC;
+  if (!waitForRefresh) {
+    if (SDL_WindowSupportsGPUPresentMode(device_, window_, SDL_GPU_PRESENTMODE_IMMEDIATE)) {
+      presentMode_ = SDL_GPU_PRESENTMODE_IMMEDIATE;
+    } else if (SDL_WindowSupportsGPUPresentMode(device_, window_, SDL_GPU_PRESENTMODE_MAILBOX)) {
+      presentMode_ = SDL_GPU_PRESENTMODE_MAILBOX;
+    }
+  }
+  return SDL_SetGPUSwapchainParameters(device_, window_, SDL_GPU_SWAPCHAINCOMPOSITION_SDR, presentMode_);
 }
 
 void SdlGpuDevice::releaseWindow() {

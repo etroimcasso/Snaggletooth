@@ -73,10 +73,41 @@ struct SessionHooks {
   // focus (`SDL_GetKeyboardFocus`). Off, the keyboard drives them whichever of
   // the application's windows has it.
   bool keyboardNeedsFocus = false;
-  // The session acts on no reset or pause chord of the mapping's `[hotkeys]`;
-  // the host's menu does.
-  bool menuTakesHotkeys = false;
+  // Asked of a reset or pause chord of the mapping's `[hotkeys]` as it is
+  // pressed: true where the host's menu carries the chord and acts on it, and the
+  // session then acts on it not at all. Empty, the session acts on every chord.
+  std::function<bool(const Chord&)> menuTakes;
+  // The pause chord pauses a game that disassembles nothing as `pause` does.
+  // Off, such a game goes on and says once that it does.
+  bool pauseAnyGame = false;
+  // Every gamepad already connected when the game opens is taken then, each on the
+  // lowest port free. A host that started SDL's gamepad subsystem before the
+  // session existed has had their arrival announced to it instead; off, the
+  // session takes each pad as its arrival reaches the session.
+  bool takeConnectedPads = false;
 };
+
+// Where a session's game stands, for a host's menu.
+struct SessionStatus {
+  bool disassembling = false;  // the game is disassembled as it is played (`--disasm`)
+  bool running = false;        // the machine runs: nothing has stopped it and the close has not begun
+  // The game is stopped and Resume answers: a pause by hand; a stop of the
+  // disassembly's that its panel offers to resume (`PanelModel::canResume`); the
+  // disassembly's opening, which Resume plays on through.
+  bool resumable = false;
+  bool closing = false;  // `close` is running
+};
+
+// The mapping's reset and pause chords as a run would take them: `configPath`,
+// else the user files' own mapping, else the built-in one, each filled from the
+// built-in one as a run fills it, with every key resolved through SDL's names.
+// Nothing, with `error` set, where the mapping does not read. Needs no SDL
+// subsystem.
+[[nodiscard]] std::optional<HotkeyMap> hotkeysFor(const std::string& configPath, std::string& error);
+
+// A chord as the person presses it: its modifiers and its key as the keyboard
+// names them, `Cmd+P` on a Mac and `Ctrl+P` elsewhere.
+[[nodiscard]] std::string chordText(const Chord& chord);
 
 // Where the platform keeps a person's files: SNAGGLETOOTH_USER_FILES where it is
 // set and not empty, and SDL_GetPrefPath's answer otherwise. Nothing, with
@@ -132,6 +163,37 @@ class GameSession {
   // disassembly closes is answered.
   void setCloseRequests(CloseRequests* requests) noexcept { requests_ = requests; }
 
+  // ---- a host's controls, each made between `open` and the end of `close` ----
+  //
+  // A call from inside the `event` hook is taken between two runs of the machine,
+  // as a chord is.
+
+  // Stops a running game, as the pause chord does under `--disasm`; a game that
+  // disassembles nothing stops between two runs of the machine, the last picture
+  // shown, the title reading `<game> — Paused`, until `resume`. No cycle runs
+  // while it is stopped, and the pacing is moved past the stop when it ends.
+  void pause();
+  // Resumes a game `pause` stopped, or asks the disassembly to resume a stop of
+  // its own, which it grants as its panel's Resume is granted; through the
+  // disassembly's opening the game plays on.
+  void resume();
+  [[nodiscard]] bool paused() const;
+  // The console's reset button, as its chord presses it: a run read from a
+  // script or written to one leaves it alone and says so the first time.
+  void reset();
+  // The run's speed from the next frame on: its deadlines count from that
+  // frame and that moment (`Speed`). 100 percent paces the run as it opened,
+  // held to the panel where the panel allows it.
+  void setSpeed(Speed speed);
+  [[nodiscard]] Speed speed() const noexcept { return speed_; }
+  // The sound stopped at once, its device closed, or opened again.
+  void setMute(bool mute);
+  // The window at `scale` times the frame's own shape, at once; 0 reads as 1.
+  void setScale(unsigned scale);
+  [[nodiscard]] SessionStatus status() const;
+  // The resolved reset and pause chords of the run's mapping; empty before `build`.
+  [[nodiscard]] HotkeyMap hotkeys() const;
+
  private:
   // A run's closing lines and its status lines go to standard error under the
   // run's `--quiet`, a failure's whatever it says.
@@ -167,6 +229,12 @@ class GameSession {
   std::uint64_t beforeResets_ = 0;  // the master cycles run before the last reset
   bool closeRequested_ = false;     // a request to close from outside the window was taken
   bool pauseRefused_ = false;       // a run that disassembles nothing has said what the pause chord does
+  bool pausedByHand_ = false;       // a game that disassembles nothing is stopped by `pause`
+  bool toggleAsked_ = false;        // `pause` or `resume` asked the disassembly to stop or resume
+  bool closing_ = false;            // `close` has begun
+  Speed speed_;                     // the speed asked for
+  int soundRate_ = 0;               // the rate the sound arrives at, which the device was opened at
+  float soundRatio_ = 1.0f;         // and the rate it is played at over that
 };
 
 }  // namespace snaggletooth::player

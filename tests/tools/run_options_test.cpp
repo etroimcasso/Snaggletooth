@@ -216,6 +216,25 @@ TEST(PlayerOptions, AnOptionalImageMayBeLeftOut) {
   EXPECT_EQ(run({"game.sfc"}, ImagePolicy::Optional).options.image, "game.sfc");
 }
 
+TEST(PlayerOptions, AnOptionalImagesOptionListSaysSo) {
+  const Parsed parsed = parseCommandLine(std::vector<std::string>{"--scale"}, "snaggles", ImagePolicy::Optional);
+  ASSERT_TRUE(std::holds_alternative<Refusal>(parsed));
+  const Refusal& refusal = std::get<Refusal>(parsed);
+  const std::string head =
+      "usage: snaggles [<image> | <disassembly folder>] [options]\n"
+      "\n"
+      "Opens the game, or the disassembly in the folder, as it starts; with neither, it\n"
+      "opens with no game.\n"
+      "\n"
+      "  --out <directory> ";
+  EXPECT_EQ(refusal.text.substr(0, head.size()), head);
+  // The options after the head are snes_player's, and what was wrong comes last.
+  const std::string options = kUsage.substr(kUsage.find("\n\n") + 2u);
+  EXPECT_NE(refusal.text.find(options), std::string::npos);
+  EXPECT_EQ(refusal.text.substr(refusal.text.size() - 32u), "snaggles: --scale needs a value\n");
+  EXPECT_EQ(refusal.code, 2);
+}
+
 TEST(PlayerOptions, EachMalformedOptionIsRefusedWithWhatWasWrong) {
   const std::vector<std::pair<std::vector<std::string>, std::string>> cases{
       {{"game.sfc", "--out"}, "--out needs a value"},

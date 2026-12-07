@@ -13,13 +13,22 @@ namespace snaggletooth::player {
 namespace {
 
 // The option list, then what was wrong with the command line, last, where it is
-// read.
-[[nodiscard]] Refusal usage(std::string_view program, const std::string& why) {
+// read. Where the image is optional the first lines say so, and that a
+// disassembly's folder opens the disassembly.
+[[nodiscard]] Refusal usage(std::string_view program, ImagePolicy images, const std::string& why) {
   std::string text;
   text += "usage: ";
   text += program;
+  if (images == ImagePolicy::Required) {
+    text += " <image> [options]\n";
+  } else {
+    text +=
+        " [<image> | <disassembly folder>] [options]\n"
+        "\n"
+        "Opens the game, or the disassembly in the folder, as it starts; with neither, it\n"
+        "opens with no game.\n";
+  }
   text +=
-      " <image> [options]\n"
       "\n"
       "  --out <directory>           record the run there, named after the game: a video of\n"
       "                              every frame, the sound, a timing table, and a script\n"
@@ -103,7 +112,7 @@ std::variant<CommandLine, Request, Refusal> parseCommandLine(std::span<const std
       if (at + 1u >= arguments.size()) return std::nullopt;
       return arguments[++at];
     };
-    const auto noValue = [&](const std::string& name) { return usage(program, name + " needs a value"); };
+    const auto noValue = [&](const std::string& name) { return usage(program, images, name + " needs a value"); };
 
     if (arg == "--default-config") {
       return Request::PrintDefaultConfig;
@@ -138,7 +147,7 @@ std::variant<CommandLine, Request, Refusal> parseCommandLine(std::span<const std
       if (!value) return noValue(arg);
       options.regionName = *value;
       if (options.regionName != "ntsc" && options.regionName != "pal") {
-        return usage(program, "--region is ntsc or pal, not `" + options.regionName + "`");
+        return usage(program, images, "--region is ntsc or pal, not `" + options.regionName + "`");
       }
       give(Given::Region);
     } else if (arg == "--vsync") {
@@ -151,7 +160,7 @@ std::variant<CommandLine, Request, Refusal> parseCommandLine(std::span<const std
       } else if (*choice == "auto") {
         options.vsync = Vsync::Auto;
       } else {
-        return usage(program, "--vsync is on, off or auto, not `" + *choice + "`");
+        return usage(program, images, "--vsync is on, off or auto, not `" + *choice + "`");
       }
       give(Given::Vsync);
     } else if (arg == "--seconds") {
@@ -160,7 +169,7 @@ std::variant<CommandLine, Request, Refusal> parseCommandLine(std::span<const std
       try {
         options.seconds = std::stoull(*value);
       } catch (const std::exception&) {
-        return usage(program, "--seconds needs a number");
+        return usage(program, images, "--seconds needs a number");
       }
       give(Given::Seconds);
     } else if (arg == "--scale") {
@@ -169,7 +178,7 @@ std::variant<CommandLine, Request, Refusal> parseCommandLine(std::span<const std
       try {
         options.scale = static_cast<unsigned>(std::stoul(*value));
       } catch (const std::exception&) {
-        return usage(program, "--scale needs a number");
+        return usage(program, images, "--scale needs a number");
       }
       give(Given::Scale);
     } else if (arg == "--unthrottled") {
@@ -195,7 +204,7 @@ std::variant<CommandLine, Request, Refusal> parseCommandLine(std::span<const std
       const std::optional<std::string> value = next();
       if (!value) return noValue(arg);
       const std::optional<Interlace> mode = parseInterlace(*value);
-      if (!mode) return usage(program, "--interlace is weave, bob or off");
+      if (!mode) return usage(program, images, "--interlace is weave, bob or off");
       options.interlace = *mode;
       give(Given::Interlace);
     } else if (arg == "--mute") {
@@ -210,7 +219,7 @@ std::variant<CommandLine, Request, Refusal> parseCommandLine(std::span<const std
       const std::optional<std::string> value = next();
       if (!value) return noValue(arg);
       const std::optional<std::uint64_t> size = parseGigabytes(*value);
-      if (!size) return usage(program, arg + " needs a size in GB, such as 1 or 0.5");
+      if (!size) return usage(program, images, arg + " needs a size in GB, such as 1 or 0.5");
       LiveOptions& live = options.liveOptions;
       (memory ? live.memoryBytes : snapshots ? live.snapshotBytes : live.diskBytes) = *size;
       give(memory ? Given::DisasmBufferMemory : snapshots ? Given::DisasmSnapshotDisk : Given::DisasmBufferDisk);
@@ -222,7 +231,7 @@ std::variant<CommandLine, Request, Refusal> parseCommandLine(std::span<const std
       if (!text) return noValue(arg);
       unsigned threads = 0;
       if (!text->empty() && text->size() <= 4u && allDigits(*text)) threads = static_cast<unsigned>(std::stoul(*text));
-      if (threads == 0u) return usage(program, "--disasm-threads needs a number, 1 or more");
+      if (threads == 0u) return usage(program, images, "--disasm-threads needs a number, 1 or more");
       options.liveOptions.threads = threads;
       give(Given::DisasmThreads);
       needs(arg, "threads");
@@ -231,22 +240,22 @@ std::variant<CommandLine, Request, Refusal> parseCommandLine(std::span<const std
       if (!text) return noValue(arg);
       unsigned percent = 101;
       if (!text->empty() && text->size() <= 3u && allDigits(*text)) percent = static_cast<unsigned>(std::stoul(*text));
-      if (percent > 100u) return usage(program, "--disasm-resume-at is a percent from 0 to 100");
+      if (percent > 100u) return usage(program, images, "--disasm-resume-at is a percent from 0 to 100");
       options.liveOptions.pause.resumePercent = percent;
       give(Given::DisasmResumeAt);
       needs(arg, "resume level");
     } else if (options.image.empty()) {
       options.image = arg;
     } else if (!arg.empty() && arg.front() == '-') {
-      return usage(program, "`" + arg + "` is not an option");
+      return usage(program, images, "`" + arg + "` is not an option");
     } else {
-      return usage(program,
+      return usage(program, images,
                    "`" + arg + "` is a second image after `" + options.image + "`; give one, and put a path with spaces in quotes");
     }
   }
 
   if (options.image.empty() && images == ImagePolicy::Required) {
-    return usage(program, "no image: give the cartridge to play");
+    return usage(program, images, "no image: give the cartridge to play");
   }
   if (options.scale == 0u) options.scale = 1u;
   if (!needsDisasm.empty() && options.disasmDir.empty()) {

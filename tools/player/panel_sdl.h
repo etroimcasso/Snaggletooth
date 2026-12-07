@@ -23,7 +23,9 @@
 //
 // Dear ImGui's settings file is off; the context takes the panel's style
 // (`stylePanel`) and the platform's UI font (`usePlatformFont`), scaled by the
-// window's pixel density (`SDL_GetWindowPixelDensity`) and by `scaleText`.
+// window's pixel density (`SDL_GetWindowPixelDensity`) and by `scaleText`. Each
+// frame draws in the window's points onto its pixels, as many to a point as the
+// window has.
 // Every call makes the host's own context current first, so hosts over two
 // windows live side by side, each taking the events of its own window; every
 // call is made on the thread that made the window.
@@ -48,7 +50,7 @@ class PanelHost {
   PanelHost& operator=(const PanelHost&) = delete;
 
   // The panel's text and spacing drawn `factor` times Dear ImGui's own size
-  // (`panelTextScale`); called once, before the first frame.
+  // (`panelTextScale`), from the next frame; each call replaces the last.
   void scaleText(float factor);
   void event(const SDL_Event& polled);  // every event the player polls while the panel is up
   void begin();                         // a frame: the caller draws the panel after it
@@ -59,6 +61,7 @@ class PanelHost {
   void draw(SDL_GPUCommandBuffer* command, SDL_GPURenderPass* pass);
 
  private:
+  SDL_Window* window_ = nullptr;
   ImGuiContext* context_ = nullptr;
   bool gpu_ = false;
   bool open_ = false;  // a frame was begun and has not been rendered

@@ -58,7 +58,9 @@ struct RunOptions {
   bool quiet = false;
   bool mute = false;
   std::string disasmDir;  // --disasm: the tree's directory; empty disassembles nothing
-  LiveOptions liveOptions;  // the --disasm-* options; `commands` and `image` are left for the run to fill
+  // The --disasm-* options. The run fills `image`, and `commands` where it is empty,
+  // with the directory the program is in (`SDL_GetBasePath`).
+  LiveOptions liveOptions;
 };
 
 // Each option the command line can give, by its flag.

@@ -1,0 +1,356 @@
+// Snaggles's settings: the file's form and its defaults, a line that does not
+// read, the run options a game takes from the settings, the launch's command line
+// over them and what of it is written, and the recent list.
+
+#include <algorithm>
+#include <string>
+#include <variant>
+#include <vector>
+
+#include "gtest/gtest.h"
+#include "player/run_options.h"
+#include "snaggles/settings.h"
+
+namespace snaggletooth::snaggles {
+namespace {
+
+// A command line Snaggles runs, as its parse reads it.
+player::CommandLine commandLine(std::vector<std::string> arguments) {
+  const auto parsed = player::parseCommandLine(arguments, "snaggles", player::ImagePolicy::Optional);
+  if (!std::holds_alternative<player::CommandLine>(parsed)) {
+    ADD_FAILURE() << "the command line did not run";
+    return {};
+  }
+  return std::get<player::CommandLine>(parsed);
+}
+
+// Every setting away from its default.
+Settings everyChanged() {
+  Settings s;
+  s.region = "pal";
+  s.vsync = player::Vsync::Off;
+  s.interlace = player::Interlace::Bob;
+  s.sound = false;
+  s.windowSize = 5;
+  s.mapping = "/maps/mine.snagpad";
+  s.replay = Replay::Folder;
+  s.replayPath = "/runs/inputs";
+  s.record = true;
+  s.recordFolder = "/recordings/with spaces";
+  s.pictureThread = true;
+  s.soundThread = true;
+  s.gpu = true;
+  s.gitRepository = false;
+  s.commitEachSession = false;
+  s.ram = 1'500'000'000;
+  s.files = 250'000'000;
+  s.snapshots = 20'000'000'001;
+  s.bufferFolder = "/scratch/buffer";
+  s.threads = 6;
+  s.resumeAt = 75;
+  s.stats = StatsPlace{.x = 12.5f, .y = 40.0f, .collapsed = true};
+  s.checkLines = true;
+  s.compareGpu = true;
+  s.stopAfter = 90;
+  s.statusLines = false;
+  s.recent = {Recent{.kind = Recent::Kind::Game, .path = "/games/one.sfc"},
+              Recent{.kind = Recent::Kind::Disassembly, .path = "/work/One Disasm"}};
+  return s;
+}
+
+TEST(SnagglesSettings, TheDefaultsAreTheRunOptions) {
+  const player::RunOptions defaults;
+  const player::RunOptions o = runOptionsFor(Settings{}, "game.sfc", std::nullopt);
+  EXPECT_EQ(o.image, "game.sfc");
+  EXPECT_EQ(o.outDir, defaults.outDir);
+  EXPECT_EQ(o.inputPath, defaults.inputPath);
+  EXPECT_EQ(o.inputDir, defaults.inputDir);
+  EXPECT_EQ(o.configPath, defaults.configPath);
+  EXPECT_EQ(o.regionName, defaults.regionName);
+  EXPECT_EQ(o.vsync, defaults.vsync);
+  EXPECT_EQ(o.unthrottled, defaults.unthrottled);
+  EXPECT_EQ(o.apuThread, defaults.apuThread);
+  EXPECT_EQ(o.ppuThread, defaults.ppuThread);
+  EXPECT_EQ(o.ppuVerify, defaults.ppuVerify);
+  EXPECT_EQ(o.gpuPpu, defaults.gpuPpu);
+  EXPECT_EQ(o.gpuVerify, defaults.gpuVerify);
+  EXPECT_EQ(o.interlace, defaults.interlace);
+  EXPECT_EQ(o.seconds, defaults.seconds);
+  EXPECT_EQ(o.scale, defaults.scale);
+  EXPECT_EQ(o.quiet, defaults.quiet);
+  EXPECT_EQ(o.mute, defaults.mute);
+  EXPECT_EQ(o.disasmDir, defaults.disasmDir);
+  EXPECT_EQ(o.liveOptions.bufferDirectory, defaults.liveOptions.bufferDirectory);
+  EXPECT_EQ(o.liveOptions.memoryBytes, defaults.liveOptions.memoryBytes);
+  EXPECT_EQ(o.liveOptions.diskBytes, defaults.liveOptions.diskBytes);
+  EXPECT_EQ(o.liveOptions.snapshotBytes, defaults.liveOptions.snapshotBytes);
+  EXPECT_EQ(o.liveOptions.threads, defaults.liveOptions.threads);
+  EXPECT_EQ(o.liveOptions.pause, defaults.liveOptions.pause);
+}
+
+TEST(SnagglesSettings, TheDefaultFileIsTheForm) {
+  EXPECT_EQ(writeSettings(Settings{}),
+            "# Snaggles's settings. Snaggles writes this file; the Settings window changes it.\n"
+            "[general]\n"
+            "region = automatic\n"
+            "sync to display = automatic\n"
+            "interlaced games = weave\n"
+            "sound = on\n"
+            "window size = 3\n"
+            "[controls]\n"
+            "mapping = automatic\n"
+            "replay = off\n"
+            "replay path =\n"
+            "[recording]\n"
+            "record = off\n"
+            "folder =\n"
+            "[performance]\n"
+            "picture thread = off\n"
+            "sound thread = off\n"
+            "gpu = off\n"
+            "[disassembly]\n"
+            "git repository = on\n"
+            "commit each session = on\n"
+            "ram = 1\n"
+            "files = 10\n"
+            "snapshots = 10\n"
+            "buffer folder = automatic\n"
+            "threads = automatic\n"
+            "resume at = 50\n"
+            "[stats window]\n"
+            "x = automatic\n"
+            "y = automatic\n"
+            "collapsed = off\n"
+            "[diagnostics]\n"
+            "check lines = off\n"
+            "compare gpu = off\n"
+            "stop after = 0\n"
+            "status lines = on\n"
+            "[recent]\n");
+  EXPECT_EQ(parseSettings(""), Settings{});
+}
+
+TEST(SnagglesSettings, AFileRoundTrips) {
+  const Settings changed = everyChanged();
+  const std::string text = writeSettings(changed);
+  EXPECT_EQ(parseSettings(text), changed);
+  EXPECT_NE(text.find("ram = 1.5\n"), std::string::npos);
+  EXPECT_NE(text.find("files = 0.25\n"), std::string::npos);
+  EXPECT_NE(text.find("snapshots = 20.000000001\n"), std::string::npos);
+  EXPECT_NE(text.find("folder = /recordings/with spaces\n"), std::string::npos);
+  EXPECT_NE(text.find("x = 12.5\n"), std::string::npos);
+  EXPECT_NE(text.find("game = /games/one.sfc\ndisassembly = /work/One Disasm\n"), std::string::npos);
+  // Every value is the same with spaces around it and Windows line ends.
+  std::string loose;
+  for (const char c : text) {
+    if (c == '=') {
+      loose += "  =  ";
+    } else if (c == '\n') {
+      loose += " \r\n";
+    } else {
+      loose += c;
+    }
+  }
+  EXPECT_EQ(parseSettings(loose), changed);
+}
+
+TEST(SnagglesSettings, ALineThatDoesNotReadLeavesTheDefault) {
+  const Settings read = parseSettings(
+      "[general]\n"
+      "region = moon\n"
+      "sync to display = sometimes\n"
+      "interlaced games = comb\n"
+      "sound = loud\n"
+      "window size = 7\n"
+      "window size = 0\n"
+      "this line has no equals sign\n"
+      "[controls]\n"
+      "replay = maybe\n"
+      "[recording]\n"
+      "record = yes\n"
+      "[performance]\n"
+      "gpu = 1\n"
+      "[disassembly]\n"
+      "ram = lots\n"
+      "files = -1\n"
+      "threads = 0\n"
+      "resume at = 101\n"
+      "[stats window]\n"
+      "x = left\n"
+      "collapsed = maybe\n"
+      "[diagnostics]\n"
+      "stop after = soon\n"
+      "[nowhere]\n"
+      "region = pal\n"
+      "[recent]\n"
+      "game =\n"
+      "film = /x.sfc\n");
+  EXPECT_EQ(read, Settings{});
+}
+
+TEST(SnagglesSettings, TheRunOptionsFollowTheSettings) {
+  const Settings s = everyChanged();
+  const player::RunOptions o = runOptionsFor(s, "/games/two.sfc", std::nullopt);
+  EXPECT_EQ(o.image, "/games/two.sfc");
+  EXPECT_EQ(o.outDir, "/recordings/with spaces");
+  EXPECT_EQ(o.inputPath, "");
+  EXPECT_EQ(o.inputDir, "/runs/inputs");
+  EXPECT_EQ(o.configPath, "/maps/mine.snagpad");
+  EXPECT_EQ(o.regionName, "pal");
+  EXPECT_EQ(o.vsync, player::Vsync::Off);
+  EXPECT_EQ(o.interlace, player::Interlace::Bob);
+  EXPECT_TRUE(o.apuThread);
+  EXPECT_TRUE(o.ppuThread);
+  EXPECT_TRUE(o.ppuVerify);
+  EXPECT_TRUE(o.gpuPpu);
+  EXPECT_TRUE(o.gpuVerify);
+  EXPECT_EQ(o.seconds, 90u);
+  EXPECT_EQ(o.scale, 5u);
+  EXPECT_TRUE(o.quiet);
+  EXPECT_TRUE(o.mute);
+  EXPECT_EQ(o.disasmDir, "");
+  EXPECT_EQ(o.liveOptions.bufferDirectory, "/scratch/buffer");
+  EXPECT_EQ(o.liveOptions.memoryBytes, 1'500'000'000u);
+  EXPECT_EQ(o.liveOptions.diskBytes, 250'000'000u);
+  EXPECT_EQ(o.liveOptions.snapshotBytes, 20'000'000'001u);
+  EXPECT_EQ(o.liveOptions.threads, 6u);
+  EXPECT_EQ(o.liveOptions.pause.resumePercent, 75u);
+
+  // A replay named outright; a recording with no folder records nothing; comparing
+  // the GPU's picture draws on the GPU.
+  Settings other;
+  other.replay = Replay::Script;
+  other.replayPath = "/runs/one.snaginput";
+  other.record = true;
+  other.compareGpu = true;
+  const player::RunOptions p = runOptionsFor(other, "g.sfc", std::nullopt);
+  EXPECT_EQ(p.inputPath, "/runs/one.snaginput");
+  EXPECT_EQ(p.inputDir, "");
+  EXPECT_EQ(p.outDir, "");
+  EXPECT_TRUE(p.gpuPpu);
+  EXPECT_TRUE(p.gpuVerify);
+}
+
+TEST(SnagglesSettings, ADisassemblysTreeIsItsFolderWithBothThreads) {
+  const player::RunOptions o = runOptionsFor(Settings{}, "/work/One Disasm/one.sfc", "/work/One Disasm");
+  EXPECT_EQ(o.disasmDir, "/work/One Disasm");
+  EXPECT_TRUE(o.apuThread);
+  EXPECT_TRUE(o.ppuThread);
+  EXPECT_EQ(o.liveOptions.bufferDirectory, "");
+}
+
+TEST(SnagglesSettings, TheCommandLineOverridesAndIsNotWritten) {
+  const Settings saved = everyChanged();
+  const player::CommandLine line =
+      commandLine({"game.sfc", "--scale", "2", "--region", "ntsc", "--input", "a.snaginput", "--out", "/rec",
+                   "--seconds", "5", "--vsync", "on", "--interlace", "off", "--config", "pad.snagpad", "--quiet",
+                   "--mute", "--apu-thread", "--ppu-thread", "--ppu-verify", "--gpu-ppu", "--gpu-verify",
+                   "--unthrottled", "--disasm", "/tree", "--disasm-buffer-memory", "2", "--disasm-buffer-disk", "3",
+                   "--disasm-snapshot-disk", "4", "--disasm-buffer-dir", "/buf", "--disasm-threads", "3",
+                   "--disasm-resume-at", "20"});
+  const Launch launch = launchOf(line);
+  // `--out` gives two settings, the record switch and its folder; `--unthrottled` and
+  // `--disasm` give none.
+  EXPECT_EQ(launch.given.size(), 22u);
+  Settings shown = overlay(Settings{}, launch);
+  EXPECT_EQ(shown.windowSize, 2u);
+  EXPECT_EQ(shown.region, "ntsc");
+  EXPECT_EQ(shown.replay, Replay::Script);
+  EXPECT_EQ(shown.replayPath, "a.snaginput");
+  EXPECT_TRUE(shown.record);
+  EXPECT_EQ(shown.recordFolder, "/rec");
+  EXPECT_EQ(shown.stopAfter, 5u);
+  EXPECT_EQ(shown.vsync, player::Vsync::On);
+  EXPECT_EQ(shown.interlace, player::Interlace::Off);
+  EXPECT_EQ(shown.mapping, "pad.snagpad");
+  EXPECT_FALSE(shown.statusLines);
+  EXPECT_FALSE(shown.sound);
+  EXPECT_TRUE(shown.soundThread);
+  EXPECT_TRUE(shown.pictureThread);
+  EXPECT_TRUE(shown.checkLines);
+  EXPECT_TRUE(shown.gpu);
+  EXPECT_TRUE(shown.compareGpu);
+  EXPECT_EQ(shown.ram, 2'000'000'000u);
+  EXPECT_EQ(shown.files, 3'000'000'000u);
+  EXPECT_EQ(shown.snapshots, 4'000'000'000u);
+  EXPECT_EQ(shown.bufferFolder, "/buf");
+  EXPECT_EQ(shown.threads, 3u);
+  EXPECT_EQ(shown.resumeAt, 20u);
+
+  // What the command line did not give is the saved setting's, and the file
+  // written is the saved settings alone.
+  const Launch some = launchOf(commandLine({"game.sfc", "--scale", "2", "--mute"}));
+  shown = overlay(saved, some);
+  EXPECT_EQ(shown.windowSize, 2u);
+  EXPECT_TRUE(!shown.sound);
+  EXPECT_EQ(shown.region, "pal");
+  EXPECT_EQ(shown.recent, saved.recent);
+  EXPECT_EQ(writeSettings(saved), writeSettings(everyChanged()));
+
+  // The launch's first game runs under them, with --unthrottled and --disasm as given.
+  const player::RunOptions first = applyCommandLine(overlay(Settings{}, launch), line);
+  EXPECT_EQ(first.image, "game.sfc");
+  EXPECT_TRUE(first.unthrottled);
+  EXPECT_EQ(first.disasmDir, "/tree");
+  EXPECT_EQ(first.scale, 2u);
+  EXPECT_EQ(first.liveOptions.threads, 3u);
+  EXPECT_FALSE(applyCommandLine(Settings{}, commandLine({"game.sfc"})).unthrottled);
+}
+
+TEST(SnagglesSettings, ThePersonsChangeToAnOverriddenValueIsWritten) {
+  Settings saved;
+  Launch launch = launchOf(commandLine({"game.sfc", "--scale", "2", "--mute"}));
+  const Settings before = overlay(saved, launch);
+  Settings after = before;
+  after.windowSize = 4;  // given on the command line, now the person's
+  after.region = "pal";  // not given
+  takeChanges(saved, launch, before, after);
+  EXPECT_EQ(saved.windowSize, 4u);
+  EXPECT_EQ(saved.region, "pal");
+  EXPECT_TRUE(saved.sound);  // still the command line's, and not written
+  ASSERT_EQ(launch.given.size(), 1u);
+  EXPECT_EQ(launch.given.front(), Setting::Sound);
+  const Settings shown = overlay(saved, launch);
+  EXPECT_EQ(shown.windowSize, 4u);
+  EXPECT_FALSE(shown.sound);
+  // A replay's mode and its path are one setting.
+  Settings replayed = after;
+  replayed.replayPath = "/elsewhere";
+  takeChanges(saved, launch, after, replayed);
+  EXPECT_EQ(saved.replayPath, "/elsewhere");
+}
+
+TEST(SnagglesSettings, RecentKeepsTenNewestFirstWithoutDuplicates) {
+  std::vector<Recent> recent;
+  for (int i = 0; i < 12; ++i) {
+    addRecent(recent, Recent{.kind = Recent::Kind::Game, .path = "/g/" + std::to_string(i) + ".sfc"});
+  }
+  ASSERT_EQ(recent.size(), kRecentMost);
+  EXPECT_EQ(recent.front().path, "/g/11.sfc");
+  EXPECT_EQ(recent.back().path, "/g/2.sfc");
+  addRecent(recent, Recent{.kind = Recent::Kind::Game, .path = "/g/5.sfc"});
+  ASSERT_EQ(recent.size(), kRecentMost);
+  EXPECT_EQ(recent.front().path, "/g/5.sfc");
+  EXPECT_EQ(std::count_if(recent.begin(), recent.end(), [](const Recent& r) { return r.path == "/g/5.sfc"; }), 1);
+  EXPECT_EQ(recent[1].path, "/g/11.sfc");
+  // A file of more than ten keeps the first ten; a cleared list writes none.
+  Settings s;
+  s.recent = recent;
+  std::string text = writeSettings(s) + "game = /g/extra.sfc\n";
+  EXPECT_EQ(parseSettings(text).recent, recent);
+  s.recent.clear();
+  text = writeSettings(s);
+  EXPECT_EQ(text.substr(text.size() - 9u), "[recent]\n");
+}
+
+TEST(SnagglesSettings, SizesAreWrittenAsTheFlagsReadThem) {
+  EXPECT_EQ(gigabytes(1'000'000'000u), "1");
+  EXPECT_EQ(gigabytes(500'000'000u), "0.5");
+  EXPECT_EQ(gigabytes(1'250'000'000u), "1.25");
+  EXPECT_EQ(gigabytes(1u), "0.000000001");
+  EXPECT_EQ(gigabytes(0u), "0");
+  EXPECT_EQ(gigabytes(64'000'000'000u), "64");
+}
+
+}  // namespace
+}  // namespace snaggletooth::snaggles

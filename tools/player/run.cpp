@@ -226,6 +226,52 @@ std::optional<std::filesystem::path> userFilesRoot(std::string& error) {
   return root;
 }
 
+namespace {
+
+// A key name as the keyboard's own scancode, as SDL names keys; nothing for a name
+// SDL does not know.
+std::optional<KeyId> keyIdFor(std::string_view name) {
+  const SDL_Scancode code = SDL_GetScancodeFromName(std::string(name).c_str());
+  if (code == SDL_SCANCODE_UNKNOWN) return std::nullopt;
+  return static_cast<KeyId>(code);
+}
+
+}  // namespace
+
+std::string chordText(const Chord& chord) {
+  const bool mac = thisKeyboard() == KeyboardKind::Mac;
+  std::string text;
+  if ((chord.modifiers & kModifierCmd) != 0u) text += mac ? "Cmd+" : "Super+";
+  if ((chord.modifiers & kModifierCtrl) != 0u) text += "Ctrl+";
+  if ((chord.modifiers & kModifierAlt) != 0u) text += mac ? "Option+" : "Alt+";
+  if ((chord.modifiers & kModifierShift) != 0u) text += "Shift+";
+  return text + SDL_GetScancodeName(static_cast<SDL_Scancode>(chord.key));
+}
+
+std::optional<HotkeyMap> hotkeysFor(const std::string& configPath, std::string& error) {
+  const std::optional<PadConfig> shipped = parsePadConfig(kDefaultPadConfig, error);
+  if (!shipped) return std::nullopt;
+  std::string filesError;
+  const std::optional<std::filesystem::path> root = userFilesRoot(filesError);
+  const std::optional<UserFiles> files = root ? std::optional<UserFiles>(UserFiles(*root)) : std::nullopt;
+  const std::string path = chooseConfigPath(configPath, files ? &*files : nullptr);
+  PadConfig config = *shipped;
+  if (!path.empty()) {
+    std::string text;
+    if (!readFile(path, text)) {
+      error = "cannot open " + path;
+      return std::nullopt;
+    }
+    const std::optional<PadConfig> theirs = parsePadConfig(text, error);
+    if (!theirs) return std::nullopt;
+    config = *theirs;
+    fillFrom(config, *shipped);
+  }
+  const std::optional<KeyboardMap> keys = resolveKeyboard(config, keyIdFor, error);
+  if (!keys) return std::nullopt;
+  return resolveHotkeys(config, *keys, thisKeyboard(), keyIdFor, error);
+}
+
 // ---- the devices -------------------------------------------------------------------
 // Every call into the windowing library that reads an input is in this class. What it
 // hands out is a controller per port, which is what the machine takes.
@@ -243,15 +289,10 @@ class Devices {
   // thing about a keyboard the mapping cannot know, so they are looked up here.
   [[nodiscard]] bool configure(PadConfig config, bool quiet, std::string& error) {
     config_ = std::move(config);
-    const auto idFor = [](std::string_view name) -> std::optional<KeyId> {
-      const SDL_Scancode code = SDL_GetScancodeFromName(std::string(name).c_str());
-      if (code == SDL_SCANCODE_UNKNOWN) return std::nullopt;
-      return static_cast<KeyId>(code);
-    };
-    const std::optional<KeyboardMap> keys = resolveKeyboard(config_, idFor, error);
+    const std::optional<KeyboardMap> keys = resolveKeyboard(config_, keyIdFor, error);
     if (!keys) return false;
     const std::optional<HotkeyMap> hotkeys =
-        resolveHotkeys(config_, *keys, thisKeyboard(), idFor, error);
+        resolveHotkeys(config_, *keys, thisKeyboard(), keyIdFor, error);
     if (!hotkeys) return false;
     keyboard_ = *keys;
     hotkeys_ = *hotkeys;
@@ -273,21 +314,21 @@ class Devices {
   // `Cmd+P` on a Mac, `Ctrl+P` elsewhere by default. Empty where none is given.
   [[nodiscard]] std::string pauseChordText() const {
     if (hotkeys_.pause.empty()) return {};
-    const Chord& chord = hotkeys_.pause.front();
-    const bool mac = thisKeyboard() == KeyboardKind::Mac;
-    std::string text;
-    if ((chord.modifiers & kModifierCmd) != 0u) text += mac ? "Cmd+" : "Super+";
-    if ((chord.modifiers & kModifierCtrl) != 0u) text += "Ctrl+";
-    if ((chord.modifiers & kModifierAlt) != 0u) text += mac ? "Option+" : "Alt+";
-    if ((chord.modifiers & kModifierShift) != 0u) text += "Shift+";
-    return text + SDL_GetScancodeName(static_cast<SDL_Scancode>(chord.key));
+    return chordText(hotkeys_.pause.front());
   }
+  [[nodiscard]] const HotkeyMap& hotkeys() const noexcept { return hotkeys_; }
+  // `key` pressed with `held`, as a chord.
+  [[nodiscard]] static Chord chordOf(KeyId key, SDL_Keymod held) { return Chord{.modifiers = modifiersOf(held), .key = key}; }
 
   // The keyboard drives its port only while `window` has the keyboard focus; with
   // none, while any of the application's windows has it.
   void needFocus(SDL_Window* window) noexcept { focus_ = window; }
 
   void opened(SDL_JoystickID id) {
+    // A pad taken already, connected before the game opened, is not taken twice.
+    for (const Pad& pad : pads_) {
+      if (pad.id == id) return;
+    }
     SDL_Gamepad* handle = SDL_OpenGamepad(id);
     if (handle == nullptr) {
       std::cerr << "a controller could not be opened: " << SDL_GetError() << "\n";
@@ -422,6 +463,23 @@ class Sound {
                            static_cast<int>(frames.size() * sizeof(snaggletooth::StereoFrame)));
   }
 
+  // The stream told it arrives at `rate` and played `ratio` times as fast, its
+  // pitch with it; the queue's bound stays a quarter of a second of what plays.
+  void retune(int rate, float ratio) {
+    bound_ = static_cast<int>(static_cast<float>(rate * kBytesPerSample / 4) * ratio);
+    if (stream_ == nullptr) return;
+    const SDL_AudioSpec spec{.format = SDL_AUDIO_S16, .channels = kChannels, .freq = rate};
+    SDL_SetAudioStreamFormat(stream_, &spec, nullptr);
+    SDL_SetAudioStreamFrequencyRatio(stream_, ratio);
+  }
+
+  // The device closed; `put` then keeps nothing.
+  void close() {
+    if (stream_ != nullptr) SDL_DestroyAudioStream(stream_);
+    stream_ = nullptr;
+  }
+  [[nodiscard]] bool opened() const noexcept { return stream_ != nullptr; }
+
  private:
   SDL_AudioStream* stream_ = nullptr;
   int bound_ = 0;
@@ -529,7 +587,39 @@ class Player final : public snaggletooth::FrameObserver, public snaggletooth::Pp
     resumed_ = started_;
     firstFrameEnd_ = started_;
     titleAt_ = started_;
+    anchor_ = started_;
     return true;
+  }
+
+  // The speed the run takes at the next frame's end, where its deadlines are
+  // counted from again; `applied` is told the speed once it is taken.
+  void setSpeed(Speed speed) { pendingSpeed_ = speed; }
+  void setSpeedListener(std::function<void(const Speed&)> applied) { speedApplied_ = std::move(applied); }
+
+  // The window at `scale` times the frame's shape now, and the panel's text with it.
+  void setScale(unsigned scale) {
+    scale = std::max(scale, 1u);
+    if (scale == scale_) return;
+    const unsigned width = windowSize_.width / scale_;
+    const unsigned height = windowSize_.height / scale_;
+    scale_ = scale;
+    windowSize_ = windowSize(width, height, scale_);
+    SDL_SetWindowSize(window_, static_cast<int>(windowSize_.width), static_cast<int>(windowSize_.height));
+    if (panelHost_ != nullptr) panelHost_->scaleText(panelTextScale(scale_));
+  }
+
+  // The reset button. A run that is read from a script or written to one has no
+  // word for it — a script is pads and frames — so there the button is left alone,
+  // and the run says so the first time it is pressed.
+  void pressReset() {
+    if (!scripted_ && scriptAt_.empty()) {
+      resetAsked_ = true;
+      return;
+    }
+    if (!resetRefused_) {
+      std::cerr << "reset: a recorded run has no word for the reset button; it is left alone\n";
+    }
+    resetRefused_ = true;
   }
 
   // Records what the run draws and what each frame costs, into `directory` under
@@ -642,6 +732,7 @@ class Player final : public snaggletooth::FrameObserver, public snaggletooth::Pp
   // machine's own time is untouched.
   void held(std::uint64_t nanos) {
     started_ += nanos;
+    anchor_ += nanos;
     lastFrame_ += nanos;
     resumed_ += nanos;
     titleAt_ += nanos;
@@ -698,10 +789,11 @@ class Player final : public snaggletooth::FrameObserver, public snaggletooth::Pp
     const bool interlaced = machine_.state().ppu.interlace();
     const Shown shown = weaver_.present(picture.pixels.data(), picture.width,
                                                 picture.height, picture.field, interlaced);
-    // An unthrottled run draws the window only once the panel's interval has passed
-    // since it was last drawn; every other run draws every frame.
+    // An unthrottled run, or one at a speed other than the console's, draws the
+    // window only once the show interval has passed since it was last drawn; every
+    // other run draws every frame.
     const std::uint64_t at = SDL_GetTicksNS();
-    if (!unthrottled_ || at - lastShown_ >= showEvery_) {
+    if (!thinned() || at - lastShown_ >= showEvery_) {
       show(shown);
       lastShown_ = at;
     }
@@ -722,7 +814,7 @@ class Player final : public snaggletooth::FrameObserver, public snaggletooth::Pp
       windowSize_ = want;
     }
     const std::uint64_t at = SDL_GetTicksNS();
-    if (!unthrottled_ || at - lastShown_ >= showEvery_) {
+    if (!thinned() || at - lastShown_ >= showEvery_) {
       if (!gpu_->present(timeline.width, shownRows) && !presentRefused_) {
         std::cerr << "the GPU device cannot present: " << SDL_GetError() << "\n";
         presentRefused_ = true;
@@ -778,9 +870,11 @@ class Player final : public snaggletooth::FrameObserver, public snaggletooth::Pp
     // rate whether or not the present waits — a panel that will not wait, or a
     // compositor that hands back a present without one, then costs the run its phase
     // rather than its speed. An unthrottled run skips the wait, and the next frame
-    // begins as soon as this one is done.
+    // begins as soon as this one is done. A speed asked for since the last frame is
+    // taken here, and the frames after this one are owed from here at its rate.
+    if (pendingSpeed_) applySpeed(*std::exchange(pendingSpeed_, std::nullopt));
     if (!unthrottled_) {
-      const std::uint64_t due = started_ + owedAt(frames_);
+      const std::uint64_t due = anchor_ + owedAt(frames_ - anchorFrames_);
       const std::uint64_t before = SDL_GetTicksNS();
       if (before < due) {
         SDL_DelayNS(due - before);
@@ -793,6 +887,7 @@ class Player final : public snaggletooth::FrameObserver, public snaggletooth::Pp
         // that stopped being true — a second of lost time replayed as a second of the
         // game at several times its speed. A run that lost time stays late.
         started_ += before - due;
+        anchor_ += before - due;
       }
     }
 
@@ -918,7 +1013,8 @@ class Player final : public snaggletooth::FrameObserver, public snaggletooth::Pp
   }
 
   // When the Nth frame is owed, and what one frame's interval is: the panel's where the
-  // run is held to one, the console's where it is not.
+  // run is held to one, the scaled rate's at a speed other than the console's, and the
+  // console's otherwise.
   [[nodiscard]] std::uint64_t owedAt(std::uint64_t frames) const {
     return panel_ ? panel_->owedAt(frames) : deadline_.owedAt(frames);
   }
@@ -1042,26 +1138,43 @@ class Player final : public snaggletooth::FrameObserver, public snaggletooth::Pp
         devices_.opened(event.gdevice.which);
       } else if (event.type == SDL_EVENT_GAMEPAD_REMOVED) {
         devices_.closed(event.gdevice.which);
-      } else if (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat && !hooks_.menuTakesHotkeys) {
+      } else if (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat) {
         const KeyId key = static_cast<KeyId>(event.key.scancode);
+        // A chord the host's menu carries is the menu's to act on.
+        if (hooks_.menuTakes && hooks_.menuTakes(Devices::chordOf(key, event.key.mod))) continue;
         if (devices_.isReset(key, event.key.mod)) pressReset();
         if (devices_.isPause(key, event.key.mod)) pauseAsked_ = true;
       }
     }
   }
 
-  // The reset button. A run that is read from a script or written to one has no
-  // word for it — a script is pads and frames — so there the button is left alone,
-  // and the run says so the first time it is pressed.
-  void pressReset() {
-    if (!scripted_ && scriptAt_.empty()) {
-      resetAsked_ = true;
-      return;
+  // A frame is drawn only once the show interval has passed since the last: an
+  // unthrottled run, or one at a speed other than the console's.
+  [[nodiscard]] bool thinned() const noexcept { return unthrottled_ || scaled_; }
+
+  // The speed asked for, taken at a frame's end: the pacing, the present's wait for
+  // the refresh and the show interval set for it, and the deadlines counted from
+  // this frame and this moment.
+  void applySpeed(const Speed& speed) {
+    const FrameRate console = consoleFrameRate(clock_);
+    panel_.reset();
+    unthrottled_ = speed.unlimited;
+    scaled_ = !speed.unlimited && speed.percent != 100u;
+    if (!speed.unlimited && speed.percent == 100u) {
+      holdToPanel();
+      if (renderer_ != nullptr && !pacing_.locked) SDL_SetRenderVSync(renderer_, 0);
+      if (gpu_ != nullptr) gpu_->setWaitForRefresh(pacing_.locked);
+    } else {
+      const FrameRate rate = speed.unlimited ? console : scaledRate(console, speed.percent);
+      pacing_ = Pacing{.rate = rate, .locked = false};
+      if (scaled_) panel_.emplace(rate);
+      if (renderer_ != nullptr) SDL_SetRenderVSync(renderer_, 0);
+      if (gpu_ != nullptr) gpu_->setWaitForRefresh(false);
+      showEvery_ = FramePace(unthrottledShowRate(rate, panelRate())).wholeNanos();
     }
-    if (!resetRefused_) {
-      std::cerr << "reset: a recorded run has no word for the reset button; it is left alone\n";
-    }
-    resetRefused_ = true;
+    anchor_ = SDL_GetTicksNS();
+    anchorFrames_ = frames_;
+    if (speedApplied_) speedApplied_(speed);
   }
 
   const SessionHooks& hooks_;
@@ -1075,7 +1188,7 @@ class Player final : public snaggletooth::FrameObserver, public snaggletooth::Pp
   unsigned scale_;
   Vsync vsync_;
   bool unthrottled_;                        // no frame deadline and no vsync; the window drawn at the panel's rate
-  std::uint64_t showEvery_ = 0;             // an unthrottled run's least interval between presents, ns
+  std::uint64_t showEvery_ = 0;             // a thinned run's least interval between presents, ns
   std::uint64_t lastShown_ = 0;             // when the window was last drawn
   FieldWeaver weaver_;              // composes interlaced fields for the screen
   Interlace interlace_;             // how an interlaced run's fields are shown
@@ -1095,7 +1208,12 @@ class Player final : public snaggletooth::FrameObserver, public snaggletooth::Pp
   std::string gpuFirst_;
   bool presentRefused_ = false;             // the device refused a present and the run said so
   Pacing pacing_;                   // the rate the run is held to
-  std::optional<FramePace> panel_;  // and its deadlines, where that is the panel's
+  std::optional<FramePace> panel_;  // and its deadlines, where that is the panel's or a scaled rate
+  bool scaled_ = false;             // the run plays at a speed other than the console's
+  std::optional<Speed> pendingSpeed_;  // a speed asked for, taken at the next frame's end
+  std::function<void(const Speed&)> speedApplied_;  // told each speed as it is taken
+  std::uint64_t anchor_ = 0;        // the moment the deadlines count from
+  std::uint64_t anchorFrames_ = 0;  // and the frames run by then
   std::string title_;
   SDL_Window* window_ = nullptr;
   SDL_Renderer* renderer_ = nullptr;
@@ -1141,7 +1259,9 @@ class Player final : public snaggletooth::FrameObserver, public snaggletooth::Pp
 // ---- the session -------------------------------------------------------------------
 
 GameSession::GameSession(RunOptions options, SessionHooks hooks)
-    : options_(std::move(options)), hooks_(std::move(hooks)) {}
+    : options_(std::move(options)), hooks_(std::move(hooks)) {
+  speed_ = Speed{.percent = 100u, .unlimited = options_.unthrottled};
+}
 
 GameSession::~GameSession() = default;
 
@@ -1326,8 +1446,11 @@ std::optional<Refusal> GameSession::build() {
       return Refusal{.text = error + "\n", .code = 1};
     }
     LiveOptions liveOptions = o.liveOptions;
-    const char* const base = SDL_GetBasePath();
-    liveOptions.commands = base != nullptr ? std::filesystem::path(base) : std::filesystem::path();
+    // The two commands are beside the program unless the host names their directory.
+    if (liveOptions.commands.empty()) {
+      const char* const base = SDL_GetBasePath();
+      liveOptions.commands = base != nullptr ? std::filesystem::path(base) : std::filesystem::path();
+    }
     liveOptions.image = o.image;
     const std::filesystem::path buffer = liveOptions.bufferDirectory.empty()
                                              ? std::filesystem::path(o.disasmDir) / "buffer"
@@ -1437,6 +1560,14 @@ std::optional<Refusal> GameSession::open(SDL_Window* window) {
   // unless it is verifying; the timeline observer is how the GPU run is told its frames.
   if (!o.gpuPpu || o.gpuVerify) machine.setFrameObserver(&player);
   if (o.gpuPpu) machine.setPpuTimelineObserver(&player);
+  // A replay touches no controller.
+  if (hooks_.takeConnectedPads && !scripted_) {
+    int count = 0;
+    if (SDL_JoystickID* const connected = SDL_GetGamepads(&count)) {
+      for (int i = 0; i < count; ++i) devices_->opened(connected[i]);
+      SDL_free(connected);
+    }
+  }
   player.beginRun();
 
   speakers_ = std::make_unique<Sound>();
@@ -1445,7 +1576,18 @@ std::optional<Refusal> GameSession::open(SDL_Window* window) {
   // slower too, and a device consuming the DSP's own rate would run dry every few
   // minutes. What is written to a file is untouched — a recording is the machine's
   // output at its own rate, whatever the panel showing it runs at.
-  if (!o.mute) speakers_->open(pacedSampleRate(kSampleRate, consoleFrameRate(clock_), pacing.rate));
+  soundRate_ = pacedSampleRate(kSampleRate, consoleFrameRate(clock_), pacing.rate);
+  if (!o.mute) speakers_->open(soundRate_);
+  // A speed taken at a frame's end retunes the sound: at the console's speed it
+  // arrives at the rate the pacing gives, as above; at any other it arrives at the
+  // DSP's own rate and is played at the speed's share of it.
+  player.setSpeedListener([this](const Speed& speed) {
+    soundRate_ = !speed.unlimited && speed.percent == 100u
+                     ? pacedSampleRate(kSampleRate, consoleFrameRate(clock_), player_->pacing().rate)
+                     : kSampleRate;
+    soundRatio_ = speed.unlimited ? 1.0f : static_cast<float>(speed.percent) / 100.0f;
+    speakers_->retune(soundRate_, soundRatio_);
+  });
 
   // How much the machine is run between drains of its sound: a quarter of a frame,
   // so the queue stays short without the loop spinning.
@@ -1481,7 +1623,12 @@ bool GameSession::step() {
   // at the buffer's ceilings, or by the pause chord. A stop runs no cycle.
   if (live_) {
     LiveDisassembly& live = *live_;
-    if (player.takePause()) live.togglePause();
+    // The chord, or the host's `pause` or `resume`, each a toggle as the chord is.
+    const auto toggled = [&player, this] {
+      const bool chord = player.takePause();
+      return std::exchange(toggleAsked_, false) || chord;
+    };
+    if (toggled()) live.togglePause();
     Stopped stop = live.afterRun(SDL_GetTicksNS());
     if (stop != Stopped::No) {
       const std::uint64_t began = SDL_GetTicksNS();
@@ -1489,14 +1636,32 @@ bool GameSession::step() {
       while (stop != Stopped::No && !player.closed() && !closeAsked()) {
         player.stoppedPass(live.statusText());
         if (hooks_.idle) hooks_.idle();
-        if (player.takePause()) live.togglePause();
+        if (toggled()) live.togglePause();
         SDL_DelayNS(20'000'000u);
         stop = live.whileStopped(SDL_GetTicksNS());
       }
       player.held(SDL_GetTicksNS() - began);
     }
-  } else if (player.takePause() && !std::exchange(pauseRefused_, true)) {
-    std::cerr << "pause: this run disassembles nothing, so there is nothing to wait for; the game goes on\n";
+  } else {
+    if (player.takePause()) {
+      if (hooks_.pauseAnyGame) {
+        pausedByHand_ = !pausedByHand_;
+      } else if (!std::exchange(pauseRefused_, true)) {
+        std::cerr << "pause: this run disassembles nothing, so there is nothing to wait for; the game goes on\n";
+      }
+    }
+    // The host's pause: the game stops here, between two runs of the machine, as a
+    // disassembly's stop does, until the host resumes it or the chord does.
+    if (pausedByHand_) {
+      const std::uint64_t began = SDL_GetTicksNS();
+      while (pausedByHand_ && !player.closed() && !closeAsked()) {
+        player.stoppedPass("Paused");
+        if (hooks_.idle) hooks_.idle();
+        if (player.takePause() && hooks_.pauseAnyGame) pausedByHand_ = false;
+        SDL_DelayNS(20'000'000u);
+      }
+      player.held(SDL_GetTicksNS() - began);
+    }
   }
   // The button is taken here, between two runs of the machine: the events are
   // pumped from inside one, where the machine is part-way through a cycle.
@@ -1516,7 +1681,72 @@ void GameSession::requestStop() {
   if (player_) player_->requestClose();
 }
 
+void GameSession::pause() {
+  if (live_) {
+    if (live_->status().stopped == Stopped::No) toggleAsked_ = true;
+  } else {
+    pausedByHand_ = true;
+  }
+}
+
+void GameSession::resume() {
+  if (live_) {
+    if (live_->status().stopped != Stopped::No) toggleAsked_ = true;
+  } else {
+    pausedByHand_ = false;
+  }
+}
+
+bool GameSession::paused() const {
+  return live_ ? live_->status().stopped != Stopped::No : pausedByHand_;
+}
+
+void GameSession::reset() {
+  if (player_) player_->pressReset();
+}
+
+void GameSession::setSpeed(Speed speed) {
+  if (speed == speed_) return;
+  speed_ = speed;
+  if (player_) player_->setSpeed(speed);
+}
+
+void GameSession::setMute(bool mute) {
+  options_.mute = mute;
+  if (!speakers_) return;
+  if (mute) {
+    speakers_->close();
+  } else if (!speakers_->opened()) {
+    speakers_->open(soundRate_);
+    speakers_->retune(soundRate_, soundRatio_);
+  }
+}
+
+void GameSession::setScale(unsigned scale) {
+  options_.scale = std::max(scale, 1u);
+  if (player_) player_->setScale(options_.scale);
+}
+
+SessionStatus GameSession::status() const {
+  SessionStatus status{.disassembling = live_.has_value(), .closing = closing_};
+  if (live_) {
+    const LiveStatus look = live_->status();
+    const bool stopped = look.stopped != Stopped::No;
+    status.running = !stopped && !closing_;
+    status.resumable = stopped && !closing_ && panelOf(look, {}).canResume;
+  } else {
+    status.running = !pausedByHand_ && !closing_;
+    status.resumable = pausedByHand_ && !closing_;
+  }
+  return status;
+}
+
+HotkeyMap GameSession::hotkeys() const {
+  return devices_ ? devices_->hotkeys() : HotkeyMap{};
+}
+
 int GameSession::close() {
+  closing_ = true;
   const RunOptions& o = options_;
   Snes& machine = *machine_;
   Player& player = *player_;
