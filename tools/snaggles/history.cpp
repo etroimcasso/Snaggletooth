@@ -1,6 +1,7 @@
 #include "snaggles/history.h"
 
 #include <fstream>
+#include <initializer_list>
 #include <system_error>
 
 namespace snaggletooth::snaggles {
