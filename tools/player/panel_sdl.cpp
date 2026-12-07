@@ -15,6 +15,7 @@ PanelHost::PanelHost(SDL_Window* window, SDL_Renderer* renderer, SDL_GPUDevice* 
     : gpu_(renderer == nullptr) {
   IMGUI_CHECKVERSION();
   context_ = ImGui::CreateContext();
+  ImGui::SetCurrentContext(context_);
   ImGuiIO& io = ImGui::GetIO();
   io.IniFilename = nullptr;
   io.LogFilename = nullptr;
@@ -48,6 +49,7 @@ PanelHost::PanelHost(SDL_Window* window, SDL_Renderer* renderer, SDL_GPUDevice* 
 }
 
 PanelHost::~PanelHost() {
+  ImGui::SetCurrentContext(context_);
   if (open_) ImGui::EndFrame();
   if (gpu_) {
     ImGui_ImplSDLGPU3_Shutdown();
@@ -59,14 +61,19 @@ PanelHost::~PanelHost() {
 }
 
 void PanelHost::scaleText(float factor) {
+  ImGui::SetCurrentContext(context_);
   ImGuiStyle& style = ImGui::GetStyle();
   style.ScaleAllSizes(factor);
   style.FontScaleMain = factor;
 }
 
-void PanelHost::event(const SDL_Event& polled) { static_cast<void>(ImGui_ImplSDL3_ProcessEvent(&polled)); }
+void PanelHost::event(const SDL_Event& polled) {
+  ImGui::SetCurrentContext(context_);
+  static_cast<void>(ImGui_ImplSDL3_ProcessEvent(&polled));
+}
 
 void PanelHost::begin() {
+  ImGui::SetCurrentContext(context_);
   if (open_) ImGui::EndFrame();
   if (gpu_) {
     ImGui_ImplSDLGPU3_NewFrame();
@@ -79,6 +86,7 @@ void PanelHost::begin() {
 }
 
 void PanelHost::end(SDL_Renderer* renderer) {
+  ImGui::SetCurrentContext(context_);
   if (!open_) return;
   ImGui::Render();
   open_ = false;
@@ -86,6 +94,7 @@ void PanelHost::end(SDL_Renderer* renderer) {
 }
 
 void PanelHost::prepare(SDL_GPUCommandBuffer* command) {
+  ImGui::SetCurrentContext(context_);
   if (open_) {
     ImGui::Render();
     open_ = false;
@@ -95,6 +104,7 @@ void PanelHost::prepare(SDL_GPUCommandBuffer* command) {
 }
 
 void PanelHost::draw(SDL_GPUCommandBuffer* command, SDL_GPURenderPass* pass) {
+  ImGui::SetCurrentContext(context_);
   ImDrawData* data = ImGui::GetDrawData();
   if (data != nullptr) ImGui_ImplSDLGPU3_RenderDrawData(data, command, pass);
 }

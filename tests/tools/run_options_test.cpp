@@ -1,0 +1,287 @@
+// The command line a game is run from: every option read into its value and
+// named as given, the options one turns on through another, the two answers
+// that print and exit, and each refusal's text and exit code, in the order the
+// checks are made.
+
+#include <string>
+#include <utility>
+#include <variant>
+#include <vector>
+
+#include "gtest/gtest.h"
+#include "player/run_options.h"
+
+namespace snaggletooth::player {
+namespace {
+
+using Parsed = std::variant<CommandLine, Request, Refusal>;
+
+Parsed parse(std::vector<std::string> arguments, ImagePolicy images = ImagePolicy::Required) {
+  return parseCommandLine(arguments, "snes_player", images);
+}
+
+// The options of a command line that runs, failing the case where it does not.
+CommandLine run(std::vector<std::string> arguments, ImagePolicy images = ImagePolicy::Required) {
+  const Parsed parsed = parse(std::move(arguments), images);
+  if (const Refusal* refusal = std::get_if<Refusal>(&parsed)) {
+    ADD_FAILURE() << "refused: " << refusal->text;
+    return {};
+  }
+  if (std::get_if<Request>(&parsed) != nullptr) {
+    ADD_FAILURE() << "answered a request";
+    return {};
+  }
+  return std::get<CommandLine>(parsed);
+}
+
+// The refusal of a command line, failing the case where it runs.
+Refusal refused(std::vector<std::string> arguments, ImagePolicy images = ImagePolicy::Required) {
+  const Parsed parsed = parse(std::move(arguments), images);
+  if (const Refusal* refusal = std::get_if<Refusal>(&parsed)) return *refusal;
+  ADD_FAILURE() << "not refused";
+  return {};
+}
+
+// The option list snes_player prints before what was wrong.
+const std::string kUsage =
+    "usage: snes_player <image> [options]\n"
+    "\n"
+    "  --out <directory>           record the run there, named after the game: a video of\n"
+    "                              every frame, the sound, a timing table, and a script\n"
+    "                              that replays it\n"
+    "  --seconds N                 quit after N seconds of game time\n"
+    "  --scale N                   how big the window is, in multiples of the picture\n"
+    "                              (default 3)\n"
+    "  --input <script>            play back a recorded run instead of reading the controls\n"
+    "  --input-dir <directory>     the same, using the script in there named after the game\n"
+    "                              (or default.snaginput if there isn't one)\n"
+    "  --config <file>             use your own controller mapping (--default-config shows\n"
+    "                              the format)\n"
+    "  --region ntsc|pal           pick the console's region when the game doesn't say\n"
+    "  --vsync on|off|auto         sync to the display, run at the console's own rate, or let\n"
+    "                              the player choose based on your display (default auto)\n"
+    "  --unthrottled               run as fast as the machine can go, with no pacing or vsync;\n"
+    "                              the window shows the frame current at each refresh\n"
+    "  --interlace weave|bob|off   how to show interlaced games (default weave)\n"
+    "  --apu-thread                run the sound chip on its own thread; only where\n"
+    "                              --ppu-thread alone cannot hold full speed\n"
+    "  --ppu-thread                draw the picture on its own thread\n"
+    "  --ppu-verify                draw every line and check it against the frame before;\n"
+    "                              for proving a run, not for playing one\n"
+    "  --gpu-ppu                   draw the picture on the GPU with the core's own shader\n"
+    "  --gpu-verify                draw every frame on the GPU and on the CPU and compare\n"
+    "                              them; for proving a run, not for playing one\n"
+    "  --disasm <directory>        disassemble the game as you play it, into a tree there; turns\n"
+    "                              --apu-thread and --ppu-thread on\n"
+    "  --disasm-buffer-memory <GB> the most RAM the disassembly's buffer takes (default 1)\n"
+    "  --disasm-buffer-disk <GB>   the most its files hold (default 10)\n"
+    "  --disasm-snapshot-disk <GB> the most the snapshot files hold (default 10)\n"
+    "  --disasm-buffer-dir <directory>\n"
+    "                              the directory those files go in, used as given (default:\n"
+    "                              buffer under the --disasm directory)\n"
+    "  --disasm-threads <n>        the threads that check the game's instructions (default: two\n"
+    "                              fewer than this computer's cores)\n"
+    "  --disasm-resume-at <percent>\n"
+    "                              when the buffer fills and the game stops, how far it drains\n"
+    "                              before the game resumes, and how far its RAM is written to\n"
+    "                              files once RAM passes its ceiling (default 50)\n"
+    "  --mute                      don't play the sound\n"
+    "  --quiet                     don't print the run's status lines\n"
+    "  --default-config            print the built-in controller mapping and exit\n"
+    "  --user-files                print where the player keeps its files and exit\n"
+    "\n";
+
+// The option list and what was wrong, as a malformed command line prints them.
+std::string usageWith(const std::string& why) { return kUsage + "snes_player: " + why + "\n"; }
+
+}  // namespace
+
+TEST(PlayerOptions, AnImageAloneTakesEveryDefault) {
+  const CommandLine line = run({"game.sfc"});
+  const RunOptions& o = line.options;
+  EXPECT_EQ(o.image, "game.sfc");
+  EXPECT_TRUE(line.given.empty());
+  EXPECT_EQ(o.scale, 3u);
+  EXPECT_EQ(o.seconds, 0u);
+  EXPECT_EQ(o.vsync, Vsync::Auto);
+  EXPECT_EQ(o.interlace, Interlace::Weave);
+  EXPECT_FALSE(o.unthrottled);
+  EXPECT_FALSE(o.apuThread);
+  EXPECT_FALSE(o.ppuThread);
+  EXPECT_FALSE(o.gpuPpu);
+  EXPECT_FALSE(o.mute);
+  EXPECT_FALSE(o.quiet);
+  EXPECT_TRUE(o.disasmDir.empty());
+  EXPECT_EQ(o.liveOptions.memoryBytes, 1'000'000'000u);
+  EXPECT_EQ(o.liveOptions.diskBytes, 10'000'000'000u);
+  EXPECT_EQ(o.liveOptions.snapshotBytes, 10'000'000'000u);
+  EXPECT_EQ(o.liveOptions.threads, 0u);
+  EXPECT_EQ(o.liveOptions.pause.resumePercent, 50u);
+}
+
+TEST(PlayerOptions, EveryOptionIsReadIntoItsValueAndNamedAsGiven) {
+  const CommandLine line =
+      run({"--out",         "rec",        "--seconds",    "20",       "--scale",       "4",      "--input",
+           "run.snaginput", "--config",   "mine.snagpad", "--region", "pal",           "--vsync", "off",
+           "--unthrottled", "--interlace", "bob",         "--apu-thread", "--ppu-thread", "--ppu-verify",
+           "--gpu-ppu",     "--mute",     "--quiet",      "--disasm", "tree",          "--disasm-buffer-memory",
+           "0.5",           "--disasm-buffer-disk", "2",  "--disasm-snapshot-disk", "3", "--disasm-buffer-dir",
+           "buf",           "--disasm-threads", "6",      "--disasm-resume-at", "75",  "game.sfc"});
+  const RunOptions& o = line.options;
+  EXPECT_EQ(o.image, "game.sfc");
+  EXPECT_EQ(o.outDir, "rec");
+  EXPECT_EQ(o.seconds, 20u);
+  EXPECT_EQ(o.scale, 4u);
+  EXPECT_EQ(o.inputPath, "run.snaginput");
+  EXPECT_EQ(o.configPath, "mine.snagpad");
+  EXPECT_EQ(o.regionName, "pal");
+  EXPECT_EQ(o.vsync, Vsync::Off);
+  EXPECT_TRUE(o.unthrottled);
+  EXPECT_EQ(o.interlace, Interlace::Bob);
+  EXPECT_TRUE(o.apuThread);
+  EXPECT_TRUE(o.ppuThread);
+  EXPECT_TRUE(o.ppuVerify);
+  EXPECT_TRUE(o.gpuPpu);
+  EXPECT_FALSE(o.gpuVerify);
+  EXPECT_TRUE(o.mute);
+  EXPECT_TRUE(o.quiet);
+  EXPECT_EQ(o.disasmDir, "tree");
+  EXPECT_EQ(o.liveOptions.memoryBytes, 500'000'000u);
+  EXPECT_EQ(o.liveOptions.diskBytes, 2'000'000'000u);
+  EXPECT_EQ(o.liveOptions.snapshotBytes, 3'000'000'000u);
+  EXPECT_EQ(o.liveOptions.bufferDirectory, "buf");
+  EXPECT_EQ(o.liveOptions.threads, 6u);
+  EXPECT_EQ(o.liveOptions.pause.resumePercent, 75u);
+  const std::vector<Given> given{Given::Out,          Given::Seconds,          Given::Scale,
+                                 Given::Input,        Given::Config,           Given::Region,
+                                 Given::Vsync,        Given::Unthrottled,      Given::Interlace,
+                                 Given::ApuThread,    Given::PpuThread,        Given::PpuVerify,
+                                 Given::GpuPpu,       Given::Mute,             Given::Quiet,
+                                 Given::Disasm,       Given::DisasmBufferMemory, Given::DisasmBufferDisk,
+                                 Given::DisasmSnapshotDisk, Given::DisasmBufferDir, Given::DisasmThreads,
+                                 Given::DisasmResumeAt};
+  EXPECT_EQ(line.given, given);
+}
+
+TEST(PlayerOptions, AnOptionGivenTwiceTakesTheLastValueAndIsNamedOnce) {
+  const CommandLine line = run({"--scale", "2", "--input-dir", "inputs", "game.sfc", "--scale", "5", "--vsync", "on",
+                                "--interlace", "off"});
+  EXPECT_EQ(line.options.scale, 5u);
+  EXPECT_EQ(line.options.inputDir, "inputs");
+  EXPECT_EQ(line.options.vsync, Vsync::On);
+  EXPECT_EQ(line.options.interlace, Interlace::Off);
+  EXPECT_EQ(line.given, (std::vector<Given>{Given::Scale, Given::InputDir, Given::Vsync, Given::Interlace}));
+}
+
+TEST(PlayerOptions, OneOptionTurnsOthersOnWithoutNamingThem) {
+  const CommandLine verify = run({"game.sfc", "--gpu-verify"});
+  EXPECT_TRUE(verify.options.gpuPpu);
+  EXPECT_TRUE(verify.options.gpuVerify);
+  EXPECT_EQ(verify.given, std::vector<Given>{Given::GpuVerify});
+
+  const CommandLine disasm = run({"game.sfc", "--disasm", "tree"});
+  EXPECT_TRUE(disasm.options.apuThread);
+  EXPECT_TRUE(disasm.options.ppuThread);
+  EXPECT_EQ(disasm.given, std::vector<Given>{Given::Disasm});
+
+  EXPECT_EQ(run({"game.sfc", "--scale", "0"}).options.scale, 1u) << "a scale of 0 reads as 1";
+}
+
+TEST(PlayerOptions, TheTwoPrintingOptionsAnswerAsSoonAsTheyAreRead) {
+  const Parsed config = parse({"--default-config"});
+  ASSERT_TRUE(std::holds_alternative<Request>(config));
+  EXPECT_EQ(std::get<Request>(config), Request::PrintDefaultConfig);
+  const Parsed files = parse({"--user-files"});
+  ASSERT_TRUE(std::holds_alternative<Request>(files));
+  EXPECT_EQ(std::get<Request>(files), Request::PrintUserFiles);
+  // Whatever follows is not read, a malformed option included.
+  const Parsed after = parse({"game.sfc", "--user-files", "--region", "moon"});
+  ASSERT_TRUE(std::holds_alternative<Request>(after));
+  EXPECT_EQ(std::get<Request>(after), Request::PrintUserFiles);
+  // Whatever comes before is read, and refuses first.
+  const Refusal before = refused({"--region", "moon", "--default-config"});
+  EXPECT_EQ(before.text, usageWith("--region is ntsc or pal, not `moon`"));
+}
+
+TEST(PlayerOptions, AMissingImageIsRefusedWithTheOptionList) {
+  const Refusal refusal = refused({"--mute"});
+  EXPECT_EQ(refusal.text, usageWith("no image: give the cartridge to play"));
+  EXPECT_EQ(refusal.code, 2);
+}
+
+TEST(PlayerOptions, AnOptionalImageMayBeLeftOut) {
+  const CommandLine line = run({"--mute"}, ImagePolicy::Optional);
+  EXPECT_TRUE(line.options.image.empty());
+  EXPECT_TRUE(line.options.mute);
+  EXPECT_EQ(run({"game.sfc"}, ImagePolicy::Optional).options.image, "game.sfc");
+}
+
+TEST(PlayerOptions, EachMalformedOptionIsRefusedWithWhatWasWrong) {
+  const std::vector<std::pair<std::vector<std::string>, std::string>> cases{
+      {{"game.sfc", "--out"}, "--out needs a value"},
+      {{"game.sfc", "--seconds"}, "--seconds needs a value"},
+      {{"game.sfc", "--disasm-threads"}, "--disasm-threads needs a value"},
+      {{"game.sfc", "--seconds", "soon"}, "--seconds needs a number"},
+      {{"game.sfc", "--scale", "big"}, "--scale needs a number"},
+      {{"game.sfc", "--region", "jp"}, "--region is ntsc or pal, not `jp`"},
+      {{"game.sfc", "--vsync", "maybe"}, "--vsync is on, off or auto, not `maybe`"},
+      {{"game.sfc", "--interlace", "comb"}, "--interlace is weave, bob or off"},
+      {{"game.sfc", "--disasm-buffer-memory", "lots"}, "--disasm-buffer-memory needs a size in GB, such as 1 or 0.5"},
+      {{"game.sfc", "--disasm-buffer-disk", "-1"}, "--disasm-buffer-disk needs a size in GB, such as 1 or 0.5"},
+      {{"game.sfc", "--disasm-snapshot-disk", ""}, "--disasm-snapshot-disk needs a size in GB, such as 1 or 0.5"},
+      {{"game.sfc", "--disasm-threads", "0"}, "--disasm-threads needs a number, 1 or more"},
+      {{"game.sfc", "--disasm-threads", "12345"}, "--disasm-threads needs a number, 1 or more"},
+      {{"game.sfc", "--disasm-resume-at", "101"}, "--disasm-resume-at is a percent from 0 to 100"},
+      {{"game.sfc", "--disasm-resume-at", "5%"}, "--disasm-resume-at is a percent from 0 to 100"},
+      {{"game.sfc", "--fast"}, "`--fast` is not an option"},
+      {{"game.sfc", "other.sfc"}, "`other.sfc` is a second image after `game.sfc`; give one, and put a path with "
+                                  "spaces in quotes"},
+  };
+  for (const auto& [arguments, why] : cases) {
+    const Refusal refusal = refused(arguments);
+    EXPECT_EQ(refusal.text, usageWith(why)) << arguments.back();
+    EXPECT_EQ(refusal.code, 2) << arguments.back();
+  }
+}
+
+TEST(PlayerOptions, AnUnknownOptionBeforeTheImageIsTakenAsTheImage) {
+  const Refusal refusal = refused({"--fast", "game.sfc"});
+  EXPECT_EQ(refusal.text, usageWith("`game.sfc` is a second image after `--fast`; give one, and put a path with spaces "
+                                    "in quotes"));
+}
+
+TEST(PlayerOptions, ADisassemblyOptionWithoutDisasmIsRefusedNamingTheFirst) {
+  const std::vector<std::pair<std::string, std::string>> cases{
+      {"--disasm-buffer-memory", "buffer's RAM ceiling"},
+      {"--disasm-buffer-disk", "buffer's files' ceiling"},
+      {"--disasm-snapshot-disk", "snapshot files' ceiling"},
+      {"--disasm-buffer-dir", "buffer's directory"},
+      {"--disasm-threads", "threads"},
+      {"--disasm-resume-at", "resume level"},
+  };
+  for (const auto& [flag, thing] : cases) {
+    const Refusal refusal = refused({"game.sfc", flag, "1", "--disasm-threads", "2"});
+    EXPECT_EQ(refusal.text, flag + " sets the disassembly's " + thing + "; it has nothing to do without --disasm\n");
+    EXPECT_EQ(refusal.code, 2);
+  }
+}
+
+TEST(PlayerOptions, BothRecordedRunOptionsAreRefused) {
+  const Refusal refusal = refused({"game.sfc", "--input", "a.snaginput", "--input-dir", "inputs"});
+  EXPECT_EQ(refusal.text, "--input and --input-dir both name a recorded run; give one\n");
+  EXPECT_EQ(refusal.code, 2);
+}
+
+TEST(PlayerOptions, TheChecksAfterTheOptionsRunInTheirOrder) {
+  // A missing image is said before a disassembly option without --disasm, and that
+  // before the two recorded runs.
+  EXPECT_EQ(refused({"--disasm-threads", "2", "--input", "a", "--input-dir", "b"}).text,
+            usageWith("no image: give the cartridge to play"));
+  EXPECT_EQ(refused({"game.sfc", "--disasm-threads", "2", "--input", "a", "--input-dir", "b"}).text,
+            "--disasm-threads sets the disassembly's threads; it has nothing to do without --disasm\n");
+  // An option read before a malformed one does not hold the malformed one off.
+  EXPECT_EQ(refused({"--input", "a", "--input-dir", "b", "game.sfc", "--scale"}).text,
+            usageWith("--scale needs a value"));
+}
+
+}  // namespace snaggletooth::player

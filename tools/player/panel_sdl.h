@@ -24,8 +24,9 @@
 // Dear ImGui's settings file is off; the context takes the panel's style
 // (`stylePanel`) and the platform's UI font (`usePlatformFont`), scaled by the
 // window's pixel density (`SDL_GetWindowPixelDensity`) and by `scaleText`.
-// One host lives at a time, and every call is made on the thread that made the
-// window.
+// Every call makes the host's own context current first, so hosts over two
+// windows live side by side, each taking the events of its own window; every
+// call is made on the thread that made the window.
 
 #include "SDL3/SDL_events.h"
 #include "SDL3/SDL_gpu.h"

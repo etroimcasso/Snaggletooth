@@ -675,9 +675,9 @@ if(SNAGGLETOOTH_BUILD_PLAYER AND SNAGGLETOOTH_BUILD_TOOLS)
   # requests to close it counts: none of the three calls into SDL, and the suite compiles
   # them too. The panel over a stopped game is two files: its model and drawing over Dear
   # ImGui's core, which the panel's suite compiles, and the context over SDL's backends.
-  add_executable(snes_player tools/player/snes_player_main.cpp tools/player/user_files.cpp
-    tools/player/sdl_gpu_device.cpp tools/player/pause.cpp tools/player/close_requests.cpp
-    tools/player/live_disasm.cpp tools/player/panel.cpp tools/player/panel_sdl.cpp)
+  add_executable(snes_player tools/player/snes_player_main.cpp tools/player/run.cpp tools/player/run_options.cpp
+    tools/player/user_files.cpp tools/player/sdl_gpu_device.cpp tools/player/pause.cpp
+    tools/player/close_requests.cpp tools/player/live_disasm.cpp tools/player/panel.cpp tools/player/panel_sdl.cpp)
   # The pad library reaches the cartridge tools publicly, which reach the .spc tooling
   # and so the WAV writer; the player takes all of it through that one link. Naming any
   # of them again is a duplicate the Apple linker reports.
@@ -883,10 +883,12 @@ if(SNAGGLETOOTH_BUILD_TESTS)
     tests/tools/pause_test.cpp
     tests/tools/close_requests_test.cpp
     tests/tools/live_disasm_test.cpp
+    tests/tools/run_options_test.cpp
     tools/player/user_files.cpp
     tools/player/pause.cpp
     tools/player/close_requests.cpp
     tools/player/live_disasm.cpp
+    tools/player/run_options.cpp
   )
   # The differential links the representation and the cartridge tools publicly,
   # which link the library and both chip backends publicly and the codecs
