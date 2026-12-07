@@ -20,6 +20,8 @@ The window shows the picture the machine draws, frame by frame, at the rate the 
 
 The machine runs at the rate the cartridge's own country byte asks for, so a 50 Hz cartridge boots rather than refusing, and is paced at 50 Hz. `--region` sets it by hand for an image that does not say, or one patched to run at the other rate while still declaring the first.
 
+[Snaggles](../snaggles/README.md) is the emulator built on this same run: a game opened from a menu bar, every option here a setting kept between launches, the games and disassemblies opened most recently, pause and speeds in its menus, and disassemblies kept as projects.
+
 ## The rate it runs at
 
 A television took whatever the console sent it. A fixed-refresh panel does not, and the two rates are not the same number: the 60 Hz console draws 60.0988 frames a second and a 60 Hz panel refreshes 60.000 times, so a run paced to the console alone puts a frame on the wrong side of a refresh about once every ten seconds — shown twice, or torn — for as long as it runs, with nothing to pull the phase back once something has moved it.

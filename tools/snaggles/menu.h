@@ -16,7 +16,9 @@
 // Snaggles, Hide Others, Show All, Quit Snaggles), File, Emulation, View and
 // Window. Windows and Linux have File, Emulation, View and Window, Settings… and
 // Exit (Quit on Linux) at the end of File, and on Windows `&` marks each item's
-// mnemonic. Nothing here opens a window or reads a key.
+// mnemonic. Open Recent lists the recent games, then the recent disassemblies,
+// each newest first, a separator between the two, and Clear Menu last. Nothing
+// here opens a window or reads a key.
 
 #include <cstdint>
 #include <optional>
@@ -31,15 +33,7 @@ namespace snaggletooth::snaggles {
 enum class Platform : std::uint8_t { Mac, Windows, Linux };
 
 // The platform this was compiled for.
-[[nodiscard]] constexpr Platform thisPlatform() noexcept {
-#if defined(__APPLE__)
-  return Platform::Mac;
-#elif defined(_WIN32)
-  return Platform::Windows;
-#else
-  return Platform::Linux;
-#endif
-}
+[[nodiscard]] Platform thisPlatform() noexcept;
 
 // What choosing an item does. The Mac's standard items, from Services to Bring
 // All to Front, are performed by AppKit itself.
@@ -51,6 +45,7 @@ enum class Command : std::uint8_t {
   NewDisassembly,
   OpenDisassembly,
   ToggleStats,
+  AttachStats,  // the stats attached to the game's window, or in a window of their own
   OpenRecent,  // `MenuItem::value` is the entry's place in the recent list
   ClearRecent,
   CloseWindow,  // the Mac
@@ -106,6 +101,21 @@ struct Menu {
   std::vector<MenuItem> items;
 };
 
+// An item chosen: its command, and its value.
+struct MenuCommand {
+  Command command = Command::None;
+  int value = 0;
+  friend bool operator==(const MenuCommand&, const MenuCommand&) = default;
+};
+
+// An entry of the recent list as Open Recent shows it: its title (`recentTitles`)
+// and whether it is a disassembly.
+struct RecentEntry {
+  std::string title;
+  bool disassembly = false;
+  friend bool operator==(const RecentEntry&, const RecentEntry&) = default;
+};
+
 // What the menus are drawn from.
 struct MenuState {
   bool hasGame = false;
@@ -114,12 +124,13 @@ struct MenuState {
   bool closing = false;    // the game is ending: Stop and Reset are dimmed
   bool disassembling = false;
   bool statsShown = false;  // the disassembly's stats window shows
+  bool statsAttached = false;  // the stats are drawn in the game's window
   // A window of Snaggles's own, the Settings window, has the keyboard: on the Mac,
   // Close Window closes it, game or no game.
   bool ownWindowFocused = false;
   player::Speed speed;
   unsigned scale = 3;
-  std::vector<std::string> recent;  // the recent list's titles, newest first (`recentTitles`)
+  std::vector<RecentEntry> recent;  // the recent list, newest first (`recentEntries`)
   std::optional<MenuChord> pauseChord;  // the mapping's first pause chord, which Resume and Pause carry
   std::optional<MenuChord> resetChord;  // and its first reset chord, which Reset carries
   friend bool operator==(const MenuState&, const MenuState&) = default;
@@ -136,5 +147,8 @@ inline constexpr unsigned kMostScale = 6u;
 // followed by ` — Disassembly`; and where two entries would read the same, each
 // followed by ` — ` and the name of the folder it is in.
 [[nodiscard]] std::vector<std::string> recentTitles(const std::vector<Recent>& recent);
+// The recent list's entries for Open Recent: each title and whether it is a
+// disassembly, in the list's order.
+[[nodiscard]] std::vector<RecentEntry> recentEntries(const std::vector<Recent>& recent);
 
 }  // namespace snaggletooth::snaggles

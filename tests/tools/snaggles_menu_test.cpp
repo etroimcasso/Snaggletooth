@@ -73,7 +73,8 @@ MenuState withChords(Platform platform) {
 
 TEST(SnagglesMenu, TheMacsMenusItemForItem) {
   MenuState state = withChords(Platform::Mac);
-  state.recent = {"one.sfc", "Two Disasm — Disassembly"};
+  state.recent = {RecentEntry{.title = "one.sfc", .disassembly = false},
+                  RecentEntry{.title = "Two Disasm — Disassembly", .disassembly = true}};
   const std::vector<Menu> bar = menuBar(state, Platform::Mac);
   ASSERT_EQ(bar.size(), 5u);
   EXPECT_EQ(bar[0].title, "Snaggles");
@@ -83,7 +84,7 @@ TEST(SnagglesMenu, TheMacsMenusItemForItem) {
   EXPECT_EQ(bar[1].title, "File");
   EXPECT_EQ(lines(bar[1]),
             (std::vector<std::string>{"Open Game…\t⌘O", "─", "New Disassembly…", "Open Disassembly…", "─",
-                                      "Open Recent ▸ one.sfc Two Disasm — Disassembly ─ Clear Menu", "─",
+                                      "Open Recent ▸ one.sfc ─ Two Disasm — Disassembly ─ Clear Menu", "─",
                                       "Close Window\t⌘W"}));
   EXPECT_EQ(bar[2].title, "Emulation");
   EXPECT_EQ(lines(bar[2]), (std::vector<std::string>{"Resume\t⌘P", "Pause\t⌘P", "Stop", "─", "Reset\t⌘R", "─",
@@ -91,8 +92,8 @@ TEST(SnagglesMenu, TheMacsMenusItemForItem) {
   EXPECT_EQ(bar[3].title, "View");
   EXPECT_EQ(lines(bar[3]), (std::vector<std::string>{"Window Size ▸ 1× 2× 3× 4× 5× 6×"}));
   EXPECT_EQ(bar[4].title, "Window");
-  EXPECT_EQ(lines(bar[4]), (std::vector<std::string>{"Minimize\t⌘M", "Zoom", "─", "Show Disassembly Stats\t⌘D", "─",
-                                                      "Bring All to Front"}));
+  EXPECT_EQ(lines(bar[4]), (std::vector<std::string>{"Minimize\t⌘M", "Zoom", "─", "Show Disassembly Stats\t⌘D",
+                                                      "Attach Stats to Game Window", "─", "Bring All to Front"}));
 }
 
 TEST(SnagglesMenu, WindowsAndLinuxMenusItemForItem) {
@@ -110,7 +111,7 @@ TEST(SnagglesMenu, WindowsAndLinuxMenusItemForItem) {
   EXPECT_EQ(windows[2].title, "&View");
   EXPECT_EQ(lines(windows[2]), (std::vector<std::string>{"&Window Size ▸ 1× 2× 3× 4× 5× 6×"}));
   EXPECT_EQ(windows[3].title, "&Window");
-  EXPECT_EQ(lines(windows[3]), (std::vector<std::string>{"Show Disassembly &Stats\tCtrl+D"}));
+  EXPECT_EQ(lines(windows[3]), (std::vector<std::string>{"Show Disassembly &Stats\tCtrl+D", "&Attach Stats to Game Window"}));
 
   const std::vector<Menu> drawn = menuBar(withChords(Platform::Linux), Platform::Linux);
   ASSERT_EQ(drawn.size(), 4u);
@@ -121,7 +122,7 @@ TEST(SnagglesMenu, WindowsAndLinuxMenusItemForItem) {
                                                         "Quit\tCtrl+Q"}));
   EXPECT_EQ(drawn[1].title, "Emulation");
   EXPECT_EQ(drawn[3].title, "Window");
-  EXPECT_EQ(lines(drawn[3]), (std::vector<std::string>{"Show Disassembly Stats\tCtrl+D"}));
+  EXPECT_EQ(lines(drawn[3]), (std::vector<std::string>{"Show Disassembly Stats\tCtrl+D", "Attach Stats to Game Window"}));
 }
 
 TEST(SnagglesMenu, EnabledAndCheckedInEachState) {
@@ -211,10 +212,10 @@ TEST(SnagglesMenu, OpenRecentListsTheEntriesAndClears) {
   ASSERT_EQ(empty.submenu.size(), 1u);
   EXPECT_EQ(empty.submenu[0].command, Command::ClearRecent);
   EXPECT_FALSE(empty.submenu[0].enabled);
-  state.recent = {"a.sfc", "b.sfc", "c.sfc"};
+  state.recent = {RecentEntry{.title = "a.sfc", .disassembly = false}, RecentEntry{.title = "b.sfc", .disassembly = false}, RecentEntry{.title = "c.sfc", .disassembly = false}};
   bar = menuBar(state, Platform::Mac);
   const MenuItem& full = submenuOf(bar, "Open Recent");
-  ASSERT_EQ(full.submenu.size(), 5u);
+  ASSERT_EQ(full.submenu.size(), 5u) << "games alone: no separator between sections";
   for (int i = 0; i < 3; ++i) {
     EXPECT_EQ(full.submenu[static_cast<std::size_t>(i)].command, Command::OpenRecent);
     EXPECT_EQ(full.submenu[static_cast<std::size_t>(i)].value, i);
@@ -222,6 +223,60 @@ TEST(SnagglesMenu, OpenRecentListsTheEntriesAndClears) {
   EXPECT_EQ(full.submenu[1].title, "b.sfc");
   EXPECT_TRUE(full.submenu[3].separator);
   EXPECT_TRUE(full.submenu[4].enabled);
+}
+
+TEST(SnagglesMenu, OpenRecentListsTheGamesThenTheDisassemblies) {
+  // Newest first, the two kinds mixed: the games come first, then a separator and
+  // the disassemblies, each in the list's order and each answering its own place.
+  MenuState state;
+  state.recent = {RecentEntry{.title = "A — Disassembly", .disassembly = true}, RecentEntry{.title = "one.sfc", .disassembly = false},
+                  RecentEntry{.title = "B — Disassembly", .disassembly = true}, RecentEntry{.title = "two.smc", .disassembly = false}};
+  for (const Platform platform : {Platform::Mac, Platform::Windows, Platform::Linux}) {
+    const std::vector<Menu> bar = menuBar(state, platform);
+    const MenuItem& recent = submenuOf(bar, platform == Platform::Windows ? "Open &Recent" : "Open Recent");
+    ASSERT_EQ(recent.submenu.size(), 7u);
+    const std::vector<std::pair<std::string, int>> entries{
+        {"one.sfc", 1}, {"two.smc", 3}, {"", -1}, {"A — Disassembly", 0}, {"B — Disassembly", 2}};
+    for (std::size_t i = 0; i < entries.size(); ++i) {
+      const MenuItem& item = recent.submenu[i];
+      if (entries[i].second < 0) {
+        EXPECT_TRUE(item.separator) << i;
+        continue;
+      }
+      EXPECT_EQ(item.title, entries[i].first);
+      EXPECT_EQ(item.command, Command::OpenRecent);
+      EXPECT_EQ(item.value, entries[i].second);
+    }
+    EXPECT_TRUE(recent.submenu[5].separator);
+    EXPECT_EQ(recent.submenu[6].command, Command::ClearRecent);
+  }
+  // Disassemblies alone: no separator ahead of them.
+  state.recent = {RecentEntry{.title = "A — Disassembly", .disassembly = true}};
+  const std::vector<Menu> alone = menuBar(state, Platform::Mac);
+  const MenuItem& only = submenuOf(alone, "Open Recent");
+  ASSERT_EQ(only.submenu.size(), 3u);
+  EXPECT_EQ(only.submenu[0].title, "A — Disassembly");
+  EXPECT_TRUE(only.submenu[1].separator);
+}
+
+TEST(SnagglesMenu, AttachStatsIsCheckedWhileTheStatsAreAttached) {
+  for (const Platform platform : {Platform::Mac, Platform::Windows, Platform::Linux}) {
+    MenuState state;
+    EXPECT_FALSE(find(menuBar(state, platform), Command::AttachStats).checked);
+    EXPECT_TRUE(find(menuBar(state, platform), Command::AttachStats).enabled) << "a choice kept with or without a game";
+    state.statsAttached = true;
+    EXPECT_TRUE(find(menuBar(state, platform), Command::AttachStats).checked);
+  }
+}
+
+TEST(SnagglesMenu, RecentEntriesCarryTheTitleAndTheKind) {
+  const std::vector<Recent> recent{
+      Recent{.kind = Recent::Kind::Disassembly, .path = "/work/Chrono Disasm"},
+      Recent{.kind = Recent::Kind::Game, .path = "/home/me/Games/game.sfc"},
+  };
+  EXPECT_EQ(recentEntries(recent),
+            (std::vector<RecentEntry>{RecentEntry{.title = "Chrono Disasm — Disassembly", .disassembly = true},
+                                      RecentEntry{.title = "game.sfc", .disassembly = false}}));
 }
 
 TEST(SnagglesMenu, TheChordsAsEachPlatformShowsThem) {

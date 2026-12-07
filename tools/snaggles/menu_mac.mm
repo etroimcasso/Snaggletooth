@@ -186,6 +186,10 @@ void installMenuBar() {
   updateMenuBar(menuBar(MenuState{}, Platform::Mac));
 }
 
+void attachMenuBar(SDL_Window* window) { (void)window; }
+
+bool applicationActive() { return NSApp.active ? true : false; }
+
 void updateMenuBar(const std::vector<Menu>& bar) {
   std::vector<MenuItem> items;
   std::string shape;

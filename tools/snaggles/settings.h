@@ -31,6 +31,7 @@
 //   interlaced games = weave
 //   sound = on
 //   window size = 3
+//   pause in background = off
 //   [controls]
 //   mapping = automatic
 //   replay = off
@@ -52,8 +53,11 @@
 //   threads = automatic
 //   resume at = 50
 //   [stats window]
+//   attached = off
 //   x = automatic
 //   y = automatic
+//   in game x = automatic
+//   in game y = automatic
 //   collapsed = off
 //   [diagnostics]
 //   check lines = off
@@ -96,6 +100,10 @@ enum class Ask : std::uint8_t {
   ReplayFolder,  // a folder of recorded runs
   RecordFolder,  // the folder recordings go in
   BufferFolder,  // the folder the disassembly's buffer goes in
+  DisassemblyGame,    // New Disassembly's game: SNES Games
+  DisassemblyFolder,  // New Disassembly's folder
+  OpenDisassembly,    // a disassembly's folder to open
+  FirstGame,          // the game a disassembly with no .snagdism file was made from: SNES Games
 };
 
 // How a game's buttons are given: by the keyboard and the controllers, or from a
@@ -110,12 +118,12 @@ struct Recent {
   friend bool operator==(const Recent&, const Recent&) = default;
 };
 
-// Where the disassembly's stats window sits over the game, in the window's points;
-// nothing where Snaggles places it.
+// Where the disassembly's stats window sits, its top-left corner in points: on the
+// desktop for the window of its own, in the game's window for the attached one;
+// nothing where Snaggles places it — beside the game's window, or at its top right.
 struct StatsPlace {
   std::optional<float> x;
   std::optional<float> y;
-  bool collapsed = false;
   friend bool operator==(const StatsPlace&, const StatsPlace&) = default;
 };
 
@@ -128,6 +136,7 @@ struct Settings {
   player::Interlace interlace = player::Interlace::Weave;
   bool sound = true;
   unsigned windowSize = 3;  // the window, in multiples of the picture, 1 to 6
+  bool pauseInBackground = false;  // the game pauses while Snaggles is not the active application
   // [controls]
   std::string mapping;  // the controller mapping's file; empty takes the user files' or the built-in one
   Replay replay = Replay::Off;
@@ -149,7 +158,10 @@ struct Settings {
   unsigned threads = 0;      // 0: two fewer than the machine's cores
   unsigned resumeAt = 50;    // percent, 0 to 100
   // [stats window]
-  StatsPlace stats;
+  bool statsAttached = false;  // the stats drawn in the game's window rather than a window of their own
+  StatsPlace stats;            // the window of their own, on the desktop
+  StatsPlace statsInGame;      // the attached window, in the game's window
+  bool statsCollapsed = false;  // the attached window is collapsed to its title bar
   // [diagnostics]
   bool checkLines = false;   // `--ppu-verify`
   bool compareGpu = false;   // `--gpu-verify`
@@ -168,6 +180,7 @@ enum class Setting : std::uint8_t {
   Interlace,
   Sound,
   WindowSize,
+  PauseInBackground,
   Mapping,
   Replay,  // the mode and its path together
   Record,

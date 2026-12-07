@@ -59,6 +59,7 @@ void visitSetting(Setting setting, Visit&& visit) {
     case Setting::Interlace: visit(&Settings::interlace); break;
     case Setting::Sound: visit(&Settings::sound); break;
     case Setting::WindowSize: visit(&Settings::windowSize); break;
+    case Setting::PauseInBackground: visit(&Settings::pauseInBackground); break;
     case Setting::Mapping: visit(&Settings::mapping); break;
     case Setting::Replay:
       visit(&Settings::replay);
@@ -77,7 +78,12 @@ void visitSetting(Setting setting, Visit&& visit) {
     case Setting::BufferFolder: visit(&Settings::bufferFolder); break;
     case Setting::Threads: visit(&Settings::threads); break;
     case Setting::ResumeAt: visit(&Settings::resumeAt); break;
-    case Setting::StatsPlace: visit(&Settings::stats); break;
+    case Setting::StatsPlace:
+      visit(&Settings::statsAttached);
+      visit(&Settings::stats);
+      visit(&Settings::statsInGame);
+      visit(&Settings::statsCollapsed);
+      break;
     case Setting::CheckLines: visit(&Settings::checkLines); break;
     case Setting::CompareGpu: visit(&Settings::compareGpu); break;
     case Setting::StopAfter: visit(&Settings::stopAfter); break;
@@ -116,6 +122,8 @@ void readLine(Settings& s, std::string_view section, std::string_view name, std:
       if (const auto size = readWhole(value); size && *size >= 1u && *size <= 6u) {
         s.windowSize = static_cast<unsigned>(*size);
       }
+    } else if (name == "pause in background") {
+      if (const auto on = readSwitch(value)) s.pauseInBackground = *on;
     }
   } else if (section == "controls") {
     if (name == "mapping") {
@@ -160,15 +168,21 @@ void readLine(Settings& s, std::string_view section, std::string_view name, std:
       if (const auto percent = readWhole(value); percent && *percent <= 100u) s.resumeAt = static_cast<unsigned>(*percent);
     }
   } else if (section == "stats window") {
-    if (name == "x" || name == "y") {
-      std::optional<float>& place = name == "x" ? s.stats.x : s.stats.y;
+    std::optional<float>* const place = name == "x"            ? &s.stats.x
+                                        : name == "y"            ? &s.stats.y
+                                        : name == "in game x"    ? &s.statsInGame.x
+                                        : name == "in game y"    ? &s.statsInGame.y
+                                                                 : nullptr;
+    if (place != nullptr) {
       if (value == "automatic") {
-        place.reset();
+        place->reset();
       } else if (const auto points = readPoints(value)) {
-        place = *points;
+        *place = *points;
       }
+    } else if (name == "attached") {
+      if (const auto on = readSwitch(value)) s.statsAttached = *on;
     } else if (name == "collapsed") {
-      if (const auto on = readSwitch(value)) s.stats.collapsed = *on;
+      if (const auto on = readSwitch(value)) s.statsCollapsed = *on;
     }
   } else if (section == "diagnostics") {
     if (name == "check lines") {
@@ -192,7 +206,7 @@ void readLine(Settings& s, std::string_view section, std::string_view name, std:
 const std::vector<Setting>& allSettings() {
   static const std::vector<Setting> every = {
       Setting::Region,        Setting::Vsync,        Setting::Interlace,   Setting::Sound,
-      Setting::WindowSize,    Setting::Mapping,      Setting::Replay,      Setting::Record,
+      Setting::WindowSize,    Setting::PauseInBackground, Setting::Mapping,      Setting::Replay,      Setting::Record,
       Setting::RecordFolder,  Setting::PictureThread, Setting::SoundThread, Setting::Gpu,
       Setting::GitRepository, Setting::CommitEachSession, Setting::Ram,   Setting::Files,
       Setting::Snapshots,     Setting::BufferFolder, Setting::Threads,     Setting::ResumeAt,
@@ -248,6 +262,7 @@ std::string writeSettings(const Settings& s) {
                                                                    : "off");
   line("sound", switchText(s.sound));
   line("window size", std::to_string(s.windowSize));
+  line("pause in background", switchText(s.pauseInBackground));
   out += "[controls]\n";
   line("mapping", s.mapping.empty() ? "automatic" : s.mapping);
   line("replay", s.replay == Replay::Off ? "off" : s.replay == Replay::Script ? "script" : "folder");
@@ -269,9 +284,12 @@ std::string writeSettings(const Settings& s) {
   line("threads", s.threads == 0u ? std::string("automatic") : std::to_string(s.threads));
   line("resume at", std::to_string(s.resumeAt));
   out += "[stats window]\n";
+  line("attached", switchText(s.statsAttached));
   line("x", pointsText(s.stats.x));
   line("y", pointsText(s.stats.y));
-  line("collapsed", switchText(s.stats.collapsed));
+  line("in game x", pointsText(s.statsInGame.x));
+  line("in game y", pointsText(s.statsInGame.y));
+  line("collapsed", switchText(s.statsCollapsed));
   out += "[diagnostics]\n";
   line("check lines", switchText(s.checkLines));
   line("compare gpu", switchText(s.compareGpu));

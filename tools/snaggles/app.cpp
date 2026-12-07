@@ -5,6 +5,7 @@
 #include <iostream>
 #include <span>
 #include <string>
+#include <system_error>
 #include <utility>
 
 #include "SDL3/SDL.h"
@@ -12,7 +13,13 @@
 #include "player/display.h"
 #include "player/user_files.h"
 #include "snaggles/dialogs.h"
+#include "snaggles/history.h"
+#include "snaggles/menu_drawn.h"
 #include "snaggles/menu_platform.h"
+#include "snaggles/new_disassembly_view.h"
+#include "snaggles/project.h"
+#include "snaggles/sha1.h"
+#include "snaggles/stats_view.h"
 
 namespace snaggletooth::snaggles {
 namespace {
@@ -21,12 +28,23 @@ namespace {
 constexpr unsigned kWidth = 256u;
 constexpr unsigned kShortHeight = 224u;
 
-// The Settings window, in points.
+// Snaggles's own windows, in points.
 constexpr int kSettingsWidth = 680;
 constexpr int kSettingsHeight = 480;
+constexpr int kNewDisassemblyWidth = 480;
+constexpr int kNewDisassemblyHeight = 200;
+constexpr int kStatsWidth = 460;
+constexpr int kStatsHeight = 190;
+constexpr int kStatsGap = 12;  // between the game's window and the stats window it opens beside
+constexpr std::uint64_t kStatsFrameNanos = 1'000'000'000u / 10u;
 
-constexpr std::uint64_t kSettingsFrameNanos = 1'000'000'000u / 60u;
+constexpr std::uint64_t kOwnFrameNanos = 1'000'000'000u / 60u;
 constexpr std::uint64_t kMenusNanos = 50'000'000u;
+
+// What the close calls the session's commit while it runs, and what the close
+// panel says happens once it is done.
+constexpr const char* kCommitStep = "committing the session";
+constexpr const char* kClosingNote = "The game will close when done.";
 
 // A chord as the menus carry it, its key as SDL names it.
 MenuChord menuChordOf(const player::Chord& chord) {
@@ -39,7 +57,12 @@ std::string alertText(std::string text) {
   return text;
 }
 
-std::string quoted(const std::filesystem::path& path) { return "“" + path.filename().string() + "”"; }
+std::string quoted(const std::filesystem::path& path) {
+  const std::filesystem::path named = path.has_filename() ? path : path.parent_path();
+  return "“" + named.filename().string() + "”";
+}
+
+void show(const Alert& said, SDL_Window* parent) { alert(said.title, said.text, parent); }
 
 // The directory Snaggles's executable is in, where snes_render and snes_verify sit
 // beside it for a disassembly to run. SDL's base path is that directory, except in
@@ -55,7 +78,85 @@ std::filesystem::path commandsDirectory() {
   return directory;
 }
 
+// `git` with `arguments`, its standard error and output read together, waited for.
+GitResult runGit(const std::vector<std::string>& arguments) {
+  std::vector<const char*> argv;
+  argv.reserve(arguments.size() + 2u);
+  argv.push_back("git");
+  for (const std::string& argument : arguments) argv.push_back(argument.c_str());
+  argv.push_back(nullptr);
+  const SDL_PropertiesID properties = SDL_CreateProperties();
+  SDL_SetPointerProperty(properties, SDL_PROP_PROCESS_CREATE_ARGS_POINTER, argv.data());
+  SDL_SetNumberProperty(properties, SDL_PROP_PROCESS_CREATE_STDIN_NUMBER, SDL_PROCESS_STDIO_NULL);
+  SDL_SetNumberProperty(properties, SDL_PROP_PROCESS_CREATE_STDOUT_NUMBER, SDL_PROCESS_STDIO_APP);
+  SDL_SetBooleanProperty(properties, SDL_PROP_PROCESS_CREATE_STDERR_TO_STDOUT_BOOLEAN, true);
+  SDL_Process* const process = SDL_CreateProcessWithProperties(properties);
+  SDL_DestroyProperties(properties);
+  GitResult result;
+  if (process == nullptr) return result;
+  std::size_t size = 0;
+  int status = -1;
+  if (void* const output = SDL_ReadProcess(process, &size, &status)) {
+    result.output.assign(static_cast<const char*>(output), size);
+    SDL_free(output);
+  }
+  result.status = status;
+  SDL_DestroyProcess(process);
+  return result;
+}
+
+// The bytes of the files Snaggles writes from a string.
+std::span<const std::uint8_t> bytesOf(const std::string& text) {
+  return {reinterpret_cast<const std::uint8_t*>(text.data()), text.size()};
+}
+
 }  // namespace
+
+// ---- Snaggles's own windows ----------------------------------------------------
+
+bool OwnWindow::open(const char* title, int width, int height, SDL_WindowFlags flags, std::string& error) {
+  window = SDL_CreateWindow(title, width, height, flags | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+  if (window == nullptr) {
+    error = SDL_GetError();
+    return false;
+  }
+  renderer = SDL_CreateRenderer(window, nullptr);
+  if (renderer == nullptr) {
+    error = SDL_GetError();
+    close();
+    return false;
+  }
+  SDL_SetRenderVSync(renderer, 0);
+  try {
+    host = std::make_unique<player::PanelHost>(window, renderer, nullptr, SDL_GPU_TEXTUREFORMAT_INVALID);
+  } catch (const std::exception& e) {
+    error = e.what();
+    close();
+    return false;
+  }
+  // The host scales its text by the window's pixel density, which a game's window,
+  // a pixel to a point, leaves at one; this window draws at the display's density,
+  // which Dear ImGui's framebuffer scale already carries, so its text keeps its own
+  // size. The host left its context current.
+  ImGui::GetStyle().FontScaleDpi = 1.0f;
+  drawnAt = 0;
+  SDL_RaiseWindow(window);
+  return true;
+}
+
+void OwnWindow::close() {
+  host.reset();
+  if (renderer != nullptr) SDL_DestroyRenderer(renderer);
+  if (window != nullptr) SDL_DestroyWindow(window);
+  renderer = nullptr;
+  window = nullptr;
+}
+
+bool OwnWindow::owns(const SDL_Event& event) const {
+  return window != nullptr && SDL_GetWindowFromEvent(&event) == window;
+}
+
+// ---- the application -----------------------------------------------------------
 
 App::App(player::CommandLine launch) : launch_(std::move(launch)) {
   launchSettings_ = launchOf(launch_);
@@ -70,24 +171,75 @@ App::App(player::CommandLine launch) : launch_(std::move(launch)) {
   }
 }
 
-App::~App() { closeSettings(); }
+App::~App() {
+  SDL_RemoveEventWatch(redrawWhileResized, this);
+  stats_.close();
+  settings_.close();
+  newDisassembly_.close();
+  closeEmptyState();
+  if (window_ != nullptr) SDL_DestroyWindow(window_);
+}
+
+bool SDLCALL App::redrawWhileResized(void* app, SDL_Event* event) {
+  // The expose SDL sends during a live resize carries 1; every other event, from
+  // whatever thread pushed it, is left alone.
+  if (event->type == SDL_EVENT_WINDOW_EXPOSED && event->window.data1 == 1) {
+    static_cast<App*>(app)->redraw(event->window.windowID);
+  }
+  return true;
+}
+
+void App::followBackground() {
+  if (!session_) {
+    backgroundPaused_ = false;
+    return;
+  }
+  const bool active = applicationActive();
+  if (!active && shown().pauseInBackground && !backgroundPaused_ && session_->status().running) {
+    session_->pause();
+    backgroundPaused_ = true;
+  } else if (active && backgroundPaused_) {
+    backgroundPaused_ = false;
+    if (session_->status().resumable) session_->resume();
+  }
+}
+
+void App::redraw(SDL_WindowID window) {
+  if (settings_.isOpen() && SDL_GetWindowID(settings_.window) == window) {
+    settings_.drawnAt = 0;
+    paintSettings();
+  } else if (stats_.isOpen() && SDL_GetWindowID(stats_.window) == window) {
+    stats_.drawnAt = 0;
+    paintStats();
+  }
+}
 
 int App::run() {
   registerEvents();
+  SDL_AddEventWatch(redrawWhileResized, this);
   installMenuBar();
   refreshHotkeys();
+  if (thisPlatform() != Platform::Mac) openEmptyState();
   idle();
   if (!launch_.options.image.empty()) {
-    const std::filesystem::path image = launch_.options.image;
-    queue(applyCommandLine(shown(), launch_), Recent{.kind = Recent::Kind::Game, .path = std::filesystem::absolute(image)});
+    const std::filesystem::path given = std::filesystem::absolute(launch_.options.image);
+    std::error_code error;
+    if (std::filesystem::is_directory(given, error)) {
+      openDisassembly(given);
+    } else {
+      queue(applyCommandLine(shown(), launch_), Recent{.kind = Recent::Kind::Game, .path = given});
+    }
   } else if (thisPlatform() == Platform::Mac) {
     askForFile(Ask::OpenGame, nullptr);
   }
-  while (!quit_) {
+  // A game running when Snaggles is asked to quit is played out to its own end first:
+  // the disassembly's close, its last tree, the save's last write and the commit.
+  for (;;) {
     if (session_) {
       if (!session_->step()) endGame();
       continue;
     }
+    if (quit_) break;
     if (pending_) {
       openPending();
       continue;
@@ -100,7 +252,8 @@ int App::run() {
     }
     idle();
   }
-  closeSettings();
+  settings_.close();
+  newDisassembly_.close();
   return 0;
 }
 
@@ -114,14 +267,34 @@ player::SessionHooks App::hooks() {
   // SDL starts at launch, before any game, so the pads connected then are announced
   // to Snaggles's own loop; each game takes them as it opens.
   hooks.takeConnectedPads = true;
+  // Linux's menu bar is drawn over every game; the stats window over a game being
+  // disassembled.
+  // Linux's menu bar is drawn over every game; the stats over a game being
+  // disassembled while they are attached to its window.
+  if (thisPlatform() == Platform::Linux || disassembly_) hooks.overlay = [this] { return drawOver(); };
+  hooks.closingNote = kClosingNote;
   return hooks;
 }
 
-player::RunOptions App::optionsFor(const std::filesystem::path& image) const {
-  if (!launchApplies_) return runOptionsFor(shown(), image, std::nullopt);
+player::RunOptions App::optionsFor(const std::filesystem::path& image,
+                                   const std::optional<std::filesystem::path>& disassembly) const {
+  if (!launchApplies_ || disassembly) {
+    player::RunOptions options = runOptionsFor(shown(), image, disassembly);
+    if (launchApplies_) options.unthrottled = launch_.options.unthrottled;
+    return options;
+  }
   player::CommandLine line = launch_;
   line.options.image = image.string();
   return applyCommandLine(shown(), line);
+}
+
+bool App::mayReplace(const std::filesystem::path& opening) {
+  if (!session_ || session_->status().closing) return true;
+  const std::string text =
+      disassembly_ ? "Its disassembly finishes first and writes its last tree, which can take a few minutes. " +
+                         quoted(opening) + " opens once it's done."
+                   : quoted(opening) + " opens once it closes.";
+  return confirm("Close " + quoted(running_) + "?", text, "Close and Open", window_);
 }
 
 void App::queue(player::RunOptions options, Recent entry) {
@@ -139,8 +312,29 @@ void App::openPending() {
 void App::open(player::RunOptions options, const Recent& entry) {
   if (options.liveOptions.commands.empty()) options.liveOptions.commands = commandsDirectory();
   const std::filesystem::path image = options.image;
+  disassembly_.reset();
+  commit_.reset();
+  if (entry.kind == Recent::Kind::Disassembly) {
+    disassembly_ = entry.path;
+    // The session's commit, the close's last step, on the disassembly's own thread.
+    if (saved_.commitEachSession) {
+      commit_ = std::make_shared<CommitReport>();
+      options.liveOptions.closingStepName = kCommitStep;
+      options.liveOptions.closingStep = [folder = entry.path, report = commit_](const player::TreeSummary& last) {
+        const Committed done = commitSession(
+            folder, sessionMessage(runRecords(folder), last.files, last.instructions, last.entries), runGit);
+        if (done.started && done.error.empty()) return;
+        const std::lock_guard lock(report->mutex);
+        report->failure = done.started ? done.error : std::string("Git could not be started.");
+      };
+    }
+  }
+  const bool mac = thisPlatform() == Platform::Mac;
   const auto refuse = [&](const std::string& text) {
-    alert(quoted(image) + " Can't Be Opened", alertText(text), nullptr);
+    disassembly_.reset();
+    commit_.reset();
+    alert(quoted(image) + " Can't Be Opened", alertText(text), mac ? nullptr : window_);
+    if (!mac) openEmptyState();
   };
   auto session = std::make_unique<player::GameSession>(options, hooks());
   if (const std::optional<player::Refusal> refused = session->prepare()) return refuse(refused->text);
@@ -156,20 +350,56 @@ void App::open(player::RunOptions options, const Recent& entry) {
     return refuse(refused->text);
   }
   const player::WindowSize size = player::windowSize(kWidth, kShortHeight, options.scale);
-  window_ = SDL_CreateWindow(image.stem().string().c_str(), static_cast<int>(size.width),
-                             static_cast<int>(size.height), session->windowFlags());
-  if (window_ == nullptr) {
-    session.reset();
-    requests_.reset();
-    return refuse(std::string("A window can't be opened: ") + SDL_GetError());
+  if (mac) {
+    window_ = SDL_CreateWindow(image.stem().string().c_str(), static_cast<int>(size.width),
+                               static_cast<int>(size.height), session->windowFlags());
+    if (window_ == nullptr) {
+      session.reset();
+      requests_.reset();
+      return refuse(std::string("A window can't be opened: ") + SDL_GetError());
+    }
+  } else {
+    // The empty state gives the window back. A window drawn through a renderer is
+    // made again for a game drawn on the GPU, and the menu bar set on it again,
+    // since the two cannot share a window one after the other on every platform.
+    closeEmptyState();
+    if (options.gpuPpu || window_ == nullptr) {
+      int x = SDL_WINDOWPOS_UNDEFINED;
+      int y = SDL_WINDOWPOS_UNDEFINED;
+      if (window_ != nullptr) {
+        SDL_GetWindowPosition(window_, &x, &y);
+        SDL_DestroyWindow(window_);
+      }
+      window_ = SDL_CreateWindow(image.stem().string().c_str(), static_cast<int>(size.width),
+                                 static_cast<int>(size.height), 0);
+      if (window_ == nullptr) {
+        session.reset();
+        requests_.reset();
+        std::cerr << "a window can't be opened: " << SDL_GetError() << "\n";
+        quit_ = true;
+        return;
+      }
+      SDL_SetWindowPosition(window_, x, y);
+      attachMenuBar(window_);
+    }
+    SDL_SetWindowTitle(window_, image.stem().string().c_str());
+    SDL_SetWindowSize(window_, static_cast<int>(size.width), static_cast<int>(size.height));
   }
+  gameOnGpu_ = options.gpuPpu;
   session_ = std::move(session);
   if (const std::optional<player::Refusal> refused = session_->open(window_)) {
     session_.reset();
-    SDL_DestroyWindow(window_);
-    window_ = nullptr;
+    if (mac) {
+      SDL_DestroyWindow(window_);
+      window_ = nullptr;
+    }
     requests_.reset();
     return refuse(refused->text);
+  }
+  running_ = entry.path;
+  if (disassembly_) {
+    statsShown_ = true;
+    showStats();
   }
   addRecent(saved_.recent, entry);
   save();
@@ -180,11 +410,39 @@ void App::endGame() {
   static_cast<void>(session_->close());
   session_.reset();
   requests_.reset();
-  if (window_ != nullptr) SDL_DestroyWindow(window_);
-  window_ = nullptr;
+  // The stats window first: away from the Mac it belongs to the game's window.
+  statsShown_ = false;
+  hideStats();
+  if (thisPlatform() == Platform::Mac) {
+    if (window_ != nullptr) SDL_DestroyWindow(window_);
+    window_ = nullptr;
+  } else {
+    if (window_ != nullptr && std::exchange(gameOnGpu_, false)) {
+      // A window the GPU device drew into is made again for the empty state's renderer.
+      int x = SDL_WINDOWPOS_UNDEFINED;
+      int y = SDL_WINDOWPOS_UNDEFINED;
+      SDL_GetWindowPosition(window_, &x, &y);
+      SDL_DestroyWindow(window_);
+      window_ = nullptr;
+      openEmptyState();
+      if (window_ != nullptr) SDL_SetWindowPosition(window_, x, y);
+    } else {
+      openEmptyState();
+    }
+  }
   launchApplies_ = false;
+  const std::shared_ptr<CommitReport> report = std::exchange(commit_, nullptr);
+  disassembly_.reset();
   refreshHotkeys();
   idle();
+  if (report) {
+    std::string failure;
+    {
+      const std::lock_guard lock(report->mutex);
+      failure = report->failure;
+    }
+    if (!failure.empty()) alert("Snaggles Couldn't Save This Session in Git", failure, window_);
+  }
 }
 
 bool App::take(const SDL_Event& event) {
@@ -197,7 +455,7 @@ bool App::take(const SDL_Event& event) {
     return true;
   }
   if (isReopen(event)) {
-    if (!session_ && settingsWindow_ == nullptr) askForFile(Ask::OpenGame, nullptr);
+    if (!session_ && !settings_.isOpen() && !newDisassembly_.isOpen()) askForFile(Ask::OpenGame, nullptr);
     return true;
   }
   if (event.type == SDL_EVENT_QUIT) {
@@ -206,24 +464,81 @@ bool App::take(const SDL_Event& event) {
     pending_.reset();
     return false;
   }
-  if (settingsWindow_ != nullptr && SDL_GetWindowFromEvent(&event) == settingsWindow_) {
+  if (settings_.owns(event)) {
     if (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
-      closeSettings();
+      settings_.close();
+      shownMenus_.reset();
     } else {
-      settingsHost_->event(event);
+      settings_.host->event(event);
     }
     return true;
   }
+  if (stats_.owns(event)) {
+    if (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
+      statsShown_ = false;
+      hideStats();
+    } else if (event.type == SDL_EVENT_WINDOW_MOVED) {
+      // Where the person leaves it is where it opens next time.
+      saved_.stats.x = static_cast<float>(event.window.data1);
+      saved_.stats.y = static_cast<float>(event.window.data2);
+      save();
+    } else {
+      stats_.host->event(event);
+    }
+    return true;
+  }
+  if (newDisassembly_.owns(event)) {
+    if (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
+      newDisassembly_.close();
+      shownMenus_.reset();
+    } else {
+      newDisassembly_.host->event(event);
+    }
+    return true;
+  }
+  const bool ours = window_ != nullptr && SDL_GetWindowFromEvent(&event) == window_;
+  if (ours && chord(event)) return true;
+  // With no game the empty state's context takes the window's events.
+  if (ours && !session_ && emptyHost_ != nullptr) {
+    emptyHost_->event(event);
+    if (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) quit_ = true;
+    return true;
+  }
   // Away from the Mac the window's close button quits, the game ending first.
-  if (thisPlatform() != Platform::Mac && event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED && window_ != nullptr &&
-      SDL_GetWindowFromEvent(&event) == window_) {
+  if (thisPlatform() != Platform::Mac && event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED && ours) {
     quit_ = true;
     pending_.reset();
   }
   return false;
 }
 
+bool App::chord(const SDL_Event& event) {
+  if (thisPlatform() == Platform::Mac || event.type != SDL_EVENT_KEY_DOWN || event.key.repeat) return false;
+  const SDL_Keymod mod = event.key.mod;
+  if ((mod & SDL_KMOD_CTRL) == 0 || (mod & (SDL_KMOD_ALT | SDL_KMOD_SHIFT | SDL_KMOD_GUI)) != 0) return false;
+  switch (event.key.scancode) {
+    case SDL_SCANCODE_O: command(Command::OpenGame, 0); return true;
+    case SDL_SCANCODE_W: command(Command::CloseGame, 0); return true;
+    case SDL_SCANCODE_COMMA: command(Command::Settings, 0); return true;
+    case SDL_SCANCODE_D:
+      if (!disassembly_) return false;
+      command(Command::ToggleStats, 0);
+      return true;
+    case SDL_SCANCODE_Q:
+      if (thisPlatform() != Platform::Linux) return false;
+      command(Command::Quit, 0);
+      return true;
+    default: return false;
+  }
+}
+
 void App::command(Command command, int value) {
+#if defined(__APPLE__)
+  // Going another way from the menus closes a game chooser standing on its own.
+  if (command == Command::NewDisassembly || command == Command::OpenDisassembly || command == Command::OpenRecent) {
+    dismissFreeChooser();
+  }
+#endif
   switch (command) {
     case Command::Settings:
       openSettings();
@@ -231,10 +546,25 @@ void App::command(Command command, int value) {
     case Command::OpenGame:
       askForFile(Ask::OpenGame, window_);
       break;
+    case Command::NewDisassembly:
+      openNewDisassembly();
+      break;
+    case Command::OpenDisassembly:
+      askForFolder(Ask::OpenDisassembly, window_);
+      break;
+    case Command::ToggleStats:
+      if (disassembly_) {
+        statsShown_ = !statsShown_;
+        if (statsShown_) {
+          showStats();
+        } else {
+          hideStats();
+        }
+      }
+      break;
     case Command::OpenRecent: {
       if (value < 0 || static_cast<std::size_t>(value) >= saved_.recent.size()) break;
       const Recent entry = saved_.recent[static_cast<std::size_t>(value)];
-      if (entry.kind != Recent::Kind::Game) break;
       std::error_code error;
       if (!std::filesystem::exists(entry.path, error)) {
         alert(quoted(entry.path) + " Can't Be Found", "It may have been moved or renamed.", window_);
@@ -242,17 +572,39 @@ void App::command(Command command, int value) {
         save();
         break;
       }
-      queue(optionsFor(entry.path), entry);
+      if (!mayReplace(entry.path)) break;
+      if (entry.kind == Recent::Kind::Disassembly) {
+        openDisassembly(entry.path);
+      } else {
+        queue(optionsFor(entry.path, std::nullopt), entry);
+      }
       break;
     }
+    case Command::AttachStats:
+      saved_.statsAttached = !saved_.statsAttached;
+      save();
+      if (disassembly_ && statsShown_) {
+        if (saved_.statsAttached) {
+          hideStats();
+        } else {
+          statsMoving_ = false;
+          showStats();
+        }
+      }
+      break;
     case Command::ClearRecent:
       saved_.recent.clear();
       save();
       break;
     case Command::CloseWindow:
     case Command::CloseGame:
-      if (settingsWindow_ != nullptr && SDL_GetKeyboardFocus() == settingsWindow_) {
-        closeSettings();
+      if (settings_.isOpen() && SDL_GetKeyboardFocus() == settings_.window) {
+        settings_.close();
+      } else if (newDisassembly_.isOpen() && SDL_GetKeyboardFocus() == newDisassembly_.window) {
+        newDisassembly_.close();
+      } else if (stats_.isOpen() && SDL_GetKeyboardFocus() == stats_.window) {
+        statsShown_ = false;
+        hideStats();
       } else if (session_) {
         session_->requestStop();
       }
@@ -284,6 +636,7 @@ void App::command(Command command, int value) {
       Settings after = shown();
       after.windowSize = static_cast<unsigned>(value);
       change(after);
+      if (!session_) sizeEmptyWindow();
       break;
     }
     default:
@@ -295,13 +648,30 @@ void App::command(Command command, int value) {
 void App::answered(const Answer& answer) {
   if (!answer.path) {
     if (!answer.error.empty()) std::cerr << "the chooser could not be shown: " << answer.error << "\n";
+    if (answer.ask == Ask::FirstGame) firstGameFor_.reset();
     return;
   }
   const std::filesystem::path& path = *answer.path;
   Settings after = shown();
   switch (answer.ask) {
     case Ask::OpenGame:
-      queue(optionsFor(path), Recent{.kind = Recent::Kind::Game, .path = path});
+      if (!mayReplace(path)) return;
+      queue(optionsFor(path, std::nullopt), Recent{.kind = Recent::Kind::Game, .path = path});
+      return;
+    case Ask::DisassemblyGame:
+      newChoice_.game = path;
+      return;
+    case Ask::DisassemblyFolder:
+      newChoice_.folder = path;
+      return;
+    case Ask::OpenDisassembly:
+      if (!mayReplace(path)) return;
+      openDisassembly(path);
+      return;
+    case Ask::FirstGame:
+      if (const std::optional<std::filesystem::path> folder = std::exchange(firstGameFor_, std::nullopt)) {
+        if (makeDisassembly(path, *folder)) openDisassembly(*folder);
+      }
       return;
     case Ask::Mapping:
       after.mapping = path.string();
@@ -344,10 +714,8 @@ void App::change(const Settings& after) {
 
 void App::save() {
   if (!filesRoot_) return;
-  const std::string text = writeSettings(saved_);
   try {
-    player::UserFiles(*filesRoot_).write(
-        kSettingsName, std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(text.data()), text.size()));
+    player::UserFiles(*filesRoot_).write(kSettingsName, bytesOf(writeSettings(saved_)));
   } catch (const std::exception& e) {
     std::cerr << "the settings could not be written: " << e.what() << "\n";
   }
@@ -359,11 +727,17 @@ void App::idle() {
     menusAt_ = now;
     const MenuState state = menuState();
     if (!shownMenus_ || state != *shownMenus_) {
-      updateMenuBar(menuBar(state, thisPlatform()));
+      std::vector<Menu> bar = menuBar(state, thisPlatform());
+      updateMenuBar(bar);
+      drawnBar_ = std::move(bar);
       shownMenus_ = state;
     }
   }
   paintSettings();
+  paintNewDisassembly();
+  paintStats();
+  followBackground();
+  if (!session_) paintEmptyState();
 }
 
 MenuState App::menuState() const {
@@ -377,11 +751,16 @@ MenuState App::menuState() const {
     state.disassembling = status.disassembling;
     state.speed = session_->speed();
   }
+  state.statsShown = state.disassembling && statsShown_;
+  state.statsAttached = saved_.statsAttached;
   state.scale = shown().windowSize;
-  state.recent = recentTitles(saved_.recent);
+  state.recent = recentEntries(saved_.recent);
   if (!hotkeys_.pause.empty()) state.pauseChord = menuChordOf(hotkeys_.pause.front());
   if (!hotkeys_.reset.empty()) state.resetChord = menuChordOf(hotkeys_.reset.front());
-  state.ownWindowFocused = settingsWindow_ != nullptr && SDL_GetKeyboardFocus() == settingsWindow_;
+  const SDL_Window* const focused = SDL_GetKeyboardFocus();
+  state.ownWindowFocused = (settings_.isOpen() && focused == settings_.window) ||
+                           (newDisassembly_.isOpen() && focused == newDisassembly_.window) ||
+                           (stats_.isOpen() && focused == stats_.window);
   return state;
 }
 
@@ -403,74 +782,309 @@ bool App::menuTakes(const player::Chord& chord) const {
   return carried(hotkeys_.pause) || carried(hotkeys_.reset);
 }
 
-void App::openSettings() {
-  if (settingsWindow_ != nullptr) {
-    SDL_RaiseWindow(settingsWindow_);
-    return;
-  }
-  settingsWindow_ = SDL_CreateWindow("Settings", kSettingsWidth, kSettingsHeight,
-                                     SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
-  if (settingsWindow_ == nullptr) {
-    alert("The Settings Window Can't Be Opened", SDL_GetError(), window_);
-    return;
-  }
-  settingsRenderer_ = SDL_CreateRenderer(settingsWindow_, nullptr);
-  if (settingsRenderer_ == nullptr) {
-    alert("The Settings Window Can't Be Opened", SDL_GetError(), window_);
-    closeSettings();
-    return;
-  }
-  SDL_SetRenderVSync(settingsRenderer_, 0);
-  try {
-    settingsHost_ = std::make_unique<player::PanelHost>(settingsWindow_, settingsRenderer_, nullptr,
-                                                        SDL_GPU_TEXTUREFORMAT_INVALID);
-  } catch (const std::exception& e) {
-    alert("The Settings Window Can't Be Opened", e.what(), window_);
-    closeSettings();
-    return;
-  }
-  // The host scales its text by the window's pixel density, which a game's window,
-  // a pixel to a point, leaves at one; this window draws at the display's density,
-  // which Dear ImGui's framebuffer scale already carries, so its text keeps its own
-  // size. The host left its context current.
-  ImGui::GetStyle().FontScaleDpi = 1.0f;
-  settingsEdits_ = SettingsEdits{};
-  settingsDrawnAt_ = 0;
-  SDL_RaiseWindow(settingsWindow_);
-  shownMenus_.reset();
-}
+// ---- the Settings and New Disassembly windows ------------------------------------
 
-void App::closeSettings() {
-  settingsHost_.reset();
-  if (settingsRenderer_ != nullptr) SDL_DestroyRenderer(settingsRenderer_);
-  if (settingsWindow_ != nullptr) SDL_DestroyWindow(settingsWindow_);
-  settingsRenderer_ = nullptr;
-  settingsWindow_ = nullptr;
+void App::openSettings() {
+  if (settings_.isOpen()) {
+    SDL_RaiseWindow(settings_.window);
+    return;
+  }
+  std::string error;
+  if (!settings_.open("Settings", kSettingsWidth, kSettingsHeight, SDL_WINDOW_RESIZABLE, error)) {
+    alert("The Settings Window Can't Be Opened", error, window_);
+    return;
+  }
+  settingsEdits_ = SettingsEdits{};
   shownMenus_.reset();
 }
 
 void App::paintSettings() {
-  if (settingsWindow_ == nullptr) return;
+  if (!settings_.isOpen()) return;
   const std::uint64_t now = SDL_GetTicksNS();
-  if (now - settingsDrawnAt_ < kSettingsFrameNanos) return;
-  settingsDrawnAt_ = now;
+  if (now - settings_.drawnAt < kOwnFrameNanos) return;
+  settings_.drawnAt = now;
   const SettingsView view{.gameOpen = session_ != nullptr,
                           .disassembling = session_ && session_->status().disassembling,
                           .cores = static_cast<unsigned>(std::max(SDL_GetNumLogicalCPUCores(), 1))};
-  settingsHost_->begin();
+  settings_.host->begin();
   const SettingsActions did = drawSettings(shown(), settingsEdits_, view);
-  SDL_SetRenderDrawColor(settingsRenderer_, 28, 28, 32, 255);
-  SDL_RenderClear(settingsRenderer_);
-  settingsHost_->end(settingsRenderer_);
-  SDL_RenderPresent(settingsRenderer_);
+  SDL_SetRenderDrawColor(settings_.renderer, 28, 28, 32, 255);
+  SDL_RenderClear(settings_.renderer);
+  settings_.host->end(settings_.renderer);
+  SDL_RenderPresent(settings_.renderer);
   if (did.changed) change(*did.changed);
   if (did.choose) {
     const bool file = *did.choose == Ask::Mapping || *did.choose == Ask::ReplayScript;
     if (file) {
-      askForFile(*did.choose, settingsWindow_);
+      askForFile(*did.choose, settings_.window);
     } else {
-      askForFolder(*did.choose, settingsWindow_);
+      askForFolder(*did.choose, settings_.window);
     }
+  }
+}
+
+void App::openNewDisassembly() {
+  if (newDisassembly_.isOpen()) {
+    SDL_RaiseWindow(newDisassembly_.window);
+    return;
+  }
+  std::string error;
+  if (!newDisassembly_.open("New Disassembly", kNewDisassemblyWidth, kNewDisassemblyHeight, 0, error)) {
+    alert("The New Disassembly Window Can't Be Opened", error, window_);
+    return;
+  }
+  newChoice_ = NewDisassemblyChoice{};
+  shownMenus_.reset();
+}
+
+void App::paintNewDisassembly() {
+  if (!newDisassembly_.isOpen()) return;
+  const std::uint64_t now = SDL_GetTicksNS();
+  if (now - newDisassembly_.drawnAt < kOwnFrameNanos) return;
+  newDisassembly_.drawnAt = now;
+  newDisassembly_.host->begin();
+  const NewDisassemblyActions did = drawNewDisassembly(newChoice_);
+  SDL_SetRenderDrawColor(newDisassembly_.renderer, 28, 28, 32, 255);
+  SDL_RenderClear(newDisassembly_.renderer);
+  newDisassembly_.host->end(newDisassembly_.renderer);
+  SDL_RenderPresent(newDisassembly_.renderer);
+  if (did.chooseGame) askForFile(Ask::DisassemblyGame, newDisassembly_.window);
+  if (did.chooseFolder) askForFolder(Ask::DisassemblyFolder, newDisassembly_.window);
+  if (did.cancel) {
+    newDisassembly_.close();
+    shownMenus_.reset();
+  }
+  if (did.create && newChoice_.game && newChoice_.folder) {
+    const std::filesystem::path game = *newChoice_.game;
+    const std::filesystem::path folder = *newChoice_.folder;
+    if (mayReplace(folder) && makeDisassembly(game, folder)) {
+      newDisassembly_.close();
+      shownMenus_.reset();
+      openDisassembly(folder);
+    }
+  }
+}
+
+// ---- disassemblies -------------------------------------------------------------
+
+void App::openDisassembly(const std::filesystem::path& folder) {
+  ProjectRefusal refusal = ProjectRefusal::None;
+  std::string game;
+  const std::optional<Project> project = openProject(folder, refusal, game);
+  if (!project) {
+    show(alertFor(refusal, folder, game), window_);
+    if (refusal == ProjectRefusal::NotYet) {
+      firstGameFor_ = folder;
+      askForFile(Ask::FirstGame, window_);
+    }
+    return;
+  }
+  queue(optionsFor(projectImage(*project), folder), Recent{.kind = Recent::Kind::Disassembly, .path = folder});
+}
+
+bool App::makeDisassembly(const std::filesystem::path& game, const std::filesystem::path& folder) {
+  SDL_Window* const parent = newDisassembly_.isOpen() ? newDisassembly_.window : window_;
+  const std::optional<std::vector<std::uint8_t>> rom = readBytes(game);
+  if (!rom) {
+    alert(quoted(game) + " Can't Be Opened", "Snaggles couldn't read it.", parent);
+    return false;
+  }
+  const std::string name = game.filename().string();
+  const FolderCheck check = checkFolder(folder, *rom, name);
+  if (check == FolderCheck::AnotherGame || check == FolderCheck::NotEmpty) {
+    show(alertFor(check, folder), parent);
+    return false;
+  }
+  // The game's copy, under its own file name, unless the folder holds it already.
+  const std::filesystem::path copy = folder / name;
+  std::error_code error;
+  if (!std::filesystem::exists(copy, error)) {
+    std::filesystem::copy_file(game, copy, error);
+    if (error) {
+      alert(quoted(game) + " Can't Be Copied", error.message(), parent);
+      return false;
+    }
+  }
+  // The project file, from the copy read back, unless the folder has one of this game.
+  if (projectFiles(folder).empty()) {
+    const std::optional<std::vector<std::uint8_t>> copied = readBytes(copy);
+    if (!copied) {
+      alert(quoted(copy) + " Can't Be Read", "Snaggles couldn't read the game's copy.", parent);
+      return false;
+    }
+    const Project project{.folder = folder, .game = name, .sha1 = gameHash(*copied)};
+    try {
+      player::UserFiles(folder).write(projectFileFor(folder).filename().string(), bytesOf(writeProject(project)));
+    } catch (const std::exception& e) {
+      alert(quoted(folder) + " Can't Be Written To", e.what(), parent);
+      return false;
+    }
+  }
+  const Created created = createHistory(folder, name, saved_.gitRepository, runGit);
+  if (!created.started && !gitUnavailableSaid_) {
+    gitUnavailableSaid_ = true;
+    alert("Git Isn't Available", "This disassembly has no history. Install Git to keep one.", parent);
+  } else if (!created.error.empty()) {
+    alert("Snaggles Couldn't Save This Session in Git", created.error, parent);
+  }
+  return true;
+}
+
+// ---- over the game -------------------------------------------------------------
+
+float App::drawOver() {
+  float band = 0.0f;
+  if (thisPlatform() == Platform::Linux) {
+    const DrawnBar bar = drawMenuBar(drawnBar_);
+    // A command is taken between two runs of the machine, as a chord is.
+    if (bar.chosen) pushCommand(bar.chosen->command, bar.chosen->value);
+    band = bar.height;
+  }
+  if (disassembly_ && statsShown_ && saved_.statsAttached) drawAttached();
+  return band;
+}
+
+void App::drawAttached() {
+  const std::optional<player::LiveStatus> status = session_ ? session_->disassembly() : std::nullopt;
+  if (!status) return;
+  StatsPlace place = saved_.statsInGame;
+  bool collapsed = saved_.statsCollapsed;
+  const StatsActions did = drawAttachedStats(statsOf(*status, session_->rate(), session_->disassemblyText()), place,
+                                             collapsed, statsMoving_);
+  if (did.closed) {
+    statsShown_ = false;
+    shownMenus_.reset();
+  }
+  if (did.moved) {
+    saved_.statsInGame = place;
+    saved_.statsCollapsed = collapsed;
+    save();
+  }
+}
+
+// ---- the disassembly's stats window ------------------------------------------------
+
+void App::showStats() {
+  // Attached, the stats are drawn over the game by `drawOver`.
+  if (stats_.isOpen() || !disassembly_ || window_ == nullptr || saved_.statsAttached) return;
+  // A utility window away from the Mac, which those platforms keep above the game's
+  // window it belongs to; on the Mac a floating window, set below.
+  const SDL_WindowFlags flags =
+      SDL_WINDOW_RESIZABLE | (thisPlatform() == Platform::Mac ? SDL_WindowFlags{0} : SDL_WINDOW_UTILITY);
+  std::string error;
+  if (!stats_.open("Disassembly", kStatsWidth, kStatsHeight, flags, error)) {
+    std::cerr << "the disassembly's stats window can't be opened: " << error << "\n";
+    statsShown_ = false;
+    return;
+  }
+  if (thisPlatform() == Platform::Mac) {
+#if defined(__APPLE__)
+    floatOverSnaggles(stats_.window);
+#endif
+  } else {
+    SDL_SetWindowParent(stats_.window, window_);
+  }
+  if (saved_.stats.x && saved_.stats.y) {
+    SDL_SetWindowPosition(stats_.window, static_cast<int>(*saved_.stats.x), static_cast<int>(*saved_.stats.y));
+  } else {
+    // Beside the game's window, at its right edge.
+    int x = 0;
+    int y = 0;
+    int width = 0;
+    int height = 0;
+    if (SDL_GetWindowPosition(window_, &x, &y) && SDL_GetWindowSize(window_, &width, &height)) {
+      SDL_SetWindowPosition(stats_.window, x + width + kStatsGap, y);
+    }
+  }
+  // The game keeps the keyboard.
+  SDL_RaiseWindow(window_);
+  shownMenus_.reset();
+}
+
+void App::hideStats() {
+  stats_.close();
+  shownMenus_.reset();
+}
+
+void App::paintStats() {
+  if (!stats_.isOpen() || !session_) return;
+  const std::uint64_t now = SDL_GetTicksNS();
+  if (now - stats_.drawnAt < kStatsFrameNanos) return;
+  stats_.drawnAt = now;
+  const std::optional<player::LiveStatus> status = session_->disassembly();
+  if (!status) return;
+  stats_.host->begin();
+  drawStats(statsOf(*status, session_->rate(), session_->disassemblyText()));
+  SDL_SetRenderDrawColor(stats_.renderer, 28, 28, 32, 255);
+  SDL_RenderClear(stats_.renderer);
+  stats_.host->end(stats_.renderer);
+  SDL_RenderPresent(stats_.renderer);
+}
+
+// ---- the empty state, away from the Mac ------------------------------------------
+
+void App::openEmptyState() {
+  const player::WindowSize size = player::windowSize(kWidth, kShortHeight, shown().windowSize);
+  if (window_ == nullptr) {
+    window_ = SDL_CreateWindow("Snaggles", static_cast<int>(size.width), static_cast<int>(size.height), 0);
+    if (window_ == nullptr) {
+      std::cerr << "a window can't be opened: " << SDL_GetError() << "\n";
+      quit_ = true;
+      return;
+    }
+    attachMenuBar(window_);
+  }
+  SDL_SetWindowTitle(window_, "Snaggles");
+  if (emptyRenderer_ == nullptr) emptyRenderer_ = SDL_CreateRenderer(window_, nullptr);
+  if (emptyRenderer_ == nullptr) {
+    std::cerr << "the window can't be drawn into: " << SDL_GetError() << "\n";
+    return;
+  }
+  SDL_SetRenderVSync(emptyRenderer_, 0);
+  if (emptyHost_ == nullptr) {
+    try {
+      emptyHost_ = std::make_unique<player::PanelHost>(window_, emptyRenderer_, nullptr, SDL_GPU_TEXTUREFORMAT_INVALID);
+    } catch (const std::exception& e) {
+      std::cerr << "the window's menus and buttons can't be drawn: " << e.what() << "\n";
+      return;
+    }
+  }
+  emptyHost_->scaleText(player::panelTextScale(shown().windowSize));
+  sizeEmptyWindow();
+}
+
+void App::closeEmptyState() {
+  emptyHost_.reset();
+  if (emptyRenderer_ != nullptr) SDL_DestroyRenderer(emptyRenderer_);
+  emptyRenderer_ = nullptr;
+}
+
+void App::sizeEmptyWindow() {
+  if (window_ == nullptr || session_) return;
+  const player::WindowSize size = player::windowSize(kWidth, kShortHeight, shown().windowSize);
+  SDL_SetWindowSize(window_, static_cast<int>(size.width),
+                    static_cast<int>(size.height) + static_cast<int>(emptyTop_ + 0.5f));
+  if (emptyHost_ != nullptr) emptyHost_->scaleText(player::panelTextScale(shown().windowSize));
+}
+
+void App::paintEmptyState() {
+  if (emptyHost_ == nullptr || emptyRenderer_ == nullptr) return;
+  emptyHost_->begin();
+  float top = 0.0f;
+  if (thisPlatform() == Platform::Linux) {
+    const DrawnBar bar = drawMenuBar(drawnBar_);
+    if (bar.chosen) pushCommand(bar.chosen->command, bar.chosen->value);
+    top = bar.height;
+  }
+  const std::optional<MenuCommand> chosen = drawEmptyState(recentTitles(saved_.recent), top);
+  if (chosen) pushCommand(chosen->command, chosen->value);
+  SDL_SetRenderDrawColor(emptyRenderer_, 28, 28, 32, 255);
+  SDL_RenderClear(emptyRenderer_);
+  emptyHost_->end(emptyRenderer_);
+  SDL_RenderPresent(emptyRenderer_);
+  if (top != emptyTop_) {
+    emptyTop_ = top;
+    sizeEmptyWindow();
   }
 }
 

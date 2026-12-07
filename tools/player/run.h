@@ -85,6 +85,18 @@ struct SessionHooks {
   // session existed has had their arrival announced to it instead; off, the
   // session takes each pad as its arrival reaches the session.
   bool takeConnectedPads = false;
+  // Drawn with Dear ImGui over the picture at every present, in the game window's
+  // own context, which takes every event of the window: a host's windows inside
+  // the game's. Called inside the frame, before the disassembly's panel where it
+  // is up, so the panel lies over what it draws. Answers the band at the top of
+  // the window, in the window's pixels, that the picture leaves to it — a menu bar
+  // drawn there — or 0; the window grows by the band and the picture is drawn
+  // under it. Empty, the session draws nothing of the host's and makes no
+  // context for it.
+  std::function<float()> overlay;
+  // The close panel's last line, what happens once the disassembly's close is
+  // done; empty keeps `The application will exit when done.`
+  std::string closingNote;
 };
 
 // Where a session's game stands, for a host's menu.
@@ -193,6 +205,12 @@ class GameSession {
   [[nodiscard]] SessionStatus status() const;
   // The resolved reset and pause chords of the run's mapping; empty before `build`.
   [[nodiscard]] HotkeyMap hotkeys() const;
+  // One look at the disassembly beside the game, and its status as one phrase
+  // (`LiveDisassembly::status`, `statusText`); nothing without `--disasm`.
+  [[nodiscard]] std::optional<LiveStatus> disassembly() const;
+  [[nodiscard]] std::string disassemblyText() const;
+  // The rate the title last showed, `60.1 fps`; empty before the first.
+  [[nodiscard]] std::string rate() const;
 
  private:
   // A run's closing lines and its status lines go to standard error under the

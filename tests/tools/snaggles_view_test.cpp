@@ -1,16 +1,26 @@
-// Snaggles's Settings window, drawn and clicked in a Dear ImGui context with no
-// backend: each tab's copy, the line a next-game setting carries while a game is
-// open, the boxes and buttons answered, the thread boxes while a disassembly is
-// open, and a size field that does not read.
+// Snaggles's views, drawn and clicked in a Dear ImGui context with no backend:
+// the Settings window — each tab's copy, the line a next-game setting carries
+// while a game is open, the boxes and buttons answered, the thread boxes while a
+// disassembly is open, and a size field that does not read; Linux's drawn menu
+// bar and the window's empty state; the New Disassembly window; and the
+// disassembly's stats in their own window and attached to the game's, with the
+// attached one's collapse, close and move.
 
 #include <algorithm>
+#include <filesystem>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include "gtest/gtest.h"
 #include "imgui.h"
+#include "player/live_disasm.h"
 #include "player/panel.h"
+#include "snaggles/menu.h"
+#include "snaggles/menu_drawn.h"
+#include "snaggles/new_disassembly_view.h"
 #include "snaggles/settings_view.h"
+#include "snaggles/stats_view.h"
 
 namespace snaggletooth::snaggles {
 namespace {
@@ -91,7 +101,8 @@ TEST(SnagglesSettingsView, EachTabDrawsItsCopy) {
        {"Region:", "Automatic uses the region the game declares.", "Sync to Display:",
         "Automatic syncs when your display's refresh rate is within 1% of the console's.", "Interlaced Games:",
         "Weave shows the full picture. Bob avoids combing in motion. Off shows each field at half height.",
-        "Play Sound", "Window Size:"}},
+        "Play Sound", "Window Size:", "Pause When Snaggles Is in the Background",
+        "The game pauses when you switch to another app, and resumes when you come back."}},
       {SettingsTab::Controls,
        {"Controller Mapping:",
         "Automatic uses default.snagpad in your Snaggles files if it's there, and the built-in mapping if not.",
@@ -227,6 +238,324 @@ TEST(SnagglesSettingsView, ASizeThatDoesNotReadIsRedAndChangesNothing) {
   edits.stopAfter = "soon";
   layout = context.tab(SettingsTab::Diagnostics, shown, edits, view);
   EXPECT_TRUE(says(layout, "Stop After: a whole number of seconds"));
+}
+
+// ---- the other views ---------------------------------------------------------------
+
+// A Dear ImGui context with no backend, as `Context` makes, in which each frame
+// draws what a case hands it, and the mouse moved, pressed and let go between
+// frames.
+class Views {
+ public:
+  Views() : context_(ImGui::CreateContext()) {
+    ImGuiIO& io = ImGui::GetIO();
+    io.IniFilename = nullptr;
+    io.LogFilename = nullptr;
+    io.DisplaySize = ImVec2(768.0f, 672.0f);
+    io.DeltaTime = 1.0f / 60.0f;
+    player::stylePanel();
+    io.Fonts->Build();
+  }
+  ~Views() { ImGui::DestroyContext(context_); }
+  Views(const Views&) = delete;
+  Views& operator=(const Views&) = delete;
+
+  template <typename Draw>
+  void frame(Draw&& draw) {
+    ImGui::NewFrame();
+    draw();
+    ImGui::Render();
+  }
+  // Three frames, so every item has taken its place.
+  template <typename Draw>
+  void settle(Draw&& draw) {
+    for (int i = 0; i < 3; ++i) frame(draw);
+  }
+  // The mouse on the middle of `rect`, pressed and let go, a frame each.
+  template <typename Draw>
+  void click(const player::PanelRect& rect, Draw&& draw) {
+    ImGuiIO& io = ImGui::GetIO();
+    io.AddMousePosEvent((rect.left + rect.right) / 2.0f, (rect.top + rect.bottom) / 2.0f);
+    frame(draw);
+    io.AddMouseButtonEvent(0, true);
+    frame(draw);
+    io.AddMouseButtonEvent(0, false);
+    frame(draw);
+  }
+  // The mouse pressed on the middle of `rect`, moved by `dx` and `dy` over a few
+  // frames, and let go.
+  template <typename Draw>
+  void drag(const player::PanelRect& rect, float dx, float dy, Draw&& draw) {
+    ImGuiIO& io = ImGui::GetIO();
+    const float x = (rect.left + rect.right) / 2.0f;
+    const float y = (rect.top + rect.bottom) / 2.0f;
+    io.AddMousePosEvent(x, y);
+    frame(draw);
+    io.AddMouseButtonEvent(0, true);
+    frame(draw);
+    for (int step = 1; step <= 4; ++step) {
+      io.AddMousePosEvent(x + dx * static_cast<float>(step) / 4.0f, y + dy * static_cast<float>(step) / 4.0f);
+      frame(draw);
+    }
+    io.AddMouseButtonEvent(0, false);
+    frame(draw);
+    frame(draw);
+  }
+
+ private:
+  ImGuiContext* context_;
+};
+
+bool says(const ViewLayout& layout, const std::string& text) {
+  return std::find(layout.said.begin(), layout.said.end(), text) != layout.said.end();
+}
+
+TEST(SnagglesMenuBar, EachMenuIsDrawnAndAnItemClickedAnswersItsCommand) {
+  Views views;
+  MenuState state;
+  state.hasGame = true;
+  state.running = true;
+  const std::vector<Menu> bar = menuBar(state, Platform::Linux);
+  std::optional<MenuCommand> chosen;
+  float height = 0.0f;
+  ViewLayout layout;
+  const auto draw = [&] {
+    layout = ViewLayout{};
+    const DrawnBar drawn = drawMenuBar(bar, &layout);
+    if (drawn.chosen) chosen = drawn.chosen;
+    height = drawn.height;
+  };
+  views.settle(draw);
+  for (const char* const title : {"File", "Emulation", "View", "Window"}) EXPECT_TRUE(says(layout, title)) << title;
+  EXPECT_GT(height, 0.0f);
+  EXPECT_FALSE(says(layout, "Open Game…")) << "no menu is open";
+
+  views.click(layout.controls["File"], draw);
+  views.settle(draw);
+  for (const char* const item : {"Open Game…", "New Disassembly…", "Open Disassembly…", "Open Recent", "Close Game",
+                                 "Settings…", "Quit"}) {
+    EXPECT_TRUE(says(layout, item)) << item;
+  }
+  ASSERT_TRUE(layout.controls["File/Open Game…"].drawn());
+  EXPECT_FALSE(chosen.has_value());
+  views.click(layout.controls["File/Open Game…"], draw);
+  ASSERT_TRUE(chosen.has_value());
+  EXPECT_EQ(*chosen, (MenuCommand{.command = Command::OpenGame, .value = 0}));
+}
+
+TEST(SnagglesMenuBar, ADimmedItemAnswersNothing) {
+  Views views;
+  const std::vector<Menu> bar = menuBar(MenuState{}, Platform::Linux);  // no game: Pause is dimmed
+  std::optional<MenuCommand> chosen;
+  ViewLayout layout;
+  const auto draw = [&] {
+    layout = ViewLayout{};
+    const DrawnBar drawn = drawMenuBar(bar, &layout);
+    if (drawn.chosen) chosen = drawn.chosen;
+  };
+  views.settle(draw);
+  views.click(layout.controls["Emulation"], draw);
+  views.settle(draw);
+  ASSERT_TRUE(layout.controls["Emulation/Pause"].drawn());
+  views.click(layout.controls["Emulation/Pause"], draw);
+  EXPECT_FALSE(chosen.has_value());
+}
+
+TEST(SnagglesMenuBar, TheEmptyStateOffersOpenGameAndTheFirstFiveRecentEntries) {
+  Views views;
+  const std::vector<std::string> recent = {"one.sfc", "two.sfc", "three — Disassembly", "four.smc", "five.sfc",
+                                           "six.sfc", "seven.sfc"};
+  std::optional<MenuCommand> chosen;
+  ViewLayout layout;
+  const auto draw = [&] {
+    layout = ViewLayout{};
+    if (const std::optional<MenuCommand> clicked = drawEmptyState(recent, 20.0f, &layout)) chosen = clicked;
+  };
+  views.settle(draw);
+  EXPECT_TRUE(says(layout, "Open a game to start playing."));
+  EXPECT_TRUE(says(layout, "Open Game…"));
+  EXPECT_TRUE(says(layout, "Recent"));
+  for (std::size_t i = 0; i < kEmptyStateRecent; ++i) EXPECT_TRUE(says(layout, recent[i])) << recent[i];
+  EXPECT_FALSE(says(layout, "six.sfc"));
+  EXPECT_GE(layout.controls["Open Game…"].top, 20.0f) << "under the menu bar";
+
+  views.click(layout.controls["Open Game…"], draw);
+  ASSERT_TRUE(chosen.has_value());
+  EXPECT_EQ(*chosen, (MenuCommand{.command = Command::OpenGame, .value = 0}));
+  chosen.reset();
+  views.click(layout.controls["three — Disassembly"], draw);
+  ASSERT_TRUE(chosen.has_value());
+  EXPECT_EQ(*chosen, (MenuCommand{.command = Command::OpenRecent, .value = 2}));
+
+  // With nothing recent there is no Recent heading.
+  ViewLayout none;
+  views.settle([&] { static_cast<void>(drawEmptyState({}, 0.0f, &none)); });
+  EXPECT_TRUE(says(none, "Open Game…"));
+  EXPECT_FALSE(says(none, "Recent"));
+}
+
+TEST(SnagglesNewDisassembly, NothingChosenDimsCreateAndEachButtonAnswers) {
+  Views views;
+  const NewDisassemblyChoice chosen;
+  NewDisassemblyActions all;
+  ViewLayout layout;
+  const auto draw = [&] {
+    layout = ViewLayout{};
+    const NewDisassemblyActions did = drawNewDisassembly(chosen, &layout);
+    all.chooseGame = all.chooseGame || did.chooseGame;
+    all.chooseFolder = all.chooseFolder || did.chooseFolder;
+    all.cancel = all.cancel || did.cancel;
+    all.create = all.create || did.create;
+  };
+  views.settle(draw);
+  EXPECT_TRUE(says(layout, "Game:"));
+  EXPECT_TRUE(says(layout, "Folder:"));
+  EXPECT_EQ(std::count(layout.said.begin(), layout.said.end(), "None chosen"), 2);
+  EXPECT_TRUE(says(layout,
+                   "Snaggles copies the game into the folder, so the disassembly has everything it needs in one place."));
+  views.click(layout.controls["Create"], draw);
+  EXPECT_FALSE(all.create) << "Create waits for both";
+  views.click(layout.controls["Game: Choose"], draw);
+  EXPECT_TRUE(all.chooseGame);
+  EXPECT_FALSE(all.chooseFolder);
+  views.click(layout.controls["Folder: Choose"], draw);
+  EXPECT_TRUE(all.chooseFolder);
+  views.click(layout.controls["Cancel"], draw);
+  EXPECT_TRUE(all.cancel);
+  EXPECT_FALSE(all.create);
+}
+
+TEST(SnagglesNewDisassembly, WithBothChosenCreateAnswers) {
+  Views views;
+  NewDisassemblyChoice chosen;
+  chosen.game = std::filesystem::path("/games") / "Some Game.sfc";
+  bool created = false;
+  ViewLayout layout;
+  const auto draw = [&] {
+    layout = ViewLayout{};
+    created = created || drawNewDisassembly(chosen, &layout).create;
+  };
+  views.settle(draw);
+  EXPECT_TRUE(says(layout, "Some Game.sfc")) << "the game by its file name";
+  views.click(layout.controls["Create"], draw);
+  EXPECT_FALSE(created) << "the folder is not chosen yet";
+  chosen.folder = std::filesystem::path("/disassemblies") / "Some Game";
+  views.settle(draw);
+  EXPECT_TRUE(says(layout, chosen.folder->string())) << "the folder by its path";
+  EXPECT_EQ(std::count(layout.said.begin(), layout.said.end(), "None chosen"), 0);
+  views.click(layout.controls["Create"], draw);
+  EXPECT_TRUE(created);
+}
+
+player::LiveStatus runningDisassembly() {
+  player::LiveStatus status;
+  status.buffer.memoryUsed = 412'000'000;
+  status.buffer.memoryBytes = 1'000'000'000;
+  status.buffer.diskUsed = 0;
+  status.buffer.diskBytes = 10'000'000'000;
+  status.buffer.snapshotFileBytes = 1'200'000'000;
+  status.buffer.snapshotBytes = 10'000'000'000;
+  return status;
+}
+
+TEST(SnagglesStats, TheRowsSayTheRateTheSizesTheLastTreeAndTheWork) {
+  player::LiveStatus status = runningDisassembly();
+  StatsModel model = statsOf(status, "60.1 fps", "");
+  EXPECT_EQ(model.speed, "60.1 fps");
+  EXPECT_EQ(model.ram, "412 MB of 1.0 GB");
+  EXPECT_EQ(model.files, "0 MB of 10.0 GB");
+  EXPECT_EQ(model.snapshots, "1.2 GB of 10.0 GB");
+  EXPECT_EQ(model.lastTree, "None yet");
+  EXPECT_EQ(model.status, "Idle");
+  EXPECT_EQ(statsOf(status, "", "").speed, "Measuring…") << "before the title's first rate";
+
+  status.lastTree = player::TreeSummary{.files = 12, .instructions = 4301, .entries = 38, .stops = 2, .placed = 98,
+                                        .imageBytes = 100, .notes = 0, .playedMaster = 0};
+  status.work = player::Work::Tree;
+  model = statsOf(status, "60.1 fps", "");
+  EXPECT_EQ(model.lastTree, "12 files, 4,301 instructions, 38 entries, 2 stops, 98% of bytes placed, 0 notes");
+  EXPECT_EQ(model.status, "Working…");
+
+  // Stopped, and finishing: the disassembly's phrase, as a sentence.
+  EXPECT_EQ(statsOf(status, "60.1 fps", "paused, 412 MB of 1.0 GB").speed, "Paused, 412 MB of 1.0 GB");
+  status.work = player::Work::Watching;
+  status.closing = true;
+  model = statsOf(status, "60.1 fps", "finishing the disassembly, 1.2 GB to play, then the last tree");
+  EXPECT_EQ(model.speed, "Finishing the disassembly, 1.2 GB to play, then the last tree");
+  EXPECT_EQ(model.status, "Working…") << "the close works";
+  status.closing = false;
+  status.work = player::Work::Done;
+  EXPECT_EQ(statsOf(status, "", "").status, "Idle");
+
+  EXPECT_EQ(countText(0), "0");
+  EXPECT_EQ(countText(999), "999");
+  EXPECT_EQ(countText(1000), "1,000");
+  EXPECT_EQ(countText(1234567), "1,234,567");
+}
+
+TEST(SnagglesStats, TheWindowDrawsEachRowLabelThenValue) {
+  Views views;
+  player::LiveStatus status = runningDisassembly();
+  status.lastTree = player::TreeSummary{.files = 12, .instructions = 4301, .entries = 38, .stops = 2, .placed = 98,
+                                        .imageBytes = 100, .notes = 0, .playedMaster = 0};
+  const StatsModel model = statsOf(status, "60.1 fps", "");
+  ViewLayout layout;
+  views.settle([&] {
+    layout = ViewLayout{};
+    drawStats(model, &layout);
+  });
+  EXPECT_EQ(layout.said,
+            (std::vector<std::string>{"Speed", "60.1 fps", "RAM", "412 MB of 1.0 GB", "Files", "0 MB of 10.0 GB",
+                                      "Snapshots", "1.2 GB of 10.0 GB", "Last tree",
+                                      "12 files, 4,301 instructions, 38 entries, 2 stops, 98% of bytes placed, 0 notes",
+                                      "Status", "Idle"}));
+  EXPECT_GT(ImGui::GetDrawData()->TotalVtxCount, 0);
+}
+
+TEST(SnagglesStats, TheAttachedWindowDrawsItsRowsAndAnswersCollapseCloseAndAMove) {
+  Views views;
+  const StatsModel model = statsOf(runningDisassembly(), "60.1 fps", "");
+  StatsPlace place;
+  bool collapsed = false;
+  bool moving = false;
+  StatsActions all;
+  ViewLayout layout;
+  const auto draw = [&] {
+    layout = ViewLayout{};
+    const StatsActions did = drawAttachedStats(model, place, collapsed, moving, &layout);
+    all.closed = all.closed || did.closed;
+    all.moved = all.moved || did.moved;
+  };
+  views.settle(draw);
+  for (const char* const text : {"Disassembly", "Speed", "60.1 fps", "RAM", "412 MB of 1.0 GB", "Files", "Snapshots",
+                                 "Last tree", "None yet", "Status", "Idle"}) {
+    EXPECT_TRUE(says(layout, text)) << text;
+  }
+  // At the game window's top right with no place of its own.
+  EXPECT_GT(layout.controls["title"].left, 768.0f / 2.0f);
+  EXPECT_FALSE(all.moved);
+  EXPECT_FALSE(place.x.has_value());
+
+  // A drag moves it, and its place is taken when the drag ends.
+  const float left = layout.controls["title"].left;
+  views.drag(layout.controls["title"], -100.0f, 60.0f, draw);
+  EXPECT_TRUE(all.moved);
+  ASSERT_TRUE(place.x.has_value());
+  ASSERT_TRUE(place.y.has_value());
+  EXPECT_NEAR(*place.x, left - 100.0f, 2.0f);
+  EXPECT_FALSE(moving);
+
+  // The arrow collapses it at the frame after the click, and `collapsed` keeps it.
+  all = StatsActions{};
+  views.click(layout.controls["collapse"], draw);
+  views.frame(draw);
+  EXPECT_TRUE(all.moved);
+  EXPECT_TRUE(collapsed);
+  EXPECT_FALSE(says(layout, "Speed")) << "a collapsed window draws no rows";
+
+  all = StatsActions{};
+  views.click(layout.controls["close"], draw);
+  EXPECT_TRUE(all.closed);
 }
 
 }  // namespace

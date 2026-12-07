@@ -86,6 +86,10 @@ int main(int argc, char** argv) {
   // On the Mac the menu bar is the application, which keeps running with no window.
   SDL_SetHint(SDL_HINT_QUIT_ON_LAST_WINDOW_CLOSE, "0");
 #endif
+#if defined(_WIN32)
+  // Alt opens the window's menus, as it does in every Windows application.
+  SDL_SetHint(SDL_HINT_WINDOWS_ENABLE_MENU_MNEMONICS, "1");
+#endif
   if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMEPAD)) {
     std::cerr << "cannot start SDL: " << SDL_GetError() << "\n";
     return 1;

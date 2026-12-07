@@ -168,6 +168,9 @@ void general(Drawing& d, const Settings& s, const SettingsView& view) {
     a.windowSize = static_cast<unsigned>(*picked) + 1u;
     d.changed = true;
   }
+  gap();
+  checkbox(d, "Pause When Snaggles Is in the Background", s.pauseInBackground, a.pauseInBackground);
+  hint(d, "The game pauses when you switch to another app, and resumes when you come back.");
 }
 
 void controls(Drawing& d, const Settings& s) {
@@ -325,7 +328,7 @@ SettingsActions drawSettings(const Settings& shown, SettingsEdits& edits, const 
     edits.stopAfter = std::to_string(shown.stopAfter);
     edits.seeded = true;
   }
-  Drawing d{.after = shown, .layout = layout};
+  Drawing d{.after = shown, .changed = false, .choose = std::nullopt, .layout = layout, .labels = 0.0f};
   if (layout != nullptr) *layout = SettingsLayout{};
   d.labels = ImGui::GetFontSize() * 11.0f;
 

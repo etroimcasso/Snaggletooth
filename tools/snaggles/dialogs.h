@@ -36,19 +36,34 @@ struct Answer {
   std::string error;
 };
 
-// A menu's command, as the platform's menu bar pushes it.
-struct MenuCommand {
-  Command command = Command::None;
-  int value = 0;
-};
-
 // Registers Snaggles's three events with SDL. Called once, after `SDL_Init`.
 void registerEvents();
 
 // The system's chooser for one file, or for one folder, as a sheet over
-// `parent` where it is not null.
+// `parent` where it is not null. A folder chosen as a place to put something —
+// New Disassembly's folder, the recording folder, the buffer folder — can be made
+// in the chooser: on the Mac that chooser is AppKit's own with its New Folder
+// button (`askForNewFolder`); the choosers of Windows and Linux carry one already.
+//
+// On the Mac a game chosen with no window under the chooser — at launch, after a
+// click on the Dock icon — is chosen in a panel of its own (`askForGame`), which
+// leaves the menu bar working beside it; Open Game… brings it forward, and
+// `dismissFreeChooser` closes it, answered as a cancel, when the person goes
+// another way from the menus.
 void askForFile(Ask ask, SDL_Window* parent);
 void askForFolder(Ask ask, SDL_Window* parent);
+#if defined(__APPLE__)
+void askForNewFolder(Ask ask, SDL_Window* parent);
+void askForGame(Ask ask, SDL_Window* parent);
+void dismissFreeChooser();
+// `window` floats over Snaggles's other windows while Snaggles is the active
+// application and hides while it is not, as the Mac's inspector windows do.
+void floatOverSnaggles(SDL_Window* window);
+#endif
+
+// Pushes a chooser's answer, from any thread: the path chosen, or nothing for a
+// chooser cancelled.
+void pushAnswer(Ask ask, const std::optional<std::filesystem::path>& path);
 
 // The chooser's answer `event` carries, which this takes; nothing for any other
 // event.
@@ -66,5 +81,11 @@ void pushReopen();
 // The system's alert, an error with an OK button, over `parent` where it is not
 // null; it waits for the person.
 void alert(const std::string& title, const std::string& text, SDL_Window* parent);
+
+// The system's alert asking the person to go on, with Cancel, which Escape
+// answers, and `accept`, which Return answers; it waits for the person and
+// answers whether they chose `accept`.
+[[nodiscard]] bool confirm(const std::string& title, const std::string& text, const std::string& accept,
+                           SDL_Window* parent);
 
 }  // namespace snaggletooth::snaggles

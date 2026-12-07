@@ -51,6 +51,16 @@ using player::kModifierShift;
 
 }  // namespace
 
+Platform thisPlatform() noexcept {
+#if defined(__APPLE__)
+  return Platform::Mac;
+#elif defined(_WIN32)
+  return Platform::Windows;
+#else
+  return Platform::Linux;
+#endif
+}
+
 std::string chordLabel(const MenuChord& keys, Platform platform) {
   std::string text;
   if (platform == Platform::Mac) {
@@ -106,11 +116,18 @@ std::vector<Menu> menuBar(const MenuState& state, Platform platform) {
   file.items.push_back(made("&New Disassembly…", Command::NewDisassembly));
   file.items.push_back(made("Open &Disassembly…", Command::OpenDisassembly));
   file.items.push_back(separator());
+  // The games, then the disassemblies, each item's value its place in the whole list.
   MenuItem recent = made("Open &Recent", Command::None);
-  for (std::size_t i = 0; i < state.recent.size(); ++i) {
-    MenuItem entry = item(state.recent[i], Command::OpenRecent);
-    entry.value = static_cast<int>(i);
-    recent.submenu.push_back(std::move(entry));
+  for (const bool disassemblies : {false, true}) {
+    const bool earlier = !recent.submenu.empty();
+    bool separated = false;
+    for (std::size_t i = 0; i < state.recent.size(); ++i) {
+      if (state.recent[i].disassembly != disassemblies) continue;
+      if (earlier && !std::exchange(separated, true)) recent.submenu.push_back(separator());
+      MenuItem entry = item(state.recent[i].title, Command::OpenRecent);
+      entry.value = static_cast<int>(i);
+      recent.submenu.push_back(std::move(entry));
+    }
   }
   if (!state.recent.empty()) recent.submenu.push_back(separator());
   recent.submenu.push_back(made("&Clear Menu", Command::ClearRecent, !state.recent.empty()));
@@ -169,15 +186,19 @@ std::vector<Menu> menuBar(const MenuState& state, Platform platform) {
   // Window.
   Menu window{.title = titled("&Window", platform), .items = {}};
   const std::string_view stats = state.statsShown ? "Hide Disassembly &Stats" : "Show Disassembly &Stats";
+  MenuItem attach = made("&Attach Stats to Game Window", Command::AttachStats);
+  attach.checked = state.statsAttached;
   if (mac) {
     window.items.push_back(made("Minimize", Command::Minimize, true, chord(kModifierCmd, "M")));
     window.items.push_back(made("Zoom", Command::Zoom));
     window.items.push_back(separator());
     window.items.push_back(made(stats, Command::ToggleStats, state.disassembling, chord(kModifierCmd, "D")));
+    window.items.push_back(attach);
     window.items.push_back(separator());
     window.items.push_back(made("Bring All to Front", Command::BringAllToFront));
   } else {
     window.items.push_back(made(stats, Command::ToggleStats, state.disassembling, chord(kModifierCtrl, "D")));
+    window.items.push_back(attach);
   }
   bar.push_back(std::move(window));
   return bar;
@@ -199,6 +220,16 @@ std::vector<std::string> recentTitles(const std::vector<Recent>& recent) {
     if (!folder.empty()) titles[i] += " — " + folder;
   }
   return titles;
+}
+
+std::vector<RecentEntry> recentEntries(const std::vector<Recent>& recent) {
+  const std::vector<std::string> titles = recentTitles(recent);
+  std::vector<RecentEntry> entries;
+  entries.reserve(recent.size());
+  for (std::size_t i = 0; i < recent.size(); ++i) {
+    entries.push_back(RecentEntry{.title = titles[i], .disassembly = recent[i].kind == Recent::Kind::Disassembly});
+  }
+  return entries;
 }
 
 }  // namespace snaggletooth::snaggles

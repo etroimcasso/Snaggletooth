@@ -247,6 +247,7 @@ struct LiveDisassembly::Impl {
   // The close's own work has begun: until then a tree or a command running is
   // one from the middle of the session, and the close is playing the buffer.
   bool lastTreeBegun = false;
+  std::optional<TreeSummary> lastSummary;  // the last tree written, whichever it was
   std::optional<TreeSummary> closingSummary;
   std::string closingError;
   bool runGone = false;  // the run is let go at the close, its last progress kept
@@ -536,6 +537,25 @@ struct LiveDisassembly::Impl {
     }
   }
 
+  // The host's closing step over the last tree, named while it runs.
+  void hostStep() {
+    std::optional<TreeSummary> last;
+    {
+      std::lock_guard lock(mutex);
+      last = closingSummary;
+    }
+    if (!options.closingStep || !last) return;
+    {
+      std::lock_guard lock(mutex);
+      work = Work::Host;
+      step = options.closingStepName;
+    }
+    options.closingStep(*last);
+    std::lock_guard lock(mutex);
+    step.clear();
+    work = Work::Watching;
+  }
+
   // One tree from `observation`: the session's request, disassembled, written,
   // said, and the two commands run. False, said, when it was not written. A
   // tree from the middle of the session is given up at the next step it
@@ -594,6 +614,7 @@ struct LiveDisassembly::Impl {
           {
             std::lock_guard lock(mutex);
             ++trees;
+            lastSummary = summary;
             if (last) closingSummary = summary;
           }
           say("tree: " + std::to_string(summary.files) + " files, " + std::to_string(summary.instructions) +
@@ -649,7 +670,7 @@ struct LiveDisassembly::Impl {
       if (!failure.empty()) {
         always("the disassembly stopped early: " + failure + "; the tree holds what was played before it");
       }
-      static_cast<void>(makeTree(std::move(observation), notes, run->progress().playedMaster, true));
+      if (makeTree(std::move(observation), notes, run->progress().playedMaster, true)) hostStep();
     } catch (const std::exception& e) {
       always(e.what());
       std::lock_guard lock(mutex);
@@ -850,6 +871,7 @@ struct LiveDisassembly::Impl {
           closeSteps.emplace_back(name);
         }
       }
+      if (options.closingStep) closeSteps.push_back(options.closingStepName);
       closeSteps.emplace_back("closing the buffer");
     }
     const auto at = [&](std::string_view name) -> std::optional<std::size_t> {
@@ -876,6 +898,7 @@ struct LiveDisassembly::Impl {
         case Work::Render: now = at("snes_render"); break;
         case Work::Verify: now = at("snes_verify"); break;
         case Work::Done: now = at("closing the buffer"); break;
+        case Work::Host: now = at(s.step); break;
         case Work::Records:
         case Work::Plan: break;
       }
@@ -893,6 +916,7 @@ struct LiveDisassembly::Impl {
       case Work::Tree: return "the last tree is being made";
       case Work::Render: return "snes_render is running";
       case Work::Verify: return "snes_verify is running";
+      case Work::Host: return status.step;
       case Work::Watching:
       case Work::Done: break;
     }
@@ -989,6 +1013,7 @@ std::string LiveTitle::closeText(const LiveStatus& status, std::uint64_t stageNa
       case Work::Render: return "finishing: snes_render" + sofar;
       case Work::Verify: return "finishing: snes_verify" + sofar;
       case Work::Done: return "finishing: closing the buffer" + sofar;
+      case Work::Host: return "finishing: " + status.step + sofar;
       case Work::Records:
         return "finishing: reading the run records" + (status.step.empty() ? std::string() : ", " + status.step) + sofar;
       case Work::Plan:
@@ -1164,6 +1189,7 @@ LiveStatus LiveDisassembly::status() const {
     s.step = i.step;
     s.treeSecondsLeft = i.treeSteps.secondsLeft(steadyNanos());
     s.trees = i.trees;
+    s.lastTree = i.lastSummary;
     s.records = i.records;
     s.recordsRead = i.recordsRead;
     i.countSteps(s);

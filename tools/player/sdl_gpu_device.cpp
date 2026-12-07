@@ -337,7 +337,7 @@ void SdlGpuDevice::clear() {
   SDL_SubmitGPUCommandBuffer(command);
 }
 
-bool SdlGpuDevice::present(unsigned width, unsigned rows) {
+bool SdlGpuDevice::present(unsigned width, unsigned rows, unsigned top) {
   if (window_ == nullptr) return false;
   SDL_GPUCommandBuffer* command = SDL_AcquireGPUCommandBuffer(device_);
   SDL_GPUTexture* swapchain = nullptr;
@@ -351,12 +351,14 @@ bool SdlGpuDevice::present(unsigned width, unsigned rows) {
     SDL_SubmitGPUCommandBuffer(command);
     return true;
   }
+  // The band, where the swapchain has rows under it for the picture.
+  const Uint32 band = top < swapchainHeight ? top : 0u;
   const SDL_GPUBlitInfo blit{
       .source = SDL_GPUBlitRegion{.texture = texture_, .mip_level = 0u, .layer_or_depth_plane = 0u,
                                   .x = 0u, .y = 0u, .w = width, .h = rows},
       .destination = SDL_GPUBlitRegion{.texture = swapchain, .mip_level = 0u, .layer_or_depth_plane = 0u,
-                                       .x = 0u, .y = 0u, .w = swapchainWidth, .h = swapchainHeight},
-      .load_op = SDL_GPU_LOADOP_DONT_CARE,
+                                       .x = 0u, .y = band, .w = swapchainWidth, .h = swapchainHeight - band},
+      .load_op = band == 0u ? SDL_GPU_LOADOP_DONT_CARE : SDL_GPU_LOADOP_CLEAR,
       .clear_color = SDL_FColor{0.0f, 0.0f, 0.0f, 1.0f},
       .flip_mode = SDL_FLIP_NONE,
       .filter = SDL_GPU_FILTER_NEAREST,
@@ -365,15 +367,17 @@ bool SdlGpuDevice::present(unsigned width, unsigned rows) {
       .padding2 = 0u,
       .padding3 = 0u,
   };
-  SDL_BlitGPUTexture(command, &blit);
+  // With no picture yet the swapchain is cleared to black in the overlay's pass.
+  const bool picture = width != 0u && rows != 0u;
+  if (picture) SDL_BlitGPUTexture(command, &blit);
   if (overlayPrepare_) overlayPrepare_(command);
-  if (overlayDraw_) {
+  if (overlayDraw_ || !picture) {
     const SDL_GPUColorTargetInfo target{
         .texture = swapchain,
         .mip_level = 0u,
         .layer_or_depth_plane = 0u,
         .clear_color = SDL_FColor{0.0f, 0.0f, 0.0f, 1.0f},
-        .load_op = SDL_GPU_LOADOP_LOAD,
+        .load_op = picture ? SDL_GPU_LOADOP_LOAD : SDL_GPU_LOADOP_CLEAR,
         .store_op = SDL_GPU_STOREOP_STORE,
         .resolve_texture = nullptr,
         .resolve_mip_level = 0u,
@@ -384,7 +388,7 @@ bool SdlGpuDevice::present(unsigned width, unsigned rows) {
         .padding2 = 0u,
     };
     SDL_GPURenderPass* pass = SDL_BeginGPURenderPass(command, &target, 1u, nullptr);
-    overlayDraw_(command, pass);
+    if (overlayDraw_) overlayDraw_(command, pass);
     SDL_EndGPURenderPass(pass);
   }
   return SDL_SubmitGPUCommandBuffer(command);

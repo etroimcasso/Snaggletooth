@@ -1,6 +1,6 @@
 # Where your files are kept
 
-`snes_player` keeps two kinds of file for you: the controller mappings you write, and the save a cartridge with a battery writes for itself. Both live in one directory, and the directory is the one your operating system sets aside for an application's per-user files — the player asks the platform where that is rather than deciding for itself, so it is the right place on every system it runs on.
+`snes_player` and [Snaggles](../tools/snaggles/README.md) keep your files in one directory: the controller mappings you write, the save a cartridge with a battery writes for itself, and Snaggles's settings. The directory is the one your operating system sets aside for an application's per-user files — the player asks the platform where that is rather than deciding for itself, so it is the right place on every system it runs on. `snaggles --user-files` prints the same directory.
 
 Ask it:
 
@@ -15,6 +15,7 @@ It prints the directory and exits, opening nothing. Everything below is relative
 - [The layout](#the-layout)
 - [Your controller mapping](#your-controller-mapping)
 - [A cartridge's save](#a-cartridges-save)
+- [Snaggles's settings](#snaggless-settings)
 - [Keeping it somewhere else](#keeping-it-somewhere-else)
 - [See also](#see-also)
 
@@ -23,9 +24,10 @@ It prints the directory and exits, opening nothing. Everything below is relative
 | Directory | Holds | Written by |
 |---|---|---|
 | `config/input/` | `.snagpad` files — controller mappings. `default.snagpad` here is the mapping the player runs with when you give it no `--config` | you |
-| `sram/` | `<cartridge>.srm` — a cartridge's battery-backed save | the player, while you play |
+| `sram/` | `<cartridge>.srm` — a cartridge's battery-backed save | the player and Snaggles, while you play |
+| `config/snaggles.snagsettings` | Snaggles's settings, the places of its windows and the games and disassemblies opened most recently | Snaggles, when you change one |
 
-Neither directory is made until something is put in it, so a fresh install has nothing in it at all and a cartridge without a battery leaves no `sram/` behind.
+No directory is made until something is put in it, so a fresh install has nothing in it at all and a cartridge without a battery leaves no `sram/` behind.
 
 ## Your controller mapping
 
@@ -53,6 +55,10 @@ Two things it will not do. A file whose size is not the size the cartridge decla
 
 If the disk refuses a write, the run carries on and the player tells you once. Your game is not interrupted for it.
 
+## Snaggles's settings
+
+Snaggles keeps every setting of its Settings window, the speeds aside, in `config/snaggles.snagsettings`, with where its stats window was left and the ten games and disassemblies opened most recently. It reads the file at launch and writes it whole, as the store writes every file, whenever you change a setting, a window's size or place, or the recent list. Options given on Snaggles's command line apply to the first game alone and are never written. The file's form, and what each line means, is [tools/snaggles/README.md](../tools/snaggles/README.md#the-settings-file); a line Snaggles cannot read is skipped and keeps its default, so the file never keeps Snaggles from opening.
+
 ## Keeping it somewhere else
 
 `SNAGGLETOOTH_USER_FILES` replaces the directory whole:
@@ -66,5 +72,6 @@ Everything above then happens under that directory instead, and `--user-files` p
 ## See also
 
 - [pad-config.md](pad-config.md) — the form of a `.snagpad` mapping.
+- [tools/snaggles/README.md](../tools/snaggles/README.md) — Snaggles, its settings and the settings file's form.
 - [input-script.md](input-script.md) — recording and replaying a run.
 - [snes-machine.md](snes-machine.md) — the machine's own report that a save changed, which is what a program embedding the core watches.

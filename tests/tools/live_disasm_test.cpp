@@ -442,7 +442,9 @@ LiveOptions quiet(std::uint64_t memoryBytes = 1'000'000'000, std::uint64_t diskB
                      .pause = pause,
                      .commands = {},
                      .image = {},
-                     .treeIntervalNanos = kNever};
+                     .treeIntervalNanos = kNever,
+                     .closingStep = {},
+                     .closingStepName = {}};
 }
 
 // The two commands, as files a test's hook stands in for.
@@ -1578,6 +1580,80 @@ TEST_F(PlayerLiveDisassembly, TheTwoCommandsRunAfterEachTreeLoweredWhileTheGameP
   }
   EXPECT_TRUE(asked.front().lowered) << "a tree in the middle, the game playing";
   EXPECT_FALSE(asked.back().lowered) << "the closing tree's";
+}
+
+// A host's closing step runs once, after the last tree's two commands, handed
+// that tree's summary, and the close names it while it runs: the status, the
+// count of the close's steps, the title and the line a request to close is
+// answered with. The status keeps the last tree written, a tree in the middle's
+// before the close.
+TEST_F(PlayerLiveDisassembly, TheHostsClosingStepRunsLastNamedAndTheLastTreeIsKept) {
+  const std::vector<std::uint8_t> rom = examples::movingImage();
+  std::mutex mutex;
+  std::vector<std::string> order;
+  std::vector<TreeSummary> handed;
+  const auto run = [&](const std::vector<std::string>& arguments, bool) -> std::optional<int> {
+    std::lock_guard lock(mutex);
+    order.push_back(arguments.at(0).find("snes_render") != std::string::npos ? "snes_render" : "snes_verify");
+    return 0;
+  };
+  LiveOptions options = quiet();
+  options.commands = commandsIn(root_ / "commands", true, true);
+  options.image = root_ / "game.sfc";
+  options.treeIntervalNanos = 0;
+  options.closingStepName = "committing the session";
+  options.closingStep = [&](const TreeSummary& last) {
+    {
+      std::lock_guard lock(mutex);
+      order.emplace_back("closing step");
+      handed.push_back(last);
+    }
+    // Long enough for the close's passes to see it.
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  };
+  Plan plan;
+  plan.cycles = 2u * kFrame;
+  std::optional<TreeSummary> middle;
+  plan.playOn = [&](LiveDisassembly& live) {
+    middle = live.status().lastTree;
+    return !middle.has_value();
+  };
+  bool named = false;
+  std::size_t stepNumber = 0;
+  std::size_t stepsTotal = 0;
+  std::string title;
+  std::string answer;
+  Lines lines;
+  plan.eachClosePass = [&](LiveDisassembly& live) {
+    const LiveStatus s = live.status();
+    if (s.work != Work::Host || named) return;
+    named = true;
+    EXPECT_EQ(s.step, "committing the session");
+    stepNumber = s.stepNumber;
+    stepsTotal = s.stepsTotal;
+    LiveTitle text;
+    title = text.text("", s, nowNanos(), kWide);
+    live.closeAsked("kill");
+  };
+  const Played played = play(rom, root_ / "live", options, hooksInto(lines, run), plan);
+  ASSERT_TRUE(played.closing.has_value()) << played.error;
+  ASSERT_TRUE(middle.has_value()) << "a tree in the middle is in the status";
+  EXPECT_GT(middle->files, 0u);
+  ASSERT_EQ(handed.size(), 1u) << "once, at the close";
+  EXPECT_EQ(handed.front().files, played.closing->files);
+  EXPECT_EQ(handed.front().instructions, played.closing->instructions);
+  EXPECT_EQ(handed.front().entries, played.closing->entries);
+  ASSERT_GE(order.size(), 3u);
+  EXPECT_EQ(std::vector<std::string>(order.end() - 3, order.end()),
+            (std::vector<std::string>{"snes_render", "snes_verify", "closing step"}));
+  EXPECT_TRUE(named) << "the close named the step while it ran";
+  EXPECT_EQ(stepNumber + 1u, stepsTotal) << "the step before the buffer's close";
+  EXPECT_EQ(title.rfind("finishing: committing the session, ", 0), 0u) << title;
+  EXPECT_EQ(lines.count("still finishing the disassembly: committing the session"), 1u);
+  ASSERT_TRUE(played.last.lastTree.has_value());
+  EXPECT_EQ(played.last.lastTree->files, played.closing->files);
+  EXPECT_EQ(played.last.lastTree->instructions, played.closing->instructions);
+  EXPECT_EQ(played.last.work, Work::Done) << "the step left the close to finish";
 }
 
 TEST_F(PlayerLiveDisassembly, AnAbsentCommandIsSaidOnceAndAFailingOneEachTime) {

@@ -582,6 +582,8 @@ class Player final : public snaggletooth::FrameObserver, public snaggletooth::Pp
         return false;
       }
     }
+    // A host that draws over the picture has the window's context from the start.
+    if (hooks_.overlay && !makeHost(error)) return false;
     started_ = SDL_GetTicksNS();
     lastFrame_ = started_;
     resumed_ = started_;
@@ -603,8 +605,7 @@ class Player final : public snaggletooth::FrameObserver, public snaggletooth::Pp
     const unsigned width = windowSize_.width / scale_;
     const unsigned height = windowSize_.height / scale_;
     scale_ = scale;
-    windowSize_ = windowSize(width, height, scale_);
-    SDL_SetWindowSize(window_, static_cast<int>(windowSize_.width), static_cast<int>(windowSize_.height));
+    sizeWindow(windowSize(width, height, scale_));
     if (panelHost_ != nullptr) panelHost_->scaleText(panelTextScale(scale_));
   }
 
@@ -681,37 +682,34 @@ class Player final : public snaggletooth::FrameObserver, public snaggletooth::Pp
   // ImGui's backends do not start over the window.
   [[nodiscard]] bool openPanel(std::function<PanelModel()> look,
                                std::function<void(const PanelActions&)> act, std::string& error) {
-    try {
-      panelHost_ = std::make_unique<PanelHost>(
-          window_, renderer_, gpu_ != nullptr ? gpu_->device() : nullptr,
-          gpu_ != nullptr ? gpu_->swapchainFormat() : SDL_GPU_TEXTUREFORMAT_INVALID);
-    } catch (const std::runtime_error& e) {
-      error = e.what();
-      return false;
-    }
-    panelHost_->scaleText(panelTextScale(scale_));
+    if (panelHost_ == nullptr && !makeHost(error)) return false;
     panelLook_ = std::move(look);
     panelAct_ = std::move(act);
     return true;
   }
 
+  // The rate the title last showed, `60.1 fps`; empty before the first.
+  [[nodiscard]] const std::string& rate() const noexcept { return rate_; }
+
   // One pass of a stop or of the close, while the machine runs nothing: the events;
-  // where a panel is open, the panel drawn over the last picture, presented every
-  // pass, and what the person did in it handed on; with none, the last picture
-  // presented again where the window was exposed; and the title set to `status`
+  // where a panel is open, the panel drawn over the last picture with the host's
+  // overlay under it, presented every pass, and what the person did in it handed
+  // on; with none, the last picture presented again with the host's overlay every
+  // pass where there is one, and where the window was exposed where there is not; and the title set to `status`
   // beside the game's name when it changed and half a second has passed since it
   // was last set. The first pass after `held` sets it at once.
   void stoppedPass(const std::string& status) {
-    panelUp_ = panelHost_ != nullptr;
+    panelUp_ = static_cast<bool>(panelLook_);
     pump();
     const bool exposed = std::exchange(exposed_, false);
+    const bool overlaid = beginOverlay();
     if (panelUp_) {
-      panelHost_->begin();
+      if (!overlaid) panelHost_->begin();
       const PanelActions did = drawPanel(panelLook_(), panelEdits_);
-      presentAgain();
+      presentAgain(true);
       panelAct_(did);
-    } else if (exposed) {
-      presentAgain();
+    } else if (overlaid || exposed) {
+      presentAgain(overlaid);
     }
     const std::uint64_t now = SDL_GetTicksNS();
     if (now - stoppedTitleAt_ >= kNanosPerSecond / 2u) {
@@ -809,16 +807,16 @@ class Player final : public snaggletooth::FrameObserver, public snaggletooth::Pp
     const snaggletooth::gpu::RowMap rows = gpu_->lastRows();
     const unsigned shownRows = snaggletooth::gpu::rowsUnder(rows, timeline.height);
     const WindowSize want = windowSize(timeline.width, shownRows, scale_);
-    if (want != windowSize_) {
-      SDL_SetWindowSize(window_, static_cast<int>(want.width), static_cast<int>(want.height));
-      windowSize_ = want;
-    }
+    if (want != windowSize_) sizeWindow(want);
     const std::uint64_t at = SDL_GetTicksNS();
     if (!thinned() || at - lastShown_ >= showEvery_) {
-      if (!gpu_->present(timeline.width, shownRows) && !presentRefused_) {
+      const bool overlaid = beginOverlay();
+      if (overlaid) overlayOnDevice();
+      if (!gpu_->present(timeline.width, shownRows, top_) && !presentRefused_) {
         std::cerr << "the GPU device cannot present: " << SDL_GetError() << "\n";
         presentRefused_ = true;
       }
+      if (overlaid) gpu_->setOverlay({}, {});
       lastShown_ = at;
       lastShownWidth_ = timeline.width;
       lastShownRows_ = shownRows;
@@ -915,6 +913,7 @@ class Player final : public snaggletooth::FrameObserver, public snaggletooth::Pp
     // window's title is read as.
     if ((frames_ % kTitleFrames) == 0u) {
       const std::string rate = rateText(milliFps(now - titleAt_, frames_ - titleFrames_)) + " fps";
+      rate_ = rate;
       const std::string text = title_ + " — " + (titleExtra_ ? titleExtra_(rate, now, titleRoom()) : rate);
       SDL_SetWindowTitle(window_, text.c_str());
       titleAt_ = now;
@@ -1028,18 +1027,67 @@ class Player final : public snaggletooth::FrameObserver, public snaggletooth::Pp
     // makes each source pixel a scale-by-scale block. A frame of a new shape — interlace
     // turned on, hi-res entered — resizes the window to fit before it is shown.
     const WindowSize want = windowSize(picture.width, picture.height, scale_);
-    if (want != windowSize_) {
-      SDL_SetWindowSize(window_, static_cast<int>(want.width), static_cast<int>(want.height));
-      windowSize_ = want;
-    }
+    if (want != windowSize_) sizeWindow(want);
     const SDL_Rect rows{0, 0, static_cast<int>(picture.width), static_cast<int>(picture.height)};
     SDL_UpdateTexture(texture_, &rows, picture.pixels, static_cast<int>(picture.width * 4u));
     const SDL_FRect source{0.0f, 0.0f, static_cast<float>(picture.width),
                            static_cast<float>(picture.height)};
+    const bool overlaid = beginOverlay();
     SDL_RenderClear(renderer_);
-    SDL_RenderTexture(renderer_, texture_, &source, nullptr);
+    SDL_RenderTexture(renderer_, texture_, &source, pictureRect());
+    if (overlaid) panelHost_->end(renderer_);
     SDL_RenderPresent(renderer_);
     lastSource_ = source;
+  }
+
+  // The window at the picture's `size`, the host's band above it.
+  void sizeWindow(WindowSize size) {
+    windowSize_ = size;
+    SDL_SetWindowSize(window_, static_cast<int>(size.width), static_cast<int>(size.height + top_));
+  }
+
+  // Where the picture is drawn: the whole window, or the part under the host's band.
+  [[nodiscard]] const SDL_FRect* pictureRect() {
+    if (top_ == 0u) return nullptr;
+    pictureRect_ = SDL_FRect{0.0f, static_cast<float>(top_), static_cast<float>(windowSize_.width),
+                             static_cast<float>(windowSize_.height)};
+    return &pictureRect_;
+  }
+
+  // The context over the window, for the disassembly's panel and the host's
+  // overlay. False with `error` set where Dear ImGui's backends do not start.
+  [[nodiscard]] bool makeHost(std::string& error) {
+    try {
+      panelHost_ = std::make_unique<PanelHost>(
+          window_, renderer_, gpu_ != nullptr ? gpu_->device() : nullptr,
+          gpu_ != nullptr ? gpu_->swapchainFormat() : SDL_GPU_TEXTUREFORMAT_INVALID);
+    } catch (const std::runtime_error& e) {
+      error = e.what();
+      return false;
+    }
+    panelHost_->scaleText(panelTextScale(scale_));
+    return true;
+  }
+
+  // A frame of the window's context begun and the host's overlay drawn in it, the
+  // band it takes at the top of the window kept and the window resized where it
+  // changed. False, with nothing begun, where the host draws no overlay.
+  [[nodiscard]] bool beginOverlay() {
+    if (!hooks_.overlay || panelHost_ == nullptr) return false;
+    panelHost_->begin();
+    const float band = hooks_.overlay();
+    const unsigned top = band > 0.0f ? static_cast<unsigned>(std::lround(band)) : 0u;
+    if (top != top_) {
+      top_ = top;
+      sizeWindow(windowSize_);
+    }
+    return true;
+  }
+
+  // The frame begun drawn over the GPU device's next present.
+  void overlayOnDevice() {
+    gpu_->setOverlay([this](SDL_GPUCommandBuffer* command) { panelHost_->prepare(command); },
+                     [this](SDL_GPUCommandBuffer* command, SDL_GPURenderPass* pass) { panelHost_->draw(command, pass); });
   }
 
   // Under --gpu-verify: the device's texture, drawn line for line, against the machine's
@@ -1103,23 +1151,22 @@ class Player final : public snaggletooth::FrameObserver, public snaggletooth::Pp
     if (!scriptAt_.empty()) recorder_.frame(at, one, two);
   }
 
-  // The last picture presented again, with the panel over it while it is up. Over
-  // the GPU device the panel is the present's overlay for this one present only, so
-  // every present of a running game is the device's own.
-  void presentAgain() {
+  // The last picture presented again, with the frame begun in the window's context
+  // over it where `drawn`: the panel, the host's overlay. Over the GPU device that
+  // frame is the present's overlay for this one present only, over a black window
+  // where no picture has been presented yet — a disassembly's opening stops the
+  // game before its first frame.
+  void presentAgain(bool drawn) {
     if (gpu_ != nullptr) {
-      if (lastShownWidth_ == 0u) return;
-      if (panelUp_) {
-        gpu_->setOverlay([this](SDL_GPUCommandBuffer* command) { panelHost_->prepare(command); },
-                         [this](SDL_GPUCommandBuffer* command, SDL_GPURenderPass* pass) { panelHost_->draw(command, pass); });
-      }
-      static_cast<void>(gpu_->present(lastShownWidth_, lastShownRows_));
+      if (lastShownWidth_ == 0u && !drawn) return;
+      if (drawn) overlayOnDevice();
+      static_cast<void>(gpu_->present(lastShownWidth_, lastShownRows_, top_));
       gpu_->setOverlay({}, {});
       return;
     }
     SDL_RenderClear(renderer_);
-    SDL_RenderTexture(renderer_, texture_, &lastSource_, nullptr);
-    if (panelUp_) panelHost_->end(renderer_);
+    SDL_RenderTexture(renderer_, texture_, &lastSource_, pictureRect());
+    if (drawn) panelHost_->end(renderer_);
     SDL_RenderPresent(renderer_);
   }
 
@@ -1128,7 +1175,7 @@ class Player final : public snaggletooth::FrameObserver, public snaggletooth::Pp
     SDL_Event event;
     while (SDL_PollEvent(&event)) {
       if (hooks_.event && hooks_.event(event)) continue;
-      if (panelUp_) panelHost_->event(event);
+      if (panelHost_ != nullptr && (panelUp_ || hooks_.overlay)) panelHost_->event(event);
       if (event.type == SDL_EVENT_QUIT || event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
         closed_ = true;
         ++closeAsks_;
@@ -1239,7 +1286,10 @@ class Player final : public snaggletooth::FrameObserver, public snaggletooth::Pp
   bool closed_ = false;
   unsigned closeAsks_ = 0;     // the window system's requests to close, since the close's loop last took them
   bool exposed_ = false;       // the window was exposed since a stop's pass last presented the picture again
-  std::unique_ptr<PanelHost> panelHost_;                // under --disasm, the panel's context
+  std::unique_ptr<PanelHost> panelHost_;                // under --disasm or the host's overlay, the window's context
+  unsigned top_ = 0;              // the host's band above the picture, in the window's pixels
+  SDL_FRect pictureRect_{};       // where the picture is drawn under that band
+  std::string rate_;              // the rate the title last showed
   std::function<PanelModel()> panelLook_;               // the panel at each pass
   std::function<void(const PanelActions&)> panelAct_;  // what the person did in it, handed on
   PanelEdits panelEdits_;                               // the size fields' text between passes
@@ -1517,10 +1567,10 @@ std::optional<Refusal> GameSession::open(SDL_Window* window) {
     // The close's meter counts from the most the buffer held once the close
     // began, which the panel's closure keeps from one pass to the next.
     if (!player.openPanel(
-            [&live, chord, closeMost = std::uint64_t{0}]() mutable {
+            [&live, chord, note = hooks_.closingNote, closeMost = std::uint64_t{0}]() mutable {
               const LiveStatus status = live.status();
               if (status.closing) closeMost = std::max(closeMost, status.buffer.held);
-              return panelOf(status, chord, closeMost);
+              return panelOf(status, chord, closeMost, note.empty() ? std::string_view(kExitNote) : note);
             },
             [&live](const PanelActions& did) {
               if (did.toggle) live.togglePause();
@@ -1728,7 +1778,7 @@ void GameSession::setScale(unsigned scale) {
 }
 
 SessionStatus GameSession::status() const {
-  SessionStatus status{.disassembling = live_.has_value(), .closing = closing_};
+  SessionStatus status{.disassembling = live_.has_value(), .running = false, .resumable = false, .closing = closing_};
   if (live_) {
     const LiveStatus look = live_->status();
     const bool stopped = look.stopped != Stopped::No;
@@ -1744,6 +1794,15 @@ SessionStatus GameSession::status() const {
 HotkeyMap GameSession::hotkeys() const {
   return devices_ ? devices_->hotkeys() : HotkeyMap{};
 }
+
+std::optional<LiveStatus> GameSession::disassembly() const {
+  if (!live_) return std::nullopt;
+  return live_->status();
+}
+
+std::string GameSession::disassemblyText() const { return live_ ? live_->statusText() : std::string(); }
+
+std::string GameSession::rate() const { return player_ ? player_->rate() : std::string(); }
 
 int GameSession::close() {
   closing_ = true;

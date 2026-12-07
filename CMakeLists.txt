@@ -729,6 +729,14 @@ if((SNAGGLETOOTH_BUILD_PLAYER AND SNAGGLETOOTH_BUILD_TOOLS) OR SNAGGLETOOTH_BUIL
     else()
       target_compile_options(snes_player PRIVATE -Wall -Wextra -Werror)
     endif()
+    # Outside a debug build the player drops the code nothing reaches and carries no local
+    # symbols, as Snaggles does.
+    if(APPLE)
+      target_link_options(snes_player PRIVATE $<$<NOT:$<CONFIG:Debug>>:-Wl,-dead_strip -Wl,-x>)
+    elseif(NOT MSVC)
+      target_compile_options(snes_player PRIVATE $<$<NOT:$<CONFIG:Debug>>:-ffunction-sections -fdata-sections>)
+      target_link_options(snes_player PRIVATE $<$<NOT:$<CONFIG:Debug>>:-Wl,--gc-sections -s>)
+    endif()
 
     # The GPU PPU held to the machine's own frame over a whole run, headless: one row a
     # cartridge, which the sweep driver runs over the library.
@@ -747,17 +755,30 @@ if((SNAGGLETOOTH_BUILD_PLAYER AND SNAGGLETOOTH_BUILD_TOOLS) OR SNAGGLETOOTH_BUIL
   # menu bar is AppKit's, in Objective-C++.
   if(SNAGGLETOOTH_BUILD_SNAGGLES)
     set(SNAGGLES_SOURCES tools/snaggles/snaggles_main.cpp tools/snaggles/app.cpp tools/snaggles/settings.cpp
-      tools/snaggles/settings_view.cpp tools/snaggles/menu.cpp tools/snaggles/dialogs.cpp)
+      tools/snaggles/settings_view.cpp tools/snaggles/menu.cpp tools/snaggles/dialogs.cpp
+      tools/snaggles/sha1.cpp tools/snaggles/project.cpp tools/snaggles/history.cpp tools/snaggles/stats_view.cpp
+      tools/snaggles/new_disassembly_view.cpp tools/snaggles/menu_drawn.cpp)
+    # The menu bar is the platform's own: AppKit's on the Mac, a Win32 menu on Windows, and
+    # one drawn with Dear ImGui on Linux (menu_drawn.cpp, which also draws the window's empty
+    # state on Windows and Linux).
     if(APPLE)
-      list(APPEND SNAGGLES_SOURCES tools/snaggles/menu_mac.mm)
+      list(APPEND SNAGGLES_SOURCES tools/snaggles/menu_mac.mm tools/snaggles/dialogs_mac.mm)
+    elseif(WIN32)
+      list(APPEND SNAGGLES_SOURCES tools/snaggles/menu_windows.cpp)
+    else()
+      list(APPEND SNAGGLES_SOURCES tools/snaggles/menu_linux.cpp)
     endif()
     add_executable(snaggles ${SNAGGLES_SOURCES} ${SNAGGLETOOTH_PLAYER_RUN_SOURCES})
     target_link_libraries(snaggles PRIVATE
       snaggletooth_player_pads snaggletooth_video snaggletooth_imgui_sdl SDL3::SDL3)
     target_compile_definitions(snaggles PRIVATE SDL_MAIN_HANDLED)
     if(APPLE)
-      set_source_files_properties(tools/snaggles/menu_mac.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+      set_source_files_properties(tools/snaggles/menu_mac.mm tools/snaggles/dialogs_mac.mm
+        PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
       target_link_libraries(snaggles PRIVATE "-framework AppKit")
+    elseif(WIN32)
+      # The window is subclassed to catch its menu's commands.
+      target_link_libraries(snaggles PRIVATE comctl32)
     endif()
     if(MSVC)
       target_compile_options(snaggles PRIVATE /W4 /WX)
@@ -989,6 +1010,9 @@ if(SNAGGLETOOTH_BUILD_TESTS)
     tests/tools/run_options_test.cpp
     tests/tools/snaggles_settings_test.cpp
     tests/tools/snaggles_menu_test.cpp
+    tests/tools/snaggles_sha1_test.cpp
+    tests/tools/snaggles_project_test.cpp
+    tests/tools/snaggles_history_test.cpp
     tools/player/user_files.cpp
     tools/player/pause.cpp
     tools/player/close_requests.cpp
@@ -996,6 +1020,9 @@ if(SNAGGLETOOTH_BUILD_TESTS)
     tools/player/run_options.cpp
     tools/snaggles/settings.cpp
     tools/snaggles/menu.cpp
+    tools/snaggles/sha1.cpp
+    tools/snaggles/project.cpp
+    tools/snaggles/history.cpp
   )
   # The differential links the representation and the cartridge tools publicly,
   # which link the library and both chip backends publicly and the codecs
@@ -1069,10 +1096,11 @@ if(SNAGGLETOOTH_BUILD_TESTS)
     endif()
     gtest_discover_tests(snaggletooth_gpu_tests DISCOVERY_TIMEOUT 60)
 
-    # The panel the player draws over a stopped game, and Snaggles's Settings window, read
-    # and clicked in a Dear ImGui context with no backend: a third executable, because it
-    # needs Dear ImGui, which only the window tools' block builds. It is registered under the
-    # GPU suite's switches, which every CI platform builds, so its count is the same on each.
+    # The panel the player draws over a stopped game, and Snaggles's Settings window, New
+    # Disassembly window, stats window, drawn menu bar and empty state, read and clicked in a
+    # Dear ImGui context with no backend: a third executable, because it needs Dear ImGui,
+    # which only the window tools' block builds. It is registered under the GPU suite's
+    # switches, which every CI platform builds, so its count is the same on each.
     add_executable(snaggletooth_player_tests
       tests/tools/panel_test.cpp
       tests/tools/snaggles_view_test.cpp
@@ -1080,6 +1108,10 @@ if(SNAGGLETOOTH_BUILD_TESTS)
       tools/player/pause.cpp
       tools/snaggles/settings.cpp
       tools/snaggles/settings_view.cpp
+      tools/snaggles/menu.cpp
+      tools/snaggles/menu_drawn.cpp
+      tools/snaggles/new_disassembly_view.cpp
+      tools/snaggles/stats_view.cpp
     )
     target_link_libraries(snaggletooth_player_tests PRIVATE
       snaggletooth_player_pads

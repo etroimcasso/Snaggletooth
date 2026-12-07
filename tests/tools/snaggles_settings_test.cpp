@@ -32,6 +32,7 @@ Settings everyChanged() {
   s.interlace = player::Interlace::Bob;
   s.sound = false;
   s.windowSize = 5;
+  s.pauseInBackground = true;
   s.mapping = "/maps/mine.snagpad";
   s.replay = Replay::Folder;
   s.replayPath = "/runs/inputs";
@@ -48,7 +49,10 @@ Settings everyChanged() {
   s.bufferFolder = "/scratch/buffer";
   s.threads = 6;
   s.resumeAt = 75;
-  s.stats = StatsPlace{.x = 12.5f, .y = 40.0f, .collapsed = true};
+  s.statsAttached = true;
+  s.stats = StatsPlace{.x = 12.5f, .y = 40.0f};
+  s.statsInGame = StatsPlace{.x = 300.25f, .y = 8.0f};
+  s.statsCollapsed = true;
   s.checkLines = true;
   s.compareGpu = true;
   s.stopAfter = 90;
@@ -97,6 +101,7 @@ TEST(SnagglesSettings, TheDefaultFileIsTheForm) {
             "interlaced games = weave\n"
             "sound = on\n"
             "window size = 3\n"
+            "pause in background = off\n"
             "[controls]\n"
             "mapping = automatic\n"
             "replay = off\n"
@@ -118,8 +123,11 @@ TEST(SnagglesSettings, TheDefaultFileIsTheForm) {
             "threads = automatic\n"
             "resume at = 50\n"
             "[stats window]\n"
+            "attached = off\n"
             "x = automatic\n"
             "y = automatic\n"
+            "in game x = automatic\n"
+            "in game y = automatic\n"
             "collapsed = off\n"
             "[diagnostics]\n"
             "check lines = off\n"
@@ -138,7 +146,7 @@ TEST(SnagglesSettings, AFileRoundTrips) {
   EXPECT_NE(text.find("files = 0.25\n"), std::string::npos);
   EXPECT_NE(text.find("snapshots = 20.000000001\n"), std::string::npos);
   EXPECT_NE(text.find("folder = /recordings/with spaces\n"), std::string::npos);
-  EXPECT_NE(text.find("x = 12.5\n"), std::string::npos);
+  EXPECT_NE(text.find("attached = on\nx = 12.5\ny = 40\nin game x = 300.25\nin game y = 8\ncollapsed = on\n"), std::string::npos);
   EXPECT_NE(text.find("game = /games/one.sfc\ndisassembly = /work/One Disasm\n"), std::string::npos);
   // Every value is the same with spaces around it and Windows line ends.
   std::string loose;
@@ -163,6 +171,7 @@ TEST(SnagglesSettings, ALineThatDoesNotReadLeavesTheDefault) {
       "sound = loud\n"
       "window size = 7\n"
       "window size = 0\n"
+      "pause in background = sometimes\n"
       "this line has no equals sign\n"
       "[controls]\n"
       "replay = maybe\n"
@@ -176,7 +185,9 @@ TEST(SnagglesSettings, ALineThatDoesNotReadLeavesTheDefault) {
       "threads = 0\n"
       "resume at = 101\n"
       "[stats window]\n"
+      "attached = sideways\n"
       "x = left\n"
+      "in game y = up\n"
       "collapsed = maybe\n"
       "[diagnostics]\n"
       "stop after = soon\n"

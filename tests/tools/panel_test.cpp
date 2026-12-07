@@ -364,6 +364,26 @@ TEST(PlayerPanel, OnceTheBufferIsEmptyTheCloseNamesItsStageAndItsMeterMoves) {
   EXPECT_TRUE(panelOf(tree, "").meter.empty());
 }
 
+TEST(PlayerPanel, TheHostsClosingStepIsNamedAsItsSentenceAndTheClosingNoteIsTheCallers) {
+  LiveStatus status = closingAt(Work::Host);
+  status.buffer.held = 0u;
+  status.step = "committing the session";
+  const PanelModel model = panelOf(status, "Cmd+P", 16'400'000'000u);
+  EXPECT_EQ(model.summary, "Committing the session.");
+  EXPECT_TRUE(model.indeterminate);
+  EXPECT_TRUE(model.meter.empty());
+  EXPECT_EQ(model.notes, (std::vector<std::string>{"The application will exit when done."}));
+  status.step.clear();
+  EXPECT_TRUE(panelOf(status, "").summary.empty()) << "an unnamed step has no line";
+  // A host whose close leaves the application running says so.
+  for (const Work work : {Work::Watching, Work::Tree, Work::Host}) {
+    LiveStatus closing = closingAt(work);
+    closing.step = "committing the session";
+    EXPECT_EQ(panelOf(closing, "", 0u, "The game will close when done.").notes,
+              (std::vector<std::string>{"The game will close when done."}));
+  }
+}
+
 TEST(PlayerPanel, ARunningGameHasNoPanel) {
   LiveStatus status = atTheCeilingsWithRates();
   status.stopped = Stopped::No;

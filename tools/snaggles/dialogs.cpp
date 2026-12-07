@@ -42,6 +42,13 @@ void registerEvents() {
 }
 
 void askForFile(Ask ask, SDL_Window* parent) {
+#if defined(__APPLE__)
+  // SDL's Mac chooser with no window under it is modal, which holds the menu bar.
+  if (ask == Ask::OpenGame || ask == Ask::DisassemblyGame || ask == Ask::FirstGame) {
+    askForGame(ask, parent);
+    return;
+  }
+#endif
   static constexpr SDL_DialogFileFilter kGames[] = {{"SNES Games", "sfc;smc;swc;fig"}, {"All Files", "*"}};
   static constexpr SDL_DialogFileFilter kMappings[] = {{"Controller Mappings", "snagpad"}, {"All Files", "*"}};
   static constexpr SDL_DialogFileFilter kRuns[] = {{"Recorded Runs", "snaginput"}, {"All Files", "*"}};
@@ -52,7 +59,24 @@ void askForFile(Ask ask, SDL_Window* parent) {
 }
 
 void askForFolder(Ask ask, SDL_Window* parent) {
+#if defined(__APPLE__)
+  // SDL's Mac folder chooser has no New Folder button.
+  if (ask == Ask::DisassemblyFolder || ask == Ask::RecordFolder || ask == Ask::BufferFolder) {
+    askForNewFolder(ask, parent);
+    return;
+  }
+#endif
   SDL_ShowOpenFolderDialog(answered, userdataOf(ask), parent, nullptr, false);
+}
+
+void pushAnswer(Ask ask, const std::optional<std::filesystem::path>& path) {
+  auto answer = std::make_unique<Answer>();
+  answer->ask = ask;
+  answer->path = path;
+  SDL_Event event{};
+  event.type = answerEvent;
+  event.user.data1 = answer.get();
+  if (SDL_PushEvent(&event)) static_cast<void>(answer.release());
 }
 
 std::optional<Answer> answerOf(const SDL_Event& event) {
@@ -85,6 +109,25 @@ bool isReopen(const SDL_Event& event) { return reopenEvent != 0u && event.type =
 
 void alert(const std::string& title, const std::string& text, SDL_Window* parent) {
   SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, title.c_str(), text.c_str(), parent);
+}
+
+bool confirm(const std::string& title, const std::string& text, const std::string& accept, SDL_Window* parent) {
+  constexpr int kCancel = 0;
+  constexpr int kAccept = 1;
+  const SDL_MessageBoxButtonData buttons[] = {
+      {SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT, kCancel, "Cancel"},
+      {SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT, kAccept, accept.c_str()},
+  };
+  const SDL_MessageBoxData box{.flags = SDL_MESSAGEBOX_WARNING | SDL_MESSAGEBOX_BUTTONS_LEFT_TO_RIGHT,
+                               .window = parent,
+                               .title = title.c_str(),
+                               .message = text.c_str(),
+                               .numbuttons = 2,
+                               .buttons = buttons,
+                               .colorScheme = nullptr};
+  int chosen = kCancel;
+  if (!SDL_ShowMessageBox(&box, &chosen)) return false;
+  return chosen == kAccept;
 }
 
 }  // namespace snaggletooth::snaggles

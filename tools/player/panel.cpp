@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cmath>
 #include <filesystem>
 #include <optional>
@@ -53,13 +54,13 @@ constexpr float kFontSize = 15.0f;  // the panel's text, in points, before the w
 }
 
 // The close: its stage, and how far it has come where that is known.
-void closeOf(const LiveStatus& status, std::uint64_t closeMost, PanelModel& model) {
+void closeOf(const LiveStatus& status, std::uint64_t closeMost, std::string_view closingNote, PanelModel& model) {
   model.kind = PanelKind::Closing;
   model.heading = "Finishing the disassembly";
   model.mark = false;
   model.controls = false;
   model.parts.clear();
-  model.notes.emplace_back("The application will exit when done.");
+  model.notes.emplace_back(closingNote);
   model.stepNumber = status.stepNumber;
   model.stepsTotal = status.stepsTotal;
   const std::uint64_t held = status.buffer.held;
@@ -93,6 +94,14 @@ void closeOf(const LiveStatus& status, std::uint64_t closeMost, PanelModel& mode
     case Work::Render: model.summary = "Running snes_render over the tree."; break;
     case Work::Verify: model.summary = "Running snes_verify over the tree."; break;
     case Work::Done: model.summary = "Closing the buffer."; break;
+    case Work::Host:
+      // The host's own step, named as the host names it (`committing the session`),
+      // as a sentence: `Committing the session.`
+      if (!status.step.empty()) {
+        model.summary = status.step + ".";
+        model.summary[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(model.summary[0])));
+      }
+      break;
     case Work::Watching: break;
   }
 }
@@ -359,7 +368,8 @@ void label(const char* text) {
 
 }  // namespace
 
-PanelModel panelOf(const LiveStatus& status, std::string_view chord, std::uint64_t closeMost) {
+PanelModel panelOf(const LiveStatus& status, std::string_view chord, std::uint64_t closeMost,
+                   std::string_view closingNote) {
   PanelModel model;
   const disasm::BufferedRun::Progress& buffer = status.buffer;
   model.pause = status.pause;
@@ -375,7 +385,7 @@ PanelModel panelOf(const LiveStatus& status, std::string_view chord, std::uint64
                 sizeText(buffer.snapshotFileBytes) + " of " + sizeText(buffer.snapshotBytes);
 
   if (status.closing) {
-    closeOf(status, closeMost, model);
+    closeOf(status, closeMost, closingNote, model);
     return model;
   }
   if (status.stopped == Stopped::No) {

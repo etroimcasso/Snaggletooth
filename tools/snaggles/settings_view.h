@@ -11,8 +11,8 @@
 //   if (did.changed) apply(*did.changed);
 //   if (did.choose) snaggles::askForFile(*did.choose, window);  // `dialogs.h`
 //
-// Play Sound and Window Size apply at once; while a game is open every other tab,
-// and General above those two, ends with `Changes take effect the next time you
+// Play Sound, Window Size and Pause When Snaggles Is in the Background apply at
+// once; while a game is open every other tab, and General above those three, ends with `Changes take effect the next time you
 // open a game.` While a disassembly is open the two thread boxes show checked and
 // dimmed, `On while disassembling.` beside them. A size field reads as the
 // `--disasm-*` options do (`player::parseGigabytes`) and Stop After as whole

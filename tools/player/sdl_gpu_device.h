@@ -69,8 +69,11 @@ class SdlGpuDevice final : public gpu::Device {
   // The texture's top-left `width` by `rows` texels blitted to the whole of the
   // claimed window, nearest-neighbor, then the overlay over it where one is set. A
   // window with no swapchain texture to give, minimized say, is a present skipped
-  // and answered true.
-  [[nodiscard]] bool present(unsigned width, unsigned rows);
+  // and answered true. `top` leaves that many of the swapchain's rows at the top
+  // cleared to black for the overlay, and the picture is blitted under them. A
+  // `width` or `rows` of 0 presents no picture: the window cleared to black, the
+  // overlay over it.
+  [[nodiscard]] bool present(unsigned width, unsigned rows, unsigned top = 0u);
   // A drawing over the picture at each present: `prepare` is called with the
   // present's command buffer after the blit, outside any pass, and `draw` inside
   // one render pass on the window's swapchain texture that keeps what the blit put
