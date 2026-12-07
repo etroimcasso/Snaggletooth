@@ -858,12 +858,11 @@ struct Graph {
     return first;
   }
 
-  // The successors a walk follows without entering a call: fall-through,
-  // branch target, jump target, sightings. `beyond` is set where a jump names
-  // nothing the analysis can follow.
-  [[nodiscard]] std::vector<std::size_t> walkSuccessors(std::size_t i, bool& beyond) const {
+  // The successors a walk follows without entering a call, appended to `out` in
+  // this order: fall-through, branch target, jump target, sightings. `beyond` is
+  // set where a jump names nothing the analysis can follow.
+  void walkSuccessors(std::size_t i, bool& beyond, std::vector<std::size_t>& out) const {
     const Node& node = program.nodes[i];
-    std::vector<std::size_t> out;
     auto push = [&](const std::optional<std::size_t>& s) {
       if (s) out.push_back(*s);
       else beyond = true;
@@ -893,7 +892,6 @@ struct Graph {
       case Flow::Halt:
         break;
     }
-    return out;
   }
 
   // The roots a call names: its constant target, or the sightings at it.
@@ -930,7 +928,7 @@ Summary walk(const Graph& graph, std::size_t root) {
       summary.callees.insert(summary.callees.end(), callees.begin(), callees.end());
     }
     bool beyond = false;
-    for (const std::size_t s : graph.walkSuccessors(i, beyond)) pending.push_back(s);
+    graph.walkSuccessors(i, beyond, pending);
     if (beyond) summary.opaque = true;
   }
   std::sort(summary.callees.begin(), summary.callees.end());

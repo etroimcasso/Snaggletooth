@@ -83,8 +83,10 @@
 // `Writing the last tree: proving what every
 // path reaches.` with `about 40 s left` beside the meter where the session's
 // last tree gives a time, `Running snes_render over the tree.`, `Running
-// snes_verify over the tree.`, `Closing the buffer.` The last line is always
-// `The application will exit when done.` A rate is said in whole megabytes a second from
+// snes_verify over the tree.`, `Closing the buffer.`, and a step the host runs
+// at the close's end by the name it gives it (`LiveOptions::closingStep`):
+// `Committing the session.` The last line is the caller's closing note,
+// `The application will exit when done.` unless it gives another. A rate is said in whole megabytes a second from
 // 10 up, in tenths under that, rounded down (`0.2 MB a second`), and as `under
 // 0.1 MB a second` below a tenth.
 
@@ -167,7 +169,11 @@ struct PanelModel {
 // RAM stands at its level (`BufferedRun::Progress::memoryLevel`), the buffer is
 // empty, or the same second case holds. It is never true for a resume the run
 // refuses.
-[[nodiscard]] PanelModel panelOf(const LiveStatus& status, std::string_view chord, std::uint64_t closeMost = 0);
+//
+// `closingNote` is the close's last line, what happens once it is done.
+inline constexpr const char* kExitNote = "The application will exit when done.";
+[[nodiscard]] PanelModel panelOf(const LiveStatus& status, std::string_view chord, std::uint64_t closeMost = 0,
+                                 std::string_view closingNote = kExitNote);
 
 struct PanelLimits {
   std::uint64_t memoryBytes = 0;

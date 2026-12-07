@@ -168,6 +168,26 @@ struct Pacing {
   return isRate(panel) ? panel : console;
 }
 
+// ---- the run's speed -----------------------------------------------------------------
+//
+// A run plays at a share of the console's own rate, or with no pacing at all. At any
+// share but a hundred percent the run is paced to `scaledRate` and is not held to the
+// panel: the window is drawn no faster than `unthrottledShowRate` of the scaled rate
+// allows, and the sound plays at the same share of its rate, pitched with it. Every
+// cycle is emulated whatever the speed; a recording, a script and `--seconds` count
+// the machine's own time.
+struct Speed {
+  unsigned percent = 100;  // of the console's rate; read only where `unlimited` is false
+  bool unlimited = false;  // no frame waits for its deadline, as `--unthrottled` runs
+  friend constexpr bool operator==(const Speed&, const Speed&) = default;
+};
+
+// `rate` times `percent` over a hundred, as the exact ratio: `rate`'s numerator times
+// `percent`, its denominator times a hundred.
+[[nodiscard]] constexpr FrameRate scaledRate(FrameRate rate, unsigned percent) noexcept {
+  return FrameRate{.numerator = rate.numerator * percent, .denominator = rate.denominator * 100u};
+}
+
 // ---- the window's size --------------------------------------------------------------
 //
 // The picture the machine draws comes in more than one shape: a progressive frame is 224

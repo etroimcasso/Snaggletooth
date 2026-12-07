@@ -109,6 +109,14 @@ struct LiveOptions {
   std::filesystem::path commands;             // the directory `snes_render` and `snes_verify` are in; empty: neither is run
   std::filesystem::path image;                // the image's path, as `snes_verify` is handed it
   std::uint64_t treeIntervalNanos = 5'000'000'000;  // the least time from one tree's end to the next look at the run, a year at most
+  // A step of the host's own, run on the tree's thread as the close's last work:
+  // after the last tree is written and the two commands have run, and before the
+  // buffer closes; handed the last tree's summary. It is not run where the last
+  // tree was not written. `closingStepName` is what the close calls it while it
+  // runs (`Work::Host`), in the close's own words: `committing the session`.
+  // Empty: the close has no such step.
+  std::function<void(const TreeSummary& last)> closingStep;
+  std::string closingStepName;
 };
 
 struct LiveHooks {
@@ -135,7 +143,9 @@ struct LiveHooks {
 // session's first tree.
 // `Plan` is the making of the plan from the tree's records, after `Records` and
 // before the first tree.
-enum class Work : std::uint8_t { Watching, Tree, Render, Verify, Done, Records, Plan };
+// `Host` is the host's closing step (`LiveOptions::closingStep`), which
+// `LiveStatus::step` names while it runs.
+enum class Work : std::uint8_t { Watching, Tree, Render, Verify, Done, Records, Plan, Host };
 
 // One look at the disassembly, for a title, a line or a panel.
 struct LiveStatus {
@@ -145,7 +155,7 @@ struct LiveStatus {
   bool memoryStop = false;                        // a stop at the ceilings that is RAM alone past its ceiling
   bool closing = false;
   Work work = Work::Watching;
-  std::string step;                               // the step of the tree being made (`LiveHooks::step`), or empty
+  std::string step;                               // the step of the tree being made (`LiveHooks::step`), the host's step's name, or empty
   std::optional<double> treeSecondsLeft;          // what that tree has left (`TreeSteps::secondsLeft`)
   std::size_t records = 0;                        // the run records the tree held when the session began
   std::size_t recordsRead = 0;                    // of those, the ones read so far
@@ -156,6 +166,7 @@ struct LiveStatus {
   std::size_t stepNumber = 0;
   std::size_t stepsTotal = 0;
   std::size_t trees = 0;                          // trees written so far
+  std::optional<TreeSummary> lastTree;            // the last of them, as its `tree:` line counts it
   std::uint64_t ceiling = 0;                      // the two ceilings together
   std::uint64_t resumeLevel = 0;
   PauseSettings pause;

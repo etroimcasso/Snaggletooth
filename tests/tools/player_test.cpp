@@ -733,6 +733,40 @@ TEST(PlayerDisplay, AnUnthrottledWindowIsPresentedAtThePanelsRate) {
             FrameDeadline(Region::Pal).owedAt(1u));
 }
 
+TEST(PlayerDisplay, AScaledRateIsTheConsolesTimesItsShare) {
+  // The ratio is carried exactly: the console's numerator times the percent, its
+  // denominator times a hundred.
+  for (const unsigned percent : {50u, 75u, 100u, 150u, 200u, 300u}) {
+    for (const FrameRate console : {kNtsc, kPal}) {
+      const FrameRate scaled = scaledRate(console, percent);
+      EXPECT_EQ(scaled.numerator, console.numerator * percent) << percent;
+      EXPECT_EQ(scaled.denominator, console.denominator * 100u) << percent;
+    }
+  }
+  // So its deadlines are the console's own, stretched or squeezed exactly: at 200
+  // percent two frames take the console's one, at 50 percent one takes its two, at
+  // 150 three take its two, at 75 three take its four, at 300 three take its one.
+  const FramePace console(kNtsc);
+  EXPECT_EQ(FramePace(scaledRate(kNtsc, 100u)).owedAt(4693u), console.owedAt(4693u));
+  EXPECT_EQ(FramePace(scaledRate(kNtsc, 200u)).owedAt(2u), console.owedAt(1u));
+  EXPECT_EQ(FramePace(scaledRate(kNtsc, 50u)).owedAt(1u), console.owedAt(2u));
+  EXPECT_EQ(FramePace(scaledRate(kNtsc, 150u)).owedAt(3u), console.owedAt(2u));
+  EXPECT_EQ(FramePace(scaledRate(kNtsc, 75u)).owedAt(3u), console.owedAt(4u));
+  EXPECT_EQ(FramePace(scaledRate(kNtsc, 300u)).owedAt(3u), console.owedAt(1u));
+  EXPECT_EQ(FramePace(scaledRate(kPal, 200u)).owedAt(2000u), FrameDeadline(Region::Pal).owedAt(1000u));
+}
+
+TEST(PlayerDisplay, AScaledRunIsShownAtThePanelsRate) {
+  // A run at any speed but the console's is shown no faster than its panel refreshes,
+  // as an unthrottled one is; with no panel rate, at the scaled rate itself.
+  EXPECT_EQ(FramePace(unthrottledShowRate(scaledRate(kNtsc, 300u), kPanel60)).wholeNanos(), 16666666ull);
+  EXPECT_EQ(FramePace(unthrottledShowRate(scaledRate(kNtsc, 50u), kPanel144)).owedAt(144u), 1000000000ull);
+  EXPECT_EQ(FramePace(unthrottledShowRate(scaledRate(kNtsc, 300u), FrameRate{})).owedAt(3u),
+            FramePace(kNtsc).owedAt(1u));
+  EXPECT_EQ(FramePace(unthrottledShowRate(scaledRate(kPal, 50u), FrameRate{})).owedAt(1u),
+            FrameDeadline(Region::Pal).owedAt(2u));
+}
+
 TEST(PlayerDisplay, TheWindowIsTheFramesOwnPixelsTimesTheScale) {
   // A progressive frame, 256x224, at scale 5 is a 1280x1120 window.
   EXPECT_EQ(windowSize(256u, 224u, 5u), (WindowSize{.width = 1280u, .height = 1120u}));

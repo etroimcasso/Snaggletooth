@@ -1,0 +1,258 @@
+#pragma once
+
+// A game run in a window the host made: the cartridge, the machine, its sound,
+// the keyboard and the pads, the pacing, the recording, the disassembly beside
+// the game, and the window's picture, title and panel. snes_player is a host of
+// one session; a host that runs one game after another runs a session for each.
+//
+// A session opens in three stages, so a host can keep the work that needs no
+// SDL ahead of SDL and the work that needs no window ahead of the window:
+//
+//   player::GameSession session(options, {});
+//   if (auto refused = session.prepare()) return refuse(*refused);  // no SDL needed
+//   SDL_Init(session.subsystems());
+//   if (auto refused = session.build()) return refuse(*refused);    // no window needed
+//   SDL_Window* window = SDL_CreateWindow(title, width, height, session.windowFlags());
+//   if (auto refused = session.open(window)) return refuse(*refused);
+//   while (session.step()) {
+//   }
+//   const int code = session.close();
+//   SDL_DestroyWindow(window);
+//
+// `open` runs whichever of `prepare` and `build` has not run. A refusal carries
+// the line the run prints for it and exit code 1, and the host destroys a
+// refused session rather than opening it again.
+//
+// The window is the host's. A session draws into it through an SDL renderer it
+// makes over the window, or through the GPU device it claims the window for
+// under `--gpu-ppu`, and gives both back when `close` returns or the session is
+// destroyed, so the window outlives the session. A window handed over hidden is
+// shown once the renderer is made, which is how a host keeps the window from
+// flashing while the renderer settles; `windowFlags` answers the flags that do
+// so. The window is resized to each frame's shape times the scale.
+//
+// Every call is made on the thread that made the window.
+
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "SDL3/SDL_events.h"
+#include "SDL3/SDL_init.h"
+#include "SDL3/SDL_video.h"
+#include "player/close_requests.h"
+#include "player/live_disasm.h"
+#include "player/pad_config.h"
+#include "player/run_options.h"
+#include "player/sdl_gpu_device.h"
+#include "player/user_files.h"
+#include "rom/input_script.h"
+#include "snaggletooth/apu/dsp.h"
+#include "snaggletooth/snes/snes.h"
+
+namespace snaggletooth::player {
+
+class Devices;
+class Sound;
+class Player;
+
+// What a host adds to a session; every member is optional, and a session with
+// none runs as snes_player runs.
+struct SessionHooks {
+  // Handed every event the session polls, first; true when the host took the
+  // event, which the session then leaves alone.
+  std::function<bool(const SDL_Event&)> event;
+  // Called once each pass of `step`, and once each pass while the game is
+  // stopped or closing, for a window of the host's own.
+  std::function<void()> idle;
+  // The keyboard drives the pads only while the game's window has the keyboard
+  // focus (`SDL_GetKeyboardFocus`). Off, the keyboard drives them whichever of
+  // the application's windows has it.
+  bool keyboardNeedsFocus = false;
+  // Asked of a reset or pause chord of the mapping's `[hotkeys]` as it is
+  // pressed: true where the host's menu carries the chord and acts on it, and the
+  // session then acts on it not at all. Empty, the session acts on every chord.
+  std::function<bool(const Chord&)> menuTakes;
+  // The pause chord pauses a game that disassembles nothing as `pause` does.
+  // Off, such a game goes on and says once that it does.
+  bool pauseAnyGame = false;
+  // Every gamepad already connected when the game opens is taken then, each on the
+  // lowest port free. A host that started SDL's gamepad subsystem before the
+  // session existed has had their arrival announced to it instead; off, the
+  // session takes each pad as its arrival reaches the session.
+  bool takeConnectedPads = false;
+  // Drawn with Dear ImGui over the picture at every present, in the game window's
+  // own context, which takes every event of the window: a host's windows inside
+  // the game's. Called inside the frame, before the disassembly's panel where it
+  // is up, so the panel lies over what it draws. Answers the band at the top of
+  // the window, in the window's pixels, that the picture leaves to it — a menu bar
+  // drawn there — or 0; the window grows by the band and the picture is drawn
+  // under it. Empty, the session draws nothing of the host's and makes no
+  // context for it.
+  std::function<float()> overlay;
+  // The close panel's last line, what happens once the disassembly's close is
+  // done; empty keeps `The application will exit when done.`
+  std::string closingNote;
+};
+
+// Where a session's game stands, for a host's menu.
+struct SessionStatus {
+  bool disassembling = false;  // the game is disassembled as it is played (`--disasm`)
+  bool running = false;        // the machine runs: nothing has stopped it and the close has not begun
+  // The game is stopped and Resume answers: a pause by hand; a stop of the
+  // disassembly's that its panel offers to resume (`PanelModel::canResume`); the
+  // disassembly's opening, which Resume plays on through.
+  bool resumable = false;
+  bool closing = false;  // `close` is running
+};
+
+// The mapping's reset and pause chords as a run would take them: `configPath`,
+// else the user files' own mapping, else the built-in one, each filled from the
+// built-in one as a run fills it, with every key resolved through SDL's names.
+// Nothing, with `error` set, where the mapping does not read. Needs no SDL
+// subsystem.
+[[nodiscard]] std::optional<HotkeyMap> hotkeysFor(const std::string& configPath, std::string& error);
+
+// A chord as the person presses it: its modifiers and its key as the keyboard
+// names them, `Cmd+P` on a Mac and `Ctrl+P` elsewhere.
+[[nodiscard]] std::string chordText(const Chord& chord);
+
+// Where the platform keeps a person's files: SNAGGLETOOTH_USER_FILES where it is
+// set and not empty, and SDL_GetPrefPath's answer otherwise. Nothing, with
+// `error` set, where the platform does not say. Needs no SDL subsystem.
+[[nodiscard]] std::optional<std::filesystem::path> userFilesRoot(std::string& error);
+
+class GameSession {
+ public:
+  GameSession(RunOptions options, SessionHooks hooks);
+  ~GameSession();
+  GameSession(const GameSession&) = delete;
+  GameSession& operator=(const GameSession&) = delete;
+
+  // The recorded script, the user files, the controller mapping, the image and
+  // its copier header, and the region, each said in a status line as it is
+  // taken. Needs no SDL subsystem.
+  [[nodiscard]] std::optional<Refusal> prepare();
+  // The SDL subsystems the run uses: video; audio unless `--mute`; gamepads
+  // unless a script drives the run. Read after `prepare`.
+  [[nodiscard]] SDL_InitFlags subsystems() const noexcept;
+  // The keyboard's mapping, the GPU device under `--gpu-ppu`, the machine, the
+  // cartridge's save, and the disassembly beside the game, started. Needs the
+  // subsystems `subsystems` names.
+  [[nodiscard]] std::optional<Refusal> build();
+  // The flags a host makes the window with: hidden where the session draws
+  // through a renderer, which shows the window once it is made; none under
+  // `--gpu-ppu`.
+  [[nodiscard]] SDL_WindowFlags windowFlags() const noexcept;
+  // The picture in `window`, the panel and the title under `--disasm`, the
+  // status lines, the recording, and the sound.
+  [[nodiscard]] std::optional<Refusal> open(SDL_Window* window);
+
+  // One run of a quarter of a frame and what follows it: the sound handed on,
+  // the disassembly's stop played out where the game stopped, the reset button
+  // taken. False, with nothing run, once the window was closed, a request to
+  // close arrived, `requestStop` was called or `--seconds` of game time were
+  // spent.
+  [[nodiscard]] bool step();
+  // The save's last write, the sound's file, the disassembly's close and the
+  // run's closing lines; the renderer, the panel and the sound device are
+  // given back. Answers the run's exit code: 0, or 1 where the disassembly's
+  // last tree was not written.
+  [[nodiscard]] int close();
+
+  // Ends the game as the window's close button does: the next `step` answers
+  // false, and under `--disasm` `close` plays out the buffer and writes the
+  // last tree.
+  void requestStop();
+
+  // Where the host counts the requests to close that arrive from outside the
+  // window, or null for none; set before the first `step`. A request ends the
+  // game as the window's close button does, and each one that arrives while the
+  // disassembly closes is answered.
+  void setCloseRequests(CloseRequests* requests) noexcept { requests_ = requests; }
+
+  // ---- a host's controls, each made between `open` and the end of `close` ----
+  //
+  // A call from inside the `event` hook is taken between two runs of the machine,
+  // as a chord is.
+
+  // Stops a running game, as the pause chord does under `--disasm`; a game that
+  // disassembles nothing stops between two runs of the machine, the last picture
+  // shown, the title reading `<game> — Paused`, until `resume`. No cycle runs
+  // while it is stopped, and the pacing is moved past the stop when it ends.
+  void pause();
+  // Resumes a game `pause` stopped, or asks the disassembly to resume a stop of
+  // its own, which it grants as its panel's Resume is granted; through the
+  // disassembly's opening the game plays on.
+  void resume();
+  [[nodiscard]] bool paused() const;
+  // The console's reset button, as its chord presses it: a run read from a
+  // script or written to one leaves it alone and says so the first time.
+  void reset();
+  // The run's speed from the next frame on: its deadlines count from that
+  // frame and that moment (`Speed`). 100 percent paces the run as it opened,
+  // held to the panel where the panel allows it.
+  void setSpeed(Speed speed);
+  [[nodiscard]] Speed speed() const noexcept { return speed_; }
+  // The sound stopped at once, its device closed, or opened again.
+  void setMute(bool mute);
+  // The window at `scale` times the frame's own shape, at once; 0 reads as 1.
+  void setScale(unsigned scale);
+  [[nodiscard]] SessionStatus status() const;
+  // The resolved reset and pause chords of the run's mapping; empty before `build`.
+  [[nodiscard]] HotkeyMap hotkeys() const;
+  // One look at the disassembly beside the game, and its status as one phrase
+  // (`LiveDisassembly::status`, `statusText`); nothing without `--disasm`.
+  [[nodiscard]] std::optional<LiveStatus> disassembly() const;
+  [[nodiscard]] std::string disassemblyText() const;
+  // The rate the title last showed, `60.1 fps`; empty before the first.
+  [[nodiscard]] std::string rate() const;
+
+ private:
+  // A run's closing lines and its status lines go to standard error under the
+  // run's `--quiet`, a failure's whatever it says.
+  void say(const std::string& line) const;
+  [[nodiscard]] bool closeAsked();
+
+  RunOptions options_;
+  SessionHooks hooks_;
+  CloseRequests* requests_ = nullptr;
+  bool prepared_ = false;
+  bool built_ = false;
+
+  disasm::InputScript script_;
+  bool scripted_ = false;
+  std::optional<std::filesystem::path> filesRoot_;
+  PadConfig padConfig_;
+  std::vector<std::uint8_t> rom_;
+  Region region_ = Region::Ntsc;
+  ConsoleClock clock_{};
+  std::unique_ptr<Devices> devices_;
+  SdlGpuDevice gpuDevice_;
+  std::optional<Snes> machine_;
+  std::optional<CartridgeSave> save_;
+  std::optional<LiveDisassembly> live_;
+  std::string stem_;  // the image's file name without its extension: the window's title and the recording's name
+  std::unique_ptr<Player> player_;
+  std::unique_ptr<Sound> speakers_;
+
+  std::uint64_t chunk_ = 0;  // the master cycles run between drains of the sound
+  std::uint64_t bound_ = 0;  // the master cycles `--seconds` allows; 0 is no bound
+  bool recording_ = false;   // `--out` was given, so the sound is kept for its file
+  std::vector<StereoFrame> sound_;
+  std::uint64_t beforeResets_ = 0;  // the master cycles run before the last reset
+  bool closeRequested_ = false;     // a request to close from outside the window was taken
+  bool pauseRefused_ = false;       // a run that disassembles nothing has said what the pause chord does
+  bool pausedByHand_ = false;       // a game that disassembles nothing is stopped by `pause`
+  bool toggleAsked_ = false;        // `pause` or `resume` asked the disassembly to stop or resume
+  bool closing_ = false;            // `close` has begun
+  Speed speed_;                     // the speed asked for
+  int soundRate_ = 0;               // the rate the sound arrives at, which the device was opened at
+  float soundRatio_ = 1.0f;         // and the rate it is played at over that
+};
+
+}  // namespace snaggletooth::player

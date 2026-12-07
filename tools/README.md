@@ -14,11 +14,14 @@ The command-line tools that ship with Snaggletooth, and the libraries behind the
 | [`spc/`](spc/README.md) | `snaggletooth_spc` | `spc_render` | [spc-rendering.md](../docs/spc-rendering.md) |
 | [`video/`](video/README.md) | `snaggletooth_video` | — | [ppu.md](../docs/ppu.md) |
 | [`player/`](player/README.md) | `snaggletooth_player_pads` | `snes_player`, `snes_gpu_verify` | [ppu.md](../docs/ppu.md), [gpu-ppu.md](../docs/gpu-ppu.md), [pad-config.md](../docs/pad-config.md), [input-script.md](../docs/input-script.md), [snes-disassembler.md](../docs/snes-disassembler.md) |
+| [`snaggles/`](snaggles/README.md) | — (compiles the player's run directly) | `snaggles` | [snes-disassembler.md](../docs/snes-disassembler.md), [user-files.md](../docs/user-files.md) |
 | [`inputs/`](inputs/README.md) | — (data) | — | [input-script.md](../docs/input-script.md) |
 
 `inputs/` is the one directory here that holds no code: the recorded runs the tools replay, and the `default.snaginput` that plays a cartridge with no run of its own, so `--input-dir tools/inputs` plays a whole library.
 
-`player/` carries a library as well as its commands: `snaggletooth_player_pads` turns a keyboard and a controller into the buttons a port holds, and opens no device of its own, so it is tested wherever the suite is. `snes_gpu_verify` runs a cartridge headless on the GPU PPU and holds every frame to the machine's own. The player draws the panel over a stopped game with Dear ImGui, from the submodule at `third_party/imgui` beside SDL's at `third_party/sdl`; a build without the player needs neither.
+`player/` carries a library as well as its commands: `snaggletooth_player_pads` turns a keyboard and a controller into the buttons a port holds, and opens no device of its own, so it is tested wherever the suite is. `snes_gpu_verify` runs a cartridge headless on the GPU PPU and holds every frame to the machine's own. The player draws the panel over a stopped game with Dear ImGui, from the submodule at `third_party/imgui` beside SDL's at `third_party/sdl`; a build with neither the player nor Snaggles needs neither.
+
+`snaggles/` is Snaggles, the emulator: it compiles the player's run sources directly beside its own — the menus, the settings, the Settings, New Disassembly and stats windows, and disassemblies kept as projects — and is built by `SNAGGLETOOTH_BUILD_SNAGGLES` alone, with the tool libraries, `snes_render` and `snes_verify` it runs. On the Mac it is `Snaggles.app`.
 
 Two scripts sit beside the libraries. `corpus.py` runs a directory of cartridges through four commands, one image at a time or `--jobs` of them at once — `snes_disasm` writes the program file, the manifest, the lifted files in their forms and the previews, `snes_render` writes the bank files from the program file, `snes_verify` assembles the tree back into a rebuilt image with the original's extension and compares it, and `snes_differential` replays the recorded run beside the interpreter — and reports one line per image and a verdict from the commands' exit statuses, with the corpus-wide aggregates the manifests carry on request. It creates nothing itself and decides nothing the commands do not, and it runs the two commands that emulate under `--quiet`, since their progress is for a terminal:
 
@@ -39,7 +42,7 @@ It exits 0 only when every command did, and writes nothing outside `<output>`. I
 The tools build when `SNAGGLETOOTH_BUILD_TOOLS` is on — the default for a top-level build — or when the tests are on (`SNAGGLETOOTH_BUILD_TESTS`). A parent build that vendors the library sets the first to have them without the suite. Each is its own target:
 
 ```
-cmake --build build --config Release --target snes_disasm snes_render snes_verify snes_lift snes_differential snes_examples cpu65816_disasm spc700_disasm cpu65816_asm spc700_asm rom_render spc_render snes_player snes_gpu_verify
+cmake --build build --config Release --target snes_disasm snes_render snes_verify snes_lift snes_differential snes_examples cpu65816_disasm spc700_disasm cpu65816_asm spc700_asm rom_render spc_render snes_player snes_gpu_verify snaggles
 ```
 
 The binaries land in `build/`, or in `build\Release\` on Windows. Keep `--config Release`: on Windows the build is `Debug` without it, which runs the machine several times slower ([docs/build-and-consume.md](../docs/build-and-consume.md#building-a-release-build)).

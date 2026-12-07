@@ -1182,9 +1182,9 @@ formats::Bytes combinedSheet(const std::vector<const SourceContent*>& tiles) {
     const std::vector<std::uint8_t>& bytes = item->content->bytes;
     const std::size_t count = (bytes.size() + own - 1u) / own;
     for (std::size_t t = 0; t < count; ++t) {
-      std::vector<std::uint8_t> tile(bytesPerTile, 0);
-      for (std::size_t b = 0; b < own && t * own + b < bytes.size(); ++b) tile[b] = bytes[t * own + b];
-      planar.insert(planar.end(), tile.begin(), tile.end());
+      const std::size_t tile = planar.size();
+      planar.resize(tile + bytesPerTile, 0);
+      for (std::size_t b = 0; b < own && t * own + b < bytes.size(); ++b) planar[tile + b] = bytes[t * own + b];
     }
   }
   return formats::encodeTiles(planar, depth, *palette);

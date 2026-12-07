@@ -1,0 +1,218 @@
+# Snaggles
+
+Snaggles is Snaggletooth's emulator: a game in a window, with a menu bar, a Settings window, the games and disassemblies you opened most recently, and disassemblies kept as projects. It runs a game exactly as [`snes_player`](../player/README.md) does — the same machine, pacing, sound, controllers, recordings and disassembly — with menus and settings around it.
+
+## Contents
+
+- [Opening it](#opening-it)
+- [The command line](#the-command-line)
+- [The menus](#the-menus)
+- [Playing a game](#playing-a-game)
+- [Opening another game](#opening-another-game)
+- [Speed](#speed)
+- [The Settings window](#the-settings-window)
+- [The settings file](#the-settings-file)
+- [Disassemblies](#disassemblies)
+- [The disassembly's stats](#the-disassemblys-stats)
+- [Quitting](#quitting)
+- [Building it](#building-it)
+- [See also](#see-also)
+
+## Opening it
+
+On the Mac, Snaggles is an application, `Snaggles.app`, opened from the Finder or the Dock with no terminal. The menu bar is the application: each game opens in a window of its own, and closing that window ends the game while Snaggles keeps running. With no game there is no window. Opened with no game, and when you click its Dock icon with no window showing, Snaggles shows the Open Game chooser; the menu bar works beside it, so you can open a recent game or a disassembly instead, and the chooser closes.
+
+On Windows and Linux, Snaggles is one window that is always there. With no game it shows `Open a game to start playing.`, an `Open Game…` button, and the five games and disassemblies you opened most recently, each a button. A game opens in that window, and when the game ends the window shows this again. Closing the window quits Snaggles.
+
+## The command line
+
+```
+snaggles [<image> | <disassembly folder>] [options]
+snaggles --default-config
+snaggles --user-files
+```
+
+On the Mac the command is the executable inside the application, `Snaggles.app/Contents/MacOS/Snaggles`, or `open Snaggles.app --args <arguments>`.
+
+Snaggles takes every option `snes_player` takes, and each means what it means there ([tools/player/README.md](../player/README.md)); the image is optional. With an image, Snaggles opens with that game running. With a folder holding a disassembly, it opens that disassembly ([Disassemblies](#disassemblies)). `--disasm <directory>` with an image disassembles into that directory as `snes_player` does, without making it a project.
+
+The options override your settings for the first game alone. They are not written to the settings file, and the Settings window shows them while that game is open; once you change one of those settings yourself, your change is kept. `--unthrottled` opens the first game at Unlimited speed. `--default-config` and `--user-files` print what they print for `snes_player` and exit. A command line Snaggles refuses prints the option list and what was wrong, and exits with `snes_player`'s codes.
+
+## The menus
+
+The Mac's menu bar:
+
+| Menu | Items |
+|---|---|
+| Snaggles | About Snaggles · Settings… ⌘, · Services · Hide Snaggles ⌘H · Hide Others ⌥⌘H · Show All · Quit Snaggles ⌘Q |
+| File | Open Game… ⌘O · New Disassembly… · Open Disassembly… · Open Recent ▸ · Close Window ⌘W |
+| Emulation | Resume ⌘P · Pause ⌘P · Stop · Reset ⌘R · Speed ▸ |
+| View | Window Size ▸ 1× to 6× |
+| Window | Minimize ⌘M · Zoom · Show Disassembly Stats ⌘D · Attach Stats to Game Window · Bring All to Front |
+
+Windows and Linux:
+
+| Menu | Items |
+|---|---|
+| File | Open Game… Ctrl+O · New Disassembly… · Open Disassembly… · Open Recent ▸ · Close Game Ctrl+W · Settings… Ctrl+, · Exit (Windows) or Quit Ctrl+Q (Linux) |
+| Emulation | Resume Ctrl+P · Pause Ctrl+P · Stop · Reset Ctrl+R · Speed ▸ |
+| View | Window Size ▸ 1× to 6× |
+| Window | Show Disassembly Stats Ctrl+D · Attach Stats to Game Window |
+
+On Windows the menu bar is the window's own and Alt opens it; on Linux it is drawn across the top of the window, with the game's picture under it.
+
+Resume and Pause carry your controller mapping's first pause chord, and Reset its first reset chord, so the menus show the keys the game takes; a mapping with no such chord leaves the item without one. Close Window and Close Game end the game; on the Mac, Close Window closes the Settings, New Disassembly or Disassembly window instead when that window has the keyboard. Show Disassembly Stats reads Hide Disassembly Stats while the stats show.
+
+Open Recent lists the games you opened most recently, then a separator and the disassemblies, each newest first, and Clear Menu last. A game is listed by its file name and a disassembly by its folder's name followed by ` — Disassembly`; two that would read the same add the name of the folder each is in. Snaggles keeps ten. An entry whose file or folder is gone is said to be missing and leaves the list.
+
+## Playing a game
+
+The keyboard and every controller connected drive the game as they do in `snes_player`: the controllers connected before the game opens are taken as it opens, each on the lowest port free, and the keyboard drives the game while the game's window has the keyboard. Your controller mapping is the one the Settings window names, the one in your files, or the built-in one ([pad-config.md](../../docs/pad-config.md)).
+
+Emulation ▸ Pause stops the game between two runs of the machine: no cycle runs, the last picture stays, and the title says `Paused`. Resume, or the pause chord, plays it on. While the game is being disassembled, Pause and Resume are the disassembly's own pause, with its panel over the game ([Disassembling as you play](../player/README.md#disassembling-as-you-play)). Reset is the console's reset button; a game replayed from a recorded script, or recording one, leaves it alone, as `snes_player` does. Stop ends the game.
+
+Settings ▸ General ▸ Pause When Snaggles Is in the Background pauses the game when you switch to another application and resumes it when you come back, unless you paused it yourself. It is off by default.
+
+## Opening another game
+
+Opening a game or a disassembly while another is running asks first: `Close “<running>”?`, with `Cancel` and `Close and Open`. The running game then ends as Stop ends it — a disassembly finishes its close in full, writing its last tree — and the new one opens after it. A game already ending is not asked about again.
+
+## Speed
+
+Emulation ▸ Speed runs the game at 50%, 75%, 100%, 150%, 200% or 300% of the console's rate, or Unlimited, as fast as the machine runs. Away from 100% the game is not held to your display's refresh: its frames are paced to the speed you chose, the window is drawn at most once a refresh, and the sound plays at the same speed, its pitch moving with it as a tape's does. The speed takes effect at the next frame. A recording, `Stop After` and the disassembly count the console's own time, which a speed does not change.
+
+Every game opens at 100%, or at Unlimited where the command line gave `--unthrottled`. The speed is not kept between games.
+
+## The Settings window
+
+Settings… opens a window of its own with six tabs. Each setting has a line under it saying what it does. Play Sound, Window Size and Pause When Snaggles Is in the Background apply at once; everything else applies to the next game you open, and while a game is open the window says `Changes take effect the next time you open a game.`
+
+| Tab | Settings |
+|---|---|
+| General | Region (Automatic, NTSC, PAL) · Sync to Display (Automatic, On, Off) · Interlaced Games (Weave, Bob, Off) · Play Sound · Window Size · Pause When Snaggles Is in the Background |
+| Controls | Controller Mapping (Automatic, or a file you choose) · Replay a Recorded Run (Off, a script, or a folder of scripts) |
+| Recording | Record Each Game · Folder |
+| Performance | Draw the Picture on Its Own Thread · Run the Sound Chip on Its Own Thread · Draw the Picture on the GPU |
+| Disassembly | Create a Git Repository · Commit Each Session · RAM · Files · Snapshots · Buffer Folder · Threads · Resume At |
+| Diagnostics | Check Every Picture Line · Compare the GPU and CPU Pictures · Stop After · Print Status Lines |
+
+Each is the `snes_player` option of the same purpose: Region is `--region`, Sync to Display `--vsync`, Interlaced Games `--interlace`, Play Sound off is `--mute`, Window Size `--scale`, Controller Mapping `--config`, a replay `--input` or `--input-dir`, recording `--out`, the three Performance boxes `--ppu-thread`, `--apu-thread` and `--gpu-ppu`, the Disassembly sizes and folder the `--disasm-*` options, Check Every Picture Line `--ppu-verify`, Compare the GPU and CPU Pictures `--gpu-verify`, Stop After `--seconds`, and Print Status Lines off `--quiet`. While a disassembly is open, the two thread boxes show checked and dimmed: a disassembly runs both. The Disassembly tab's settings apply to every disassembly you open. A size field reads as the `--disasm-*` options do, in GB; one that does not read is marked in red and changes nothing.
+
+## The settings file
+
+The settings are kept in `config/snaggles.snagsettings` among your files — `snaggles --user-files` prints where ([user-files.md](../../docs/user-files.md)). Snaggles reads the file at launch and writes it whole when you change a setting, a window's size or place, or the recent list. Its form is the controller mapping's: `#` begins a comment, `[section]` opens a section, and each setting is `name = value`:
+
+```
+# Snaggles's settings. Snaggles writes this file; the Settings window changes it.
+[general]
+region = automatic
+sync to display = automatic
+interlaced games = weave
+sound = on
+window size = 3
+pause in background = off
+[controls]
+mapping = automatic
+replay = off
+replay path =
+[recording]
+record = off
+folder =
+[performance]
+picture thread = off
+sound thread = off
+gpu = off
+[disassembly]
+git repository = on
+commit each session = on
+ram = 1
+files = 10
+snapshots = 10
+buffer folder = automatic
+threads = automatic
+resume at = 50
+[stats window]
+attached = off
+x = automatic
+y = automatic
+in game x = automatic
+in game y = automatic
+collapsed = off
+[diagnostics]
+check lines = off
+compare gpu = off
+stop after = 0
+status lines = on
+[recent]
+game = /path/one.sfc
+disassembly = /path/to/a disassembly
+```
+
+Sizes are in GB of a billion bytes. A path is the rest of its line, its spaces at either end dropped. A line Snaggles cannot read is skipped and its setting keeps its default, so a settings file never keeps Snaggles from opening.
+
+## Disassemblies
+
+A disassembly is a folder holding the tree the disassembly writes as you play ([snes-disassembler.md](../../docs/snes-disassembler.md)), a copy of the game, and the disassembly's own file, `<folder name>.snagdism`:
+
+```
+# A Snaggles disassembly. Snaggles writes this file; open the folder with File ▸ Open Disassembly…
+[project]
+game = Some Game (USA).sfc
+sha1 = 0123456789abcdef0123456789abcdef01234567
+```
+
+`game` is the game's copy, by its file name in the folder, and `sha1` is the SHA-1 of the game without any copier header — the hash the No-Intro catalogs give. Snaggles finds a disassembly by the one `.snagdism` file in its folder, whatever it is called, so renaming the folder or the file changes nothing.
+
+**New Disassembly…** opens a small window: choose the game and the folder — the folder chooser can make a new folder — then Create. Snaggles copies the game into the folder, so the disassembly has everything it needs in one place, writes the `.snagdism` file, and opens the disassembly. A folder that holds other files, or another game's disassembly, is refused. A folder holding this game's tree keeps it, and gains the copy and the `.snagdism` file.
+
+**Open Disassembly…**, an Open Recent entry, or a folder on the command line opens a disassembly. Every open hashes the game's copy again: a copy that is not the game the disassembly was made from is refused, and nothing is opened, written or committed. A folder holding a tree made by `snes_disasm` or `snes_player --disasm`, with no `.snagdism` file, asks for the game it was made from; the game you choose is checked against the tree, copied in, and the folder becomes a Snaggles disassembly.
+
+**Its history.** With Settings ▸ Disassembly ▸ Create a Git Repository on, a new disassembly's folder becomes a local Git repository, with a `.gitignore` that leaves out the game's copy and the buffer's folder. A folder already inside a repository gets none of its own, and a folder with a `.gitignore` keeps it. Snaggles never adds a remote. With Commit Each Session on, the end of each session commits what it wrote — the close's last step, named `committing the session` in the title and the close's panel — with the message `Session <n>: <files> files, <instructions> instructions, <entries> entries`, where `n` is the run records the tree holds. A folder inside a larger repository commits its own paths alone. Nothing changed is no commit, and the commit's author is your Git configuration's. Where Git cannot be run, Snaggles says so and the tree on disk is whole either way. The game's copy stays out of the history; the source files are the game's code whatever the `.gitignore` leaves out, so a repository you share carries them.
+
+While a disassembly is open, the game runs as `snes_player --disasm` runs it: the buffer, the stops at its ceilings, the pause panel, the trees made as you play, `snes_render` and `snes_verify` after each, and the close. The Disassembly tab's settings are its buffer's; the buffer folder on Automatic is `buffer` inside the disassembly's folder, removed when the game closes.
+
+## The disassembly's stats
+
+While a disassembly is open, its stats show in a window titled `Disassembly`:
+
+```
+Speed        60.1 fps
+RAM          412 MB of 1.0 GB
+Files        0 MB of 10.0 GB
+Snapshots    1.2 GB of 10.0 GB
+Last tree    12 files, 4,301 instructions, 38 entries, 2 stops, 98% of bytes placed, 0 notes
+Status       Working…
+```
+
+Speed is the game's rate while it runs, and the disassembly's own phrase while it is stopped or finishing. Last tree reads `None yet` until a tree is written. Status is `Working…` while the disassembly makes a tree, runs a command over it or prepares, and `Idle` while it only watches the game.
+
+The stats come in two styles, chosen by Window ▸ Attach Stats to Game Window and kept between launches:
+
+- **A window of their own** (the default), beside the game's window, or where you last left it. On the Mac it floats over Snaggles's other windows while Snaggles is the application in use, and hides while it is not; on Windows and Linux it stays above the game's window.
+- **Attached to the game's window**, over its picture: move it by its title bar, collapse it with the arrow there, and close it with its close button. Where you leave it, and whether it is collapsed, are kept.
+
+Either way, Window ▸ Show Disassembly Stats, ⌘D on the Mac and Ctrl+D elsewhere, shows and hides them. The stats show each time a disassembly opens.
+
+## Quitting
+
+Quit Snaggles, ⌘Q, the system's own quit and, on Windows and Linux, the window's close button end the game first and then Snaggles. A game ending this way ends as Stop ends it: a disassembly plays out its buffer, writes its last tree, runs the two commands and commits its session, with its close panel over the game, and the cartridge's save is written.
+
+## Building it
+
+Snaggles is the `snaggles` target, built with `SNAGGLETOOTH_BUILD_SNAGGLES`, which is on when Snaggletooth is the top-level project. It needs SDL3 and Dear ImGui, which the submodules provide; SDL is built with its file dialogs, which give Snaggles the system's own file and folder choosers. To build Snaggles alone — with the tool libraries, `snes_render` and `snes_verify` it runs, and nothing else:
+
+```
+cmake -B build -DCMAKE_BUILD_TYPE=Release -DSNAGGLETOOTH_BUILD_SNAGGLES=ON \
+      -DSNAGGLETOOTH_BUILD_TOOLS=OFF -DSNAGGLETOOTH_BUILD_TESTS=OFF \
+      -DSNAGGLETOOTH_BUILD_PLAYER=OFF -DSNAGGLETOOTH_C_API=OFF
+cmake --build build --target snaggles
+```
+
+On the Mac the build is `build/Snaggles.app`, with `snes_render` and `snes_verify` inside it, signed with the hardened runtime and verified. `SNAGGLES_CODESIGN_IDENTITY` names the signing identity, a Developer ID Application certificate in your keychain by name or hash; its default, `-`, signs ad hoc, which runs on the Mac that built it. On Windows and Linux the build is `snaggles` beside `snes_render` and `snes_verify`. Outside a Debug build, Snaggles drops the code nothing reaches and carries no local symbols. A Debug build runs the machine several times slower and says so when it starts.
+
+## See also
+
+- [tools/player/README.md](../player/README.md) — the run Snaggles wraps: every option, the pacing, the controllers, recordings and disassembling as you play.
+- [user-files.md](../../docs/user-files.md) — where the settings file, your controller mapping and the cartridges' saves are kept.
+- [snes-disassembler.md](../../docs/snes-disassembler.md) — the tree a disassembly writes.
+- [build-and-consume.md](../../docs/build-and-consume.md) — the build's targets and options.

@@ -6,7 +6,10 @@
 // Nothing here draws. Every expectation is computed from the timing pages; the
 // cartridges are assembled inline.
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -147,6 +150,13 @@ std::vector<std::uint8_t> readProgram(std::uint16_t port, std::uint8_t nops = 0)
   p.push_back(0x00u);
   p.push_back(kStp);
   return p;
+}
+
+// `count` NOPs, then the bytes of `tail`.
+std::vector<std::uint8_t> nopsThen(std::size_t count, std::initializer_list<std::uint8_t> tail) {
+  std::vector<std::uint8_t> program(count + tail.size(), kNop);
+  std::copy(tail.begin(), tail.end(), program.begin() + static_cast<std::ptrdiff_t>(count));
+  return program;
 }
 
 // LDA #value ; STA $xxxx ; STP. The write resolves kImmediateLoad + kAbsoluteAccess
@@ -842,19 +852,15 @@ TEST(SnesPpuBeam, HtimeOneFiftyThreeFiresOnEveryOtherLine) {
 TEST(SnesPpuBeam, TheRefreshHoldsTheCpuOffTheBusForFortyMasterCyclesALine) {
   // Forty NOPs are 560 master cycles of their own and cross the first line's refresh
   // point at 538, so they cost 600.
-  std::vector<std::uint8_t> program(40u, kNop);
-  program.push_back(kStp);
-  Snes m(SnesConfig{.rom = cartridge(std::move(program))});
+  Snes m(SnesConfig{.rom = cartridge(nopsThen(40u, {kStp}))});
   std::uint64_t spent = 0;
   for (int i = 0; i < 40; ++i) spent += m.step();
   EXPECT_EQ(spent, 40ull * kNopCost + 40ull);
 }
 
 TEST(SnesPpuBeam, TheRefreshIsNeitherAnAccessNorAnInternalCycle) {
-  std::vector<std::uint8_t> program(40u, kNop);
-  program.push_back(kStp);
   CycleCount counted;
-  Snes m(SnesConfig{.rom = cartridge(std::move(program))});
+  Snes m(SnesConfig{.rom = cartridge(nopsThen(40u, {kStp}))});
   m.setObserver(&counted);
   for (int i = 0; i < 40; ++i) m.step();
   EXPECT_EQ(counted.cycles, 80u);  // forty opcode fetches and forty internal cycles
@@ -863,12 +869,7 @@ TEST(SnesPpuBeam, TheRefreshIsNeitherAnAccessNorAnInternalCycle) {
 TEST(SnesPpuBeam, NoCounterReadLandsInsideTheRefreshsWindow) {
   // The pause runs from master 538 to 578, so the first read after it latches dot 144
   // or later and the dots the window covers are never seen.
-  std::vector<std::uint8_t> program(37u, kNop);
-  program.push_back(kLdaAbs);
-  program.push_back(0x37u);
-  program.push_back(0x21u);
-  program.push_back(kStp);
-  Snes m(SnesConfig{.rom = cartridge(std::move(program))});
+  Snes m(SnesConfig{.rom = cartridge(nopsThen(37u, {kLdaAbs, 0x37u, 0x21u, kStp}))});
   while (m.state().cpu.run == CpuRunState::Running) m.step();
   EXPECT_GE(m.state().ppu.ophct, 144u);
 }

@@ -41,6 +41,10 @@ class SdlGpuDevice final : public gpu::Device {
   // `waitForRefresh`, and otherwise handed back at once where the window allows it,
   // or through a mailbox, or at the refresh after all. presentMode() names which.
   [[nodiscard]] bool claim(SDL_Window* window, bool waitForRefresh, std::string& error);
+  // The claimed window's present chosen again as claim() chooses it, once the
+  // device has finished what was submitted: false, with SDL's reason in
+  // SDL_GetError(), where the swapchain refuses it or no window is claimed.
+  bool setWaitForRefresh(bool waitForRefresh);
   // The claimed window given back, before whoever owns it destroys it.
   void releaseWindow();
 
@@ -65,8 +69,11 @@ class SdlGpuDevice final : public gpu::Device {
   // The texture's top-left `width` by `rows` texels blitted to the whole of the
   // claimed window, nearest-neighbor, then the overlay over it where one is set. A
   // window with no swapchain texture to give, minimized say, is a present skipped
-  // and answered true.
-  [[nodiscard]] bool present(unsigned width, unsigned rows);
+  // and answered true. `top` leaves that many of the swapchain's rows at the top
+  // cleared to black for the overlay, and the picture is blitted under them. A
+  // `width` or `rows` of 0 presents no picture: the window cleared to black, the
+  // overlay over it.
+  [[nodiscard]] bool present(unsigned width, unsigned rows, unsigned top = 0u);
   // A drawing over the picture at each present: `prepare` is called with the
   // present's command buffer after the blit, outside any pass, and `draw` inside
   // one render pass on the window's swapchain texture that keeps what the blit put
@@ -120,6 +127,10 @@ class SdlGpuDevice final : public gpu::Device {
   [[nodiscard]] std::uint64_t lastDrawNanos() const noexcept { return lastDrawNanos_; }
 
  private:
+  // The claimed window's present mode: the refresh where `waitForRefresh`,
+  // otherwise immediate where the window allows it, else a mailbox, else the
+  // refresh after all; set on the swapchain.
+  bool presentWith(bool waitForRefresh);
   // The texture cleared to black; the three passes over the frame uploaded recorded
   // on `command` in order under `rows`; and under the timed mode, the three passes
   // each submitted on a command buffer of its own and timed.

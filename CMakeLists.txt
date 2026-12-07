@@ -32,6 +32,17 @@ option(SNAGGLETOOTH_BUILD_TOOLS "Build the tool libraries and command-line tools
 # the library, which links neither — exactly as it was.
 option(SNAGGLETOOTH_BUILD_PLAYER "Build the player, which needs SDL3 and Dear ImGui" ${PROJECT_IS_TOP_LEVEL})
 
+# Snaggles is the emulator: the player's run with menus, settings and recent games around it.
+# It needs SDL3 and Dear ImGui and stands apart from the other switches: on alone, it builds
+# Snaggles and what it runs — the tool libraries, snes_render and snes_verify — and nothing
+# else. Build only it with -DSNAGGLETOOTH_BUILD_SNAGGLES=ON and the others OFF.
+option(SNAGGLETOOTH_BUILD_SNAGGLES "Build Snaggles, the emulator, which needs SDL3 and Dear ImGui" ${PROJECT_IS_TOP_LEVEL})
+# Snaggles's menu bar on the Mac is AppKit's, written in Objective-C++. The language is enabled
+# here, before any subdirectory is added, so every directory of the build knows it.
+if(APPLE AND SNAGGLETOOTH_BUILD_SNAGGLES)
+  enable_language(OBJCXX)
+endif()
+
 # The GPU PPU's compute shader (shaders/ppu_*.comp.hlsl, three passes) is compiled at build time for this
 # platform's shader format and carried in the library, so a host that hands the machine a
 # GPU device (SnesConfig::gpuPpu) gets the picture drawn there. It needs the shader tools
@@ -122,8 +133,16 @@ if(SNAGGLETOOTH_C_API)
   target_link_libraries(snaggletooth_c PRIVATE Threads::Threads)
   if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
     # The runtime's own symbols stay inside the library, so the snag_ functions are its only
-    # exports there too.
-    target_link_options(snaggletooth_c PRIVATE -static-libstdc++ -static-libgcc -Wl,--exclude-libs,ALL)
+    # exports there too: Apple's linker is given the snag_ names to export, GNU ld told to export
+    # nothing from the archives it links. On macOS GCC's driver adds four helpers of its runtime
+    # to the exports of every library it links: __emutls_get_address, __emutls_register_common,
+    # __gcc_nested_func_ptr_created and __gcc_nested_func_ptr_deleted.
+    target_link_options(snaggletooth_c PRIVATE -static-libstdc++ -static-libgcc)
+    if(APPLE)
+      target_link_options(snaggletooth_c PRIVATE "-Wl,-exported_symbol,_snag_*")
+    else()
+      target_link_options(snaggletooth_c PRIVATE -Wl,--exclude-libs,ALL)
+    endif()
   endif()
   # Outside a debug build the library drops the code nothing reaches from the snag_ functions and
   # carries no local symbols. MSVC's release link already drops unreferenced code and keeps its
@@ -146,8 +165,10 @@ endif()
 # renderer. A small static helper carries the loader and writer so the CLI and the
 # tests both link them. Built when the tools are on — the default for a top-level
 # build — or whenever the tests are on, which need them; a parent build that vendors
-# the library gets none of them unless it asks with SNAGGLETOOTH_BUILD_TOOLS.
-if(SNAGGLETOOTH_BUILD_TOOLS OR SNAGGLETOOTH_BUILD_TESTS)
+# the library gets none of them unless it asks with SNAGGLETOOTH_BUILD_TOOLS. Snaggles
+# needs the libraries, snes_render and snes_verify, so with it on those are built too;
+# every other command follows the tools and the tests alone.
+if(SNAGGLETOOTH_BUILD_TOOLS OR SNAGGLETOOTH_BUILD_TESTS OR SNAGGLETOOTH_BUILD_SNAGGLES)
   add_library(snaggletooth_spc STATIC
     tools/spc/spc_loader.cpp
     tools/spc/wav_writer.cpp
@@ -164,23 +185,27 @@ if(SNAGGLETOOTH_BUILD_TOOLS OR SNAGGLETOOTH_BUILD_TESTS)
     target_compile_options(snaggletooth_spc PRIVATE -Wall -Wextra -Werror)
   endif()
 
-  add_executable(spc_render tools/spc/spc_render_main.cpp)
-  target_link_libraries(spc_render PRIVATE snaggletooth_spc)
-  if(MSVC)
-    target_compile_options(spc_render PRIVATE /W4 /WX)
-  else()
-    target_compile_options(spc_render PRIVATE -Wall -Wextra -Werror)
+  if(SNAGGLETOOTH_BUILD_TOOLS OR SNAGGLETOOTH_BUILD_TESTS)
+    add_executable(spc_render tools/spc/spc_render_main.cpp)
+    target_link_libraries(spc_render PRIVATE snaggletooth_spc)
+    if(MSVC)
+      target_compile_options(spc_render PRIVATE /W4 /WX)
+    else()
+      target_compile_options(spc_render PRIVATE -Wall -Wextra -Werror)
+    endif()
   endif()
 
   # rom_render renders a cartridge instead of an .spc image: it boots the whole
   # machine, so the audio carries the command stream the game's own code sends its
   # sound driver. It shares the WAV writer with spc_render.
-  add_executable(rom_render tools/rom/rom_render_main.cpp)
-  target_link_libraries(rom_render PRIVATE snaggletooth_spc)
-  if(MSVC)
-    target_compile_options(rom_render PRIVATE /W4 /WX)
-  else()
-    target_compile_options(rom_render PRIVATE -Wall -Wextra -Werror)
+  if(SNAGGLETOOTH_BUILD_TOOLS OR SNAGGLETOOTH_BUILD_TESTS)
+    add_executable(rom_render tools/rom/rom_render_main.cpp)
+    target_link_libraries(rom_render PRIVATE snaggletooth_spc)
+    if(MSVC)
+      target_compile_options(rom_render PRIVATE /W4 /WX)
+    else()
+      target_compile_options(rom_render PRIVATE -Wall -Wextra -Werror)
+    endif()
   endif()
 
   # The video writer — the machine's pictures as an uncompressed AVI, hand-written
@@ -322,20 +347,24 @@ if(SNAGGLETOOTH_BUILD_TOOLS OR SNAGGLETOOTH_BUILD_TESTS)
     target_compile_options(snaggletooth_spc700 PRIVATE -Wall -Wextra -Werror)
   endif()
 
-  add_executable(spc700_disasm tools/spc700/spc700_disasm_main.cpp)
-  target_link_libraries(spc700_disasm PRIVATE snaggletooth_spc700)
-  if(MSVC)
-    target_compile_options(spc700_disasm PRIVATE /W4 /WX)
-  else()
-    target_compile_options(spc700_disasm PRIVATE -Wall -Wextra -Werror)
+  if(SNAGGLETOOTH_BUILD_TOOLS OR SNAGGLETOOTH_BUILD_TESTS)
+    add_executable(spc700_disasm tools/spc700/spc700_disasm_main.cpp)
+    target_link_libraries(spc700_disasm PRIVATE snaggletooth_spc700)
+    if(MSVC)
+      target_compile_options(spc700_disasm PRIVATE /W4 /WX)
+    else()
+      target_compile_options(spc700_disasm PRIVATE -Wall -Wextra -Werror)
+    endif()
   endif()
 
-  add_executable(spc700_asm tools/spc700/spc700_asm_main.cpp)
-  target_link_libraries(spc700_asm PRIVATE snaggletooth_spc700)
-  if(MSVC)
-    target_compile_options(spc700_asm PRIVATE /W4 /WX)
-  else()
-    target_compile_options(spc700_asm PRIVATE -Wall -Wextra -Werror)
+  if(SNAGGLETOOTH_BUILD_TOOLS OR SNAGGLETOOTH_BUILD_TESTS)
+    add_executable(spc700_asm tools/spc700/spc700_asm_main.cpp)
+    target_link_libraries(spc700_asm PRIVATE snaggletooth_spc700)
+    if(MSVC)
+      target_compile_options(spc700_asm PRIVATE /W4 /WX)
+    else()
+      target_compile_options(spc700_asm PRIVATE -Wall -Wextra -Werror)
+    endif()
   endif()
 
   # The 65816 tooling — the main CPU's disassembler and assembler. The
@@ -361,20 +390,24 @@ if(SNAGGLETOOTH_BUILD_TOOLS OR SNAGGLETOOTH_BUILD_TESTS)
     target_compile_options(snaggletooth_cpu65816 PRIVATE -Wall -Wextra -Werror)
   endif()
 
-  add_executable(cpu65816_disasm tools/cpu65816/cpu65816_disasm_main.cpp)
-  target_link_libraries(cpu65816_disasm PRIVATE snaggletooth_cpu65816)
-  if(MSVC)
-    target_compile_options(cpu65816_disasm PRIVATE /W4 /WX)
-  else()
-    target_compile_options(cpu65816_disasm PRIVATE -Wall -Wextra -Werror)
+  if(SNAGGLETOOTH_BUILD_TOOLS OR SNAGGLETOOTH_BUILD_TESTS)
+    add_executable(cpu65816_disasm tools/cpu65816/cpu65816_disasm_main.cpp)
+    target_link_libraries(cpu65816_disasm PRIVATE snaggletooth_cpu65816)
+    if(MSVC)
+      target_compile_options(cpu65816_disasm PRIVATE /W4 /WX)
+    else()
+      target_compile_options(cpu65816_disasm PRIVATE -Wall -Wextra -Werror)
+    endif()
   endif()
 
-  add_executable(cpu65816_asm tools/cpu65816/cpu65816_asm_main.cpp)
-  target_link_libraries(cpu65816_asm PRIVATE snaggletooth_cpu65816)
-  if(MSVC)
-    target_compile_options(cpu65816_asm PRIVATE /W4 /WX)
-  else()
-    target_compile_options(cpu65816_asm PRIVATE -Wall -Wextra -Werror)
+  if(SNAGGLETOOTH_BUILD_TOOLS OR SNAGGLETOOTH_BUILD_TESTS)
+    add_executable(cpu65816_asm tools/cpu65816/cpu65816_asm_main.cpp)
+    target_link_libraries(cpu65816_asm PRIVATE snaggletooth_cpu65816)
+    if(MSVC)
+      target_compile_options(cpu65816_asm PRIVATE /W4 /WX)
+    else()
+      target_compile_options(cpu65816_asm PRIVATE -Wall -Wextra -Werror)
+    endif()
   endif()
 
   # The intermediate representation — a program as its meaning, with no bytes in
@@ -571,45 +604,53 @@ inline constexpr const char* kDefaultPadConfig = R\"SNAGPAD(${SNAGGLETOOTH_DEFAU
     target_compile_options(snaggletooth_ir_differential PRIVATE -Wall -Wextra -Werror)
   endif()
 
-  add_executable(snes_differential tools/ir/snes_differential_main.cpp)
-  target_link_libraries(snes_differential PRIVATE snaggletooth_ir_differential)
-  if(MSVC)
-    target_compile_options(snes_differential PRIVATE /W4 /WX)
-  else()
-    target_compile_options(snes_differential PRIVATE -Wall -Wextra -Werror)
+  if(SNAGGLETOOTH_BUILD_TOOLS OR SNAGGLETOOTH_BUILD_TESTS)
+    add_executable(snes_differential tools/ir/snes_differential_main.cpp)
+    target_link_libraries(snes_differential PRIVATE snaggletooth_ir_differential)
+    if(MSVC)
+      target_compile_options(snes_differential PRIVATE /W4 /WX)
+    else()
+      target_compile_options(snes_differential PRIVATE -Wall -Wextra -Werror)
+    endif()
   endif()
 
   # `snes_lift` links the representation alone: it reads a program file back
   # and prints it, and cannot trace a cartridge.
-  add_executable(snes_lift tools/ir/snes_lift_main.cpp)
-  target_link_libraries(snes_lift PRIVATE snaggletooth_ir)
-  if(MSVC)
-    target_compile_options(snes_lift PRIVATE /W4 /WX)
-  else()
-    target_compile_options(snes_lift PRIVATE -Wall -Wextra -Werror)
+  if(SNAGGLETOOTH_BUILD_TOOLS OR SNAGGLETOOTH_BUILD_TESTS)
+    add_executable(snes_lift tools/ir/snes_lift_main.cpp)
+    target_link_libraries(snes_lift PRIVATE snaggletooth_ir)
+    if(MSVC)
+      target_compile_options(snes_lift PRIVATE /W4 /WX)
+    else()
+      target_compile_options(snes_lift PRIVATE -Wall -Wextra -Werror)
+    endif()
   endif()
 
   # The example cartridges — the images the tests read and the documentation's
   # examples are produced from, written to disk by one command. Header-only
   # beside it, on the same include path as the other tools.
-  add_executable(snes_examples tools/examples/snes_examples_main.cpp)
-  target_include_directories(snes_examples PRIVATE
-    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/tools>
-  )
-  target_compile_features(snes_examples PRIVATE cxx_std_20)
-  set_target_properties(snes_examples PROPERTIES CXX_EXTENSIONS OFF)
-  if(MSVC)
-    target_compile_options(snes_examples PRIVATE /W4 /WX)
-  else()
-    target_compile_options(snes_examples PRIVATE -Wall -Wextra -Werror)
+  if(SNAGGLETOOTH_BUILD_TOOLS OR SNAGGLETOOTH_BUILD_TESTS)
+    add_executable(snes_examples tools/examples/snes_examples_main.cpp)
+    target_include_directories(snes_examples PRIVATE
+      $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/tools>
+    )
+    target_compile_features(snes_examples PRIVATE cxx_std_20)
+    set_target_properties(snes_examples PROPERTIES CXX_EXTENSIONS OFF)
+    if(MSVC)
+      target_compile_options(snes_examples PRIVATE /W4 /WX)
+    else()
+      target_compile_options(snes_examples PRIVATE -Wall -Wextra -Werror)
+    endif()
   endif()
 
-  add_executable(snes_disasm tools/rom/snes_disasm_main.cpp)
-  target_link_libraries(snes_disasm PRIVATE snaggletooth_rom)
-  if(MSVC)
-    target_compile_options(snes_disasm PRIVATE /W4 /WX)
-  else()
-    target_compile_options(snes_disasm PRIVATE -Wall -Wextra -Werror)
+  if(SNAGGLETOOTH_BUILD_TOOLS OR SNAGGLETOOTH_BUILD_TESTS)
+    add_executable(snes_disasm tools/rom/snes_disasm_main.cpp)
+    target_link_libraries(snes_disasm PRIVATE snaggletooth_rom)
+    if(MSVC)
+      target_compile_options(snes_disasm PRIVATE /W4 /WX)
+    else()
+      target_compile_options(snes_disasm PRIVATE -Wall -Wextra -Werror)
+    endif()
   endif()
 
   add_executable(snes_verify tools/rom/snes_verify_main.cpp)
@@ -621,11 +662,11 @@ inline constexpr const char* kDefaultPadConfig = R\"SNAGPAD(${SNAGGLETOOTH_DEFAU
   endif()
 endif()
 
-# The player — a window showing a cartridge as it runs, recording the same run — and the
-# GPU PPU's verify tool. With the GPU suite and the panel's suite, they are the only targets
-# that touch SDL or Dear ImGui, and they need the tool libraries as well, so they follow both
-# switches.
-if(SNAGGLETOOTH_BUILD_PLAYER AND SNAGGLETOOTH_BUILD_TOOLS)
+# The player — a window showing a cartridge as it runs, recording the same run — the GPU
+# PPU's verify tool, and Snaggles. With the GPU suite and the panel's suite, they are the only
+# targets that touch SDL or Dear ImGui, and they need the tool libraries as well: the player
+# and the verify tool follow the player's switch and the tools', and Snaggles its own.
+if((SNAGGLETOOTH_BUILD_PLAYER AND SNAGGLETOOTH_BUILD_TOOLS) OR SNAGGLETOOTH_BUILD_SNAGGLES)
   # A parent build that already has SDL supplies it; otherwise the pinned submodule is
   # built from source, statically, with the subsystems a window does not need switched off.
   # Added SYSTEM so SDL's headers are not held to this project's warning bar.
@@ -638,7 +679,8 @@ if(SNAGGLETOOTH_BUILD_PLAYER AND SNAGGLETOOTH_BUILD_TOOLS)
     set(SDL_HAPTIC       OFF CACHE BOOL "" FORCE)
     set(SDL_JOYSTICK     ON  CACHE BOOL "" FORCE)  # the gamepad API a live run reads its pads through
     set(SDL_POWER        OFF CACHE BOOL "" FORCE)
-    set(SDL_DIALOG       OFF CACHE BOOL "" FORCE)
+    # Snaggles's file and folder choosers are the system's, through SDL's dialog API.
+    set(SDL_DIALOG       ${SNAGGLETOOTH_BUILD_SNAGGLES} CACHE BOOL "" FORCE)
     add_subdirectory(third_party/sdl EXCLUDE_FROM_ALL SYSTEM)
   endif()
 
@@ -647,9 +689,9 @@ if(SNAGGLETOOTH_BUILD_PLAYER AND SNAGGLETOOTH_BUILD_TOOLS)
   # of it; a build of the player without one stops here and says how to fetch it.
   if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/imgui/imgui.h")
     message(FATAL_ERROR
-      "The player draws its panel with Dear ImGui, and third_party/imgui is empty. Fetch it with\n"
+      "The player and Snaggles draw with Dear ImGui, and third_party/imgui is empty. Fetch it with\n"
       "  git submodule update --init third_party/imgui\n"
-      "or configure without the player: -DSNAGGLETOOTH_BUILD_PLAYER=OFF")
+      "or configure without either: -DSNAGGLETOOTH_BUILD_PLAYER=OFF -DSNAGGLETOOTH_BUILD_SNAGGLES=OFF")
   endif()
   # Dear ImGui's core, which draws with no backend, and its three backends over SDL: the
   # events, SDL's renderer and SDL's GPU API. Its demo and its other backends are not
@@ -675,32 +717,122 @@ if(SNAGGLETOOTH_BUILD_PLAYER AND SNAGGLETOOTH_BUILD_TOOLS)
   # requests to close it counts: none of the three calls into SDL, and the suite compiles
   # them too. The panel over a stopped game is two files: its model and drawing over Dear
   # ImGui's core, which the panel's suite compiles, and the context over SDL's backends.
-  add_executable(snes_player tools/player/snes_player_main.cpp tools/player/user_files.cpp
-    tools/player/sdl_gpu_device.cpp tools/player/pause.cpp tools/player/close_requests.cpp
-    tools/player/live_disasm.cpp tools/player/panel.cpp tools/player/panel_sdl.cpp)
-  # The pad library reaches the cartridge tools publicly, which reach the .spc tooling
-  # and so the WAV writer; the player takes all of it through that one link. Naming any
-  # of them again is a duplicate the Apple linker reports.
-  target_link_libraries(snes_player PRIVATE
-    snaggletooth_player_pads snaggletooth_video snaggletooth_imgui_sdl SDL3::SDL3)
-  # SDL_MAIN_HANDLED stops SDL's headers redefining main; the tool calls SDL_SetMainReady
-  # before SDL_Init, so it keeps a plain main() of its own.
-  target_compile_definitions(snes_player PRIVATE SDL_MAIN_HANDLED)
-  if(MSVC)
-    target_compile_options(snes_player PRIVATE /W4 /WX)
-  else()
-    target_compile_options(snes_player PRIVATE -Wall -Wextra -Werror)
+  # The run itself, its options and the game's session, is two more, which Snaggles
+  # compiles as well.
+  set(SNAGGLETOOTH_PLAYER_RUN_SOURCES tools/player/run.cpp tools/player/run_options.cpp
+    tools/player/user_files.cpp tools/player/sdl_gpu_device.cpp tools/player/pause.cpp
+    tools/player/close_requests.cpp tools/player/live_disasm.cpp tools/player/panel.cpp tools/player/panel_sdl.cpp)
+  if(SNAGGLETOOTH_BUILD_PLAYER AND SNAGGLETOOTH_BUILD_TOOLS)
+    add_executable(snes_player tools/player/snes_player_main.cpp ${SNAGGLETOOTH_PLAYER_RUN_SOURCES})
+    # The pad library reaches the cartridge tools publicly, which reach the .spc tooling
+    # and so the WAV writer; the player takes all of it through that one link. Naming any
+    # of them again is a duplicate the Apple linker reports.
+    target_link_libraries(snes_player PRIVATE
+      snaggletooth_player_pads snaggletooth_video snaggletooth_imgui_sdl SDL3::SDL3)
+    # SDL_MAIN_HANDLED stops SDL's headers redefining main; the tool calls SDL_SetMainReady
+    # before SDL_Init, so it keeps a plain main() of its own.
+    target_compile_definitions(snes_player PRIVATE SDL_MAIN_HANDLED)
+    if(MSVC)
+      target_compile_options(snes_player PRIVATE /W4 /WX)
+    else()
+      target_compile_options(snes_player PRIVATE -Wall -Wextra -Werror)
+    endif()
+    # Outside a debug build the player drops the code nothing reaches and carries no local
+    # symbols, as Snaggles does.
+    if(APPLE)
+      target_link_options(snes_player PRIVATE $<$<NOT:$<CONFIG:Debug>>:-Wl,-dead_strip -Wl,-x>)
+    elseif(NOT MSVC)
+      target_compile_options(snes_player PRIVATE $<$<NOT:$<CONFIG:Debug>>:-ffunction-sections -fdata-sections>)
+      target_link_options(snes_player PRIVATE $<$<NOT:$<CONFIG:Debug>>:-Wl,--gc-sections -s>)
+    endif()
+
+    # The GPU PPU held to the machine's own frame over a whole run, headless: one row a
+    # cartridge, which the sweep driver runs over the library.
+    add_executable(snes_gpu_verify tools/player/snes_gpu_verify_main.cpp tools/player/sdl_gpu_device.cpp)
+    target_link_libraries(snes_gpu_verify PRIVATE snaggletooth_player_pads SDL3::SDL3)
+    target_compile_definitions(snes_gpu_verify PRIVATE SDL_MAIN_HANDLED)
+    if(MSVC)
+      target_compile_options(snes_gpu_verify PRIVATE /W4 /WX)
+    else()
+      target_compile_options(snes_gpu_verify PRIVATE -Wall -Wextra -Werror)
+    endif()
   endif()
 
-  # The GPU PPU held to the machine's own frame over a whole run, headless: one row a
-  # cartridge, which the sweep driver runs over the library.
-  add_executable(snes_gpu_verify tools/player/snes_gpu_verify_main.cpp tools/player/sdl_gpu_device.cpp)
-  target_link_libraries(snes_gpu_verify PRIVATE snaggletooth_player_pads SDL3::SDL3)
-  target_compile_definitions(snes_gpu_verify PRIVATE SDL_MAIN_HANDLED)
-  if(MSVC)
-    target_compile_options(snes_gpu_verify PRIVATE /W4 /WX)
-  else()
-    target_compile_options(snes_gpu_verify PRIVATE -Wall -Wextra -Werror)
+  # Snaggles, the emulator: the player's run under menus, settings and recent games. It
+  # compiles the player's run sources directly, as the player does, beside its own; the Mac's
+  # menu bar is AppKit's, in Objective-C++.
+  if(SNAGGLETOOTH_BUILD_SNAGGLES)
+    set(SNAGGLES_SOURCES tools/snaggles/snaggles_main.cpp tools/snaggles/app.cpp tools/snaggles/settings.cpp
+      tools/snaggles/settings_view.cpp tools/snaggles/menu.cpp tools/snaggles/dialogs.cpp
+      tools/snaggles/sha1.cpp tools/snaggles/project.cpp tools/snaggles/history.cpp tools/snaggles/stats_view.cpp
+      tools/snaggles/new_disassembly_view.cpp tools/snaggles/menu_drawn.cpp)
+    # The menu bar is the platform's own: AppKit's on the Mac, a Win32 menu on Windows, and
+    # one drawn with Dear ImGui on Linux (menu_drawn.cpp, which also draws the window's empty
+    # state on Windows and Linux).
+    if(APPLE)
+      list(APPEND SNAGGLES_SOURCES tools/snaggles/menu_mac.mm tools/snaggles/dialogs_mac.mm)
+    elseif(WIN32)
+      list(APPEND SNAGGLES_SOURCES tools/snaggles/menu_windows.cpp)
+    else()
+      list(APPEND SNAGGLES_SOURCES tools/snaggles/menu_linux.cpp)
+    endif()
+    add_executable(snaggles ${SNAGGLES_SOURCES} ${SNAGGLETOOTH_PLAYER_RUN_SOURCES})
+    target_link_libraries(snaggles PRIVATE
+      snaggletooth_player_pads snaggletooth_video snaggletooth_imgui_sdl SDL3::SDL3)
+    target_compile_definitions(snaggles PRIVATE SDL_MAIN_HANDLED)
+    if(APPLE)
+      set_source_files_properties(tools/snaggles/menu_mac.mm tools/snaggles/dialogs_mac.mm
+        PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+      target_link_libraries(snaggles PRIVATE "-framework AppKit")
+    elseif(WIN32)
+      # The window is subclassed to catch its menu's commands.
+      target_link_libraries(snaggles PRIVATE comctl32)
+    endif()
+    if(MSVC)
+      target_compile_options(snaggles PRIVATE /W4 /WX)
+    else()
+      target_compile_options(snaggles PRIVATE -Wall -Wextra -Werror)
+    endif()
+    # Outside a debug build Snaggles drops the code nothing reaches and carries no local
+    # symbols. MSVC's release link already drops unreferenced code and keeps its symbols in a
+    # separate file.
+    if(APPLE)
+      target_link_options(snaggles PRIVATE $<$<NOT:$<CONFIG:Debug>>:-Wl,-dead_strip -Wl,-x>)
+    elseif(NOT MSVC)
+      target_compile_options(snaggles PRIVATE $<$<NOT:$<CONFIG:Debug>>:-ffunction-sections -fdata-sections>)
+      target_link_options(snaggles PRIVATE $<$<NOT:$<CONFIG:Debug>>:-Wl,--gc-sections -s>)
+    endif()
+
+    # On the Mac Snaggles is an application, Snaggles.app, opened from the Finder or the Dock
+    # with no terminal. snes_render and snes_verify go into the bundle beside the executable,
+    # where a disassembly runs them, and the bundle is signed last — the two commands first,
+    # then the whole — with the hardened runtime, and verified. The identity is a Developer ID
+    # Application certificate in the keychain, by name or hash; `-`, the default, signs ad hoc,
+    # which runs on the machine that built it.
+    if(APPLE)
+      set(SNAGGLES_CODESIGN_IDENTITY "-" CACHE STRING
+        "The identity Snaggles.app is signed with: a Developer ID Application certificate, or - for ad hoc")
+      set_target_properties(snaggles PROPERTIES
+        MACOSX_BUNDLE TRUE
+        OUTPUT_NAME Snaggles
+        MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/tools/snaggles/Info.plist.in"
+        MACOSX_BUNDLE_BUNDLE_NAME Snaggles
+        MACOSX_BUNDLE_EXECUTABLE_NAME Snaggles
+        MACOSX_BUNDLE_GUI_IDENTIFIER com.snaggletooth.snaggles
+        MACOSX_BUNDLE_SHORT_VERSION_STRING "${PROJECT_VERSION}"
+        MACOSX_BUNDLE_BUNDLE_VERSION "${PROJECT_VERSION}")
+      add_dependencies(snaggles snes_render snes_verify)
+      add_custom_command(TARGET snaggles POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" -E copy "$<TARGET_FILE:snes_render>" "$<TARGET_FILE:snes_verify>"
+                "$<TARGET_FILE_DIR:snaggles>"
+        COMMAND codesign --force --options runtime --sign "${SNAGGLES_CODESIGN_IDENTITY}"
+                "$<TARGET_FILE_DIR:snaggles>/snes_render" "$<TARGET_FILE_DIR:snaggles>/snes_verify"
+        COMMAND codesign --force --options runtime --sign "${SNAGGLES_CODESIGN_IDENTITY}"
+                "$<TARGET_BUNDLE_DIR:snaggles>"
+        COMMAND codesign --verify --strict "$<TARGET_BUNDLE_DIR:snaggles>"
+        COMMENT "Signing Snaggles.app"
+        VERBATIM)
+    endif()
   endif()
 endif()
 
@@ -883,10 +1015,22 @@ if(SNAGGLETOOTH_BUILD_TESTS)
     tests/tools/pause_test.cpp
     tests/tools/close_requests_test.cpp
     tests/tools/live_disasm_test.cpp
+    tests/tools/run_options_test.cpp
+    tests/tools/snaggles_settings_test.cpp
+    tests/tools/snaggles_menu_test.cpp
+    tests/tools/snaggles_sha1_test.cpp
+    tests/tools/snaggles_project_test.cpp
+    tests/tools/snaggles_history_test.cpp
     tools/player/user_files.cpp
     tools/player/pause.cpp
     tools/player/close_requests.cpp
     tools/player/live_disasm.cpp
+    tools/player/run_options.cpp
+    tools/snaggles/settings.cpp
+    tools/snaggles/menu.cpp
+    tools/snaggles/sha1.cpp
+    tools/snaggles/project.cpp
+    tools/snaggles/history.cpp
   )
   # The differential links the representation and the cartridge tools publicly,
   # which link the library and both chip backends publicly and the codecs
@@ -939,9 +1083,9 @@ if(SNAGGLETOOTH_BUILD_TESTS)
   gtest_discover_tests(snaggletooth_tests DISCOVERY_TIMEOUT 60)
 
   # The GPU PPU's cases need a GPU device, which the player's SDL device opens, so they
-  # are a second executable built wherever the player is. On a runner with no device
-  # every case skips, visibly, and is counted.
-  if(SNAGGLETOOTH_BUILD_PLAYER AND SNAGGLETOOTH_BUILD_TOOLS)
+  # are a second executable built wherever the player or Snaggles is. On a runner with no
+  # device every case skips, visibly, and is counted.
+  if((SNAGGLETOOTH_BUILD_PLAYER AND SNAGGLETOOTH_BUILD_TOOLS) OR SNAGGLETOOTH_BUILD_SNAGGLES)
     add_executable(snaggletooth_gpu_tests
       tests/gpu/gpu_ppu_test.cpp
       tools/player/sdl_gpu_device.cpp
@@ -960,14 +1104,22 @@ if(SNAGGLETOOTH_BUILD_TESTS)
     endif()
     gtest_discover_tests(snaggletooth_gpu_tests DISCOVERY_TIMEOUT 60)
 
-    # The panel the player draws over a stopped game, read and clicked in a Dear ImGui
-    # context with no backend: a third executable, because it needs Dear ImGui, which only
-    # the player's block builds. It is registered under the GPU suite's switches, which
-    # every CI platform builds, so its count is the same on each.
+    # The panel the player draws over a stopped game, and Snaggles's Settings window, New
+    # Disassembly window, stats window, drawn menu bar and empty state, read and clicked in a
+    # Dear ImGui context with no backend: a third executable, because it needs Dear ImGui,
+    # which only the window tools' block builds. It is registered under the GPU suite's
+    # switches, which every CI platform builds, so its count is the same on each.
     add_executable(snaggletooth_player_tests
       tests/tools/panel_test.cpp
+      tests/tools/snaggles_view_test.cpp
       tools/player/panel.cpp
       tools/player/pause.cpp
+      tools/snaggles/settings.cpp
+      tools/snaggles/settings_view.cpp
+      tools/snaggles/menu.cpp
+      tools/snaggles/menu_drawn.cpp
+      tools/snaggles/new_disassembly_view.cpp
+      tools/snaggles/stats_view.cpp
     )
     target_link_libraries(snaggletooth_player_tests PRIVATE
       snaggletooth_player_pads

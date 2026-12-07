@@ -49,7 +49,7 @@ It is a thin layer over the C++ library. Each function checks its arguments, con
 
 A build of the repository as the top-level project builds the C API; a parent build turns it on with `SNAGGLETOOTH_C_API` and links `snaggletooth::snaggletooth_c` ([build-and-consume.md §Consuming from C](build-and-consume.md#consuming-from-c)). The build produces `libsnaggletooth_c.so` on Linux, `libsnaggletooth_c.dylib` on macOS, and `snaggletooth_c.dll` with its import library `snaggletooth_c.lib` on Windows.
 
-The library is compiled from the core's own sources, with the code the C functions never reach left out and no local symbols. The C++ it is written in stays inside it: a program that links it needs a C compiler and the header. On Linux the C++ runtime is linked into the file, so it is the whole library; on Windows the DLL runs on the Visual C++ runtime the build used; on macOS on the system's.
+The library is compiled from the core's own sources, with the code the C functions never reach left out and no local symbols. The C++ it is written in stays inside it: a program that links it needs a C compiler and the header. Built with GCC, the C++ runtime is linked into the file, so it is the whole library; built with Clang on Linux or macOS, the library runs on the system's C++ runtime; built with Visual C++, the DLL runs on the runtime the build used.
 
 The C API carries no GPU shader. A machine built through it draws its picture on the CPU, the way a C++ machine with no `SnesConfig::gpuPpu` does ([gpu-ppu.md](gpu-ppu.md)).
 
