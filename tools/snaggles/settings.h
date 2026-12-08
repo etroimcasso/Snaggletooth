@@ -217,7 +217,8 @@ enum class Setting : std::uint8_t {
 
 // What a launch's command line gave: the settings its options make, and which
 // settings it gave. An option that is not a setting — `--unthrottled`, which is
-// the Speed menu's, and `--disasm` — is not in `given`.
+// the Speed menu's, `--disasm`, and `--emulation-thread`, which every game runs
+// with — is not in `given`.
 struct Launch {
   Settings settings;
   std::vector<Setting> given;
@@ -232,8 +233,10 @@ struct Launch {
 // from now on.
 void takeChanges(Settings& saved, Launch& launch, const Settings& before, const Settings& after);
 
-// The options a game runs with under `settings`: the image, and where a
-// disassembly is open, `--disasm` set to its folder with both threads on.
+// The options a game runs with under `settings`: the image, the machine on a
+// thread of its own (`RunOptions::emulationThread`) whatever the settings say,
+// and where a disassembly is open, `--disasm` set to its folder with the sound's
+// and the picture's threads on.
 [[nodiscard]] player::RunOptions runOptionsFor(const Settings& settings, const std::filesystem::path& image,
                                                const std::optional<std::filesystem::path>& disassembly);
 

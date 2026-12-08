@@ -2,9 +2,9 @@
 // the Settings window — each tab's copy, the line a next-game setting carries
 // while a game is open, the boxes and buttons answered, the thread boxes while a
 // disassembly is open, and a size field that does not read; Linux's drawn menu
-// bar and the window's empty state; the New Disassembly window; and the
+// bar and the window's empty state; the New Disassembly window; the
 // disassembly's stats in their own window and attached to the game's, with the
-// attached one's collapse, close and move.
+// attached one's collapse, close and move; and the alert Linux draws.
 
 #include <algorithm>
 #include <filesystem>
@@ -16,6 +16,7 @@
 #include "imgui.h"
 #include "player/live_disasm.h"
 #include "player/panel.h"
+#include "snaggles/alert_view.h"
 #include "snaggles/menu.h"
 #include "snaggles/menu_drawn.h"
 #include "snaggles/new_disassembly_view.h"
@@ -280,6 +281,15 @@ class Views {
     io.AddMouseButtonEvent(0, true);
     frame(draw);
     io.AddMouseButtonEvent(0, false);
+    frame(draw);
+  }
+  // `key` pressed and let go, a frame each.
+  template <typename Draw>
+  void press(ImGuiKey key, Draw&& draw) {
+    ImGuiIO& io = ImGui::GetIO();
+    io.AddKeyEvent(key, true);
+    frame(draw);
+    io.AddKeyEvent(key, false);
     frame(draw);
   }
   // The mouse pressed on the middle of `rect`, moved by `dx` and `dy` over a few
@@ -559,4 +569,147 @@ TEST(SnagglesStats, TheAttachedWindowDrawsItsRowsAndAnswersCollapseCloseAndAMove
 }
 
 }  // namespace
+TEST(SnagglesAlert, AnAlertSaysItsTitleAndTextAndItsOneButtonAnswers) {
+  Views views;
+  const AlertModel model{.title = "“Some Game.sfc” Can't Be Found",
+                         .text = "It may have been moved or renamed.",
+                         .accept = "OK",
+                         .cancellable = false};
+  AlertAnswer answer = AlertAnswer::None;
+  ViewLayout layout;
+  const auto draw = [&] {
+    layout = ViewLayout{};
+    const AlertAnswer drawn = drawAlert(model, &layout);
+    if (drawn != AlertAnswer::None) answer = drawn;
+  };
+  views.settle(draw);
+  EXPECT_EQ(layout.said, (std::vector<std::string>{model.title, model.text, "OK"}));
+  EXPECT_EQ(layout.controls.count("Cancel"), 0u);
+  EXPECT_EQ(answer, AlertAnswer::None);
+  // The title is above the text, and the button under both at the bottom right.
+  EXPECT_LE(layout.controls["<title>"].bottom, layout.controls["<text>"].top);
+  EXPECT_LE(layout.controls["<text>"].bottom, layout.controls["OK"].top);
+  EXPECT_GT(layout.controls["OK"].left, 768.0f / 2.0f);
+  EXPECT_GT(layout.controls["OK"].bottom, 672.0f - 40.0f);
+
+  views.click(layout.controls["OK"], draw);
+  EXPECT_EQ(answer, AlertAnswer::Accept);
+  // Return answers it, and so does Escape, there being nothing else to answer.
+  answer = AlertAnswer::None;
+  views.press(ImGuiKey_Enter, draw);
+  EXPECT_EQ(answer, AlertAnswer::Accept);
+  answer = AlertAnswer::None;
+  views.press(ImGuiKey_Escape, draw);
+  EXPECT_EQ(answer, AlertAnswer::Accept);
+  // A key held answers once, as it goes down.
+  answer = AlertAnswer::None;
+  views.settle(draw);
+  EXPECT_EQ(answer, AlertAnswer::None);
+
+  // An alert with a title alone says the title and its button.
+  const AlertModel bare{.title = "The Settings Window Can't Be Opened", .text = "", .accept = "OK", .cancellable = false};
+  ViewLayout plain;
+  views.settle([&] {
+    plain = ViewLayout{};
+    static_cast<void>(drawAlert(bare, &plain));
+  });
+  EXPECT_EQ(plain.said, (std::vector<std::string>{bare.title, "OK"}));
+  EXPECT_EQ(plain.controls.count("<text>"), 0u);
+}
+
+TEST(SnagglesAlert, AnAlertThatAsksHasCancelLeftOfTheButtonThatGoesOn) {
+  Views views;
+  const AlertModel model{.title = "Close “One Game.sfc”?",
+                         .text = "“Two Game.sfc” opens once it closes.",
+                         .accept = "Close and Open",
+                         .cancellable = true};
+  AlertAnswer answer = AlertAnswer::None;
+  ViewLayout layout;
+  const auto draw = [&] {
+    layout = ViewLayout{};
+    const AlertAnswer drawn = drawAlert(model, &layout);
+    if (drawn != AlertAnswer::None) answer = drawn;
+  };
+  views.settle(draw);
+  EXPECT_EQ(layout.said, (std::vector<std::string>{model.title, model.text, "Cancel", "Close and Open"}));
+  const player::PanelRect cancel = layout.controls["Cancel"];
+  const player::PanelRect accept = layout.controls["Close and Open"];
+  EXPECT_LT(cancel.right, accept.left);
+  EXPECT_EQ(cancel.top, accept.top);
+  EXPECT_GT(cancel.left, 768.0f / 2.0f);
+  EXPECT_LE(layout.controls["<text>"].bottom, cancel.top);
+  EXPECT_EQ(answer, AlertAnswer::None);
+
+  views.click(cancel, draw);
+  EXPECT_EQ(answer, AlertAnswer::Cancel);
+  answer = AlertAnswer::None;
+  views.click(accept, draw);
+  EXPECT_EQ(answer, AlertAnswer::Accept);
+  // Return goes on, on either Return key; Escape cancels.
+  answer = AlertAnswer::None;
+  views.press(ImGuiKey_Enter, draw);
+  EXPECT_EQ(answer, AlertAnswer::Accept);
+  answer = AlertAnswer::None;
+  views.press(ImGuiKey_KeypadEnter, draw);
+  EXPECT_EQ(answer, AlertAnswer::Accept);
+  answer = AlertAnswer::None;
+  views.press(ImGuiKey_Escape, draw);
+  EXPECT_EQ(answer, AlertAnswer::Cancel);
+  // Another key answers nothing.
+  answer = AlertAnswer::None;
+  views.press(ImGuiKey_Space, draw);
+  views.press(ImGuiKey_Y, draw);
+  EXPECT_EQ(answer, AlertAnswer::None);
+}
+
+TEST(SnagglesAlert, TheHeightHoldsTheTextWholeHoweverLongItIs) {
+  Views views;
+  constexpr float kWidth = 440.0f;
+  const AlertModel brief{.title = "Git Isn't Available",
+                         .text = "This disassembly has no history. Install Git to keep one.",
+                         .accept = "OK",
+                         .cancellable = false};
+  AlertModel wordy = brief;
+  wordy.title = "Close “A Game With A Long Name Indeed, Long Enough To Pass The Window's Edge.sfc”?";
+  wordy.text =
+      "Its disassembly finishes first and writes its last tree, which can take a few minutes. "
+      "“Another Game.sfc” opens once it's done. Its disassembly finishes first and writes "
+      "its last tree, which can take a few minutes.";
+  wordy.accept = "Close and Open";
+  wordy.cancellable = true;
+  float briefHeight = 0.0f;
+  float wordyHeight = 0.0f;
+  const AlertModel& lengthy = wordy;
+  for (const AlertModel* const model : {&brief, &lengthy}) {
+    // The height asked of a context, then a display of exactly that size drawn into.
+    float height = 0.0f;
+    views.frame([&] { height = alertHeight(*model, kWidth); });
+    ImGui::GetIO().DisplaySize = ImVec2(kWidth, height);
+    ViewLayout layout;
+    views.settle([&] {
+      layout = ViewLayout{};
+      static_cast<void>(drawAlert(*model, &layout));
+    });
+    const player::PanelRect title = layout.controls["<title>"];
+    const player::PanelRect text = layout.controls["<text>"];
+    const player::PanelRect button = layout.controls[model->accept];
+    EXPECT_GE(title.top, 0.0f) << model->title;
+    EXPECT_LE(title.right, kWidth) << model->title;
+    EXPECT_LE(text.right, kWidth) << model->title;
+    EXPECT_LE(title.bottom, text.top) << model->title;
+    EXPECT_LT(text.bottom, button.top) << model->title << ": the buttons clear the text";
+    EXPECT_LE(button.bottom, height) << model->title;
+    EXPECT_GT(button.bottom, height - 24.0f) << model->title << ": no room is left under the buttons";
+    EXPECT_LE(button.right, kWidth) << model->title;
+    (model == &brief ? briefHeight : wordyHeight) = height;
+    if (model == &lengthy) {
+      // The title and the text each wrapped onto more than one line.
+      const float line = ImGui::GetTextLineHeight();
+      EXPECT_GT(title.bottom - title.top, 1.5f * line);
+      EXPECT_GT(text.bottom - text.top, 2.5f * line);
+    }
+  }
+  EXPECT_GT(wordyHeight, briefHeight + 2.0f * 13.0f);
+}
+
 }  // namespace snaggletooth::snaggles

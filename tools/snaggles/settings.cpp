@@ -357,6 +357,7 @@ Launch launchOf(const player::CommandLine& commandLine) {
         break;
       case Given::Unthrottled:
       case Given::Disasm:
+      case Given::EmulationThread:
         break;
     }
   }
@@ -390,6 +391,9 @@ player::RunOptions runOptionsFor(const Settings& s, const std::filesystem::path&
   o.interlace = s.interlace;
   o.apuThread = s.soundThread || disassembly.has_value();
   o.ppuThread = s.pictureThread || disassembly.has_value();
+  // Every game runs with its machine on a thread of its own, so it plays on under a
+  // menu, a dragged window and an alert.
+  o.emulationThread = true;
   o.ppuVerify = s.checkLines;
   o.gpuPpu = s.gpu || s.compareGpu;
   o.gpuVerify = s.compareGpu;

@@ -717,10 +717,12 @@ if((SNAGGLETOOTH_BUILD_PLAYER AND SNAGGLETOOTH_BUILD_TOOLS) OR SNAGGLETOOTH_BUIL
   # requests to close it counts: none of the three calls into SDL, and the suite compiles
   # them too. The panel over a stopped game is two files: its model and drawing over Dear
   # ImGui's core, which the panel's suite compiles, and the context over SDL's backends.
-  # The run itself, its options and the game's session, is two more, which Snaggles
-  # compiles as well.
-  set(SNAGGLETOOTH_PLAYER_RUN_SOURCES tools/player/run.cpp tools/player/run_options.cpp
-    tools/player/user_files.cpp tools/player/sdl_gpu_device.cpp tools/player/pause.cpp
+  # The run itself is four more, which Snaggles compiles as well: its options, the game's
+  # session over the window, the game's side of the session, and the thread that side runs
+  # on with the port that posts between the two; the last two call into neither SDL nor
+  # Dear ImGui, and the suite compiles them too.
+  set(SNAGGLETOOTH_PLAYER_RUN_SOURCES tools/player/run.cpp tools/player/run_options.cpp tools/player/game_loop.cpp
+    tools/player/emulation_thread.cpp tools/player/user_files.cpp tools/player/sdl_gpu_device.cpp tools/player/pause.cpp
     tools/player/close_requests.cpp tools/player/live_disasm.cpp tools/player/panel.cpp tools/player/panel_sdl.cpp)
   if(SNAGGLETOOTH_BUILD_PLAYER AND SNAGGLETOOTH_BUILD_TOOLS)
     add_executable(snes_player tools/player/snes_player_main.cpp ${SNAGGLETOOTH_PLAYER_RUN_SOURCES})
@@ -765,16 +767,21 @@ if((SNAGGLETOOTH_BUILD_PLAYER AND SNAGGLETOOTH_BUILD_TOOLS) OR SNAGGLETOOTH_BUIL
     set(SNAGGLES_SOURCES tools/snaggles/snaggles_main.cpp tools/snaggles/app.cpp tools/snaggles/settings.cpp
       tools/snaggles/settings_view.cpp tools/snaggles/menu.cpp tools/snaggles/dialogs.cpp
       tools/snaggles/sha1.cpp tools/snaggles/project.cpp tools/snaggles/history.cpp tools/snaggles/stats_view.cpp
-      tools/snaggles/new_disassembly_view.cpp tools/snaggles/menu_drawn.cpp)
+      tools/snaggles/new_disassembly_view.cpp tools/snaggles/menu_drawn.cpp tools/snaggles/alert_view.cpp
+      tools/snaggles/alert_drawn.cpp)
     # The menu bar is the platform's own: AppKit's on the Mac, a Win32 menu on Windows, and
     # one drawn with Dear ImGui on Linux (menu_drawn.cpp, which also draws the window's empty
-    # state on Windows and Linux).
+    # state on Windows and Linux). So is what serves a running game from inside a loop of the
+    # system's (held.h): a run-loop timer on the Mac, a thread timer under an alert on
+    # Windows, and on Linux, where no system loop holds it but the system's alert would, the
+    # alert drawn in a window of Snaggles's own (alert_drawn.cpp, compiled on every platform).
     if(APPLE)
-      list(APPEND SNAGGLES_SOURCES tools/snaggles/menu_mac.mm tools/snaggles/dialogs_mac.mm)
+      list(APPEND SNAGGLES_SOURCES tools/snaggles/menu_mac.mm tools/snaggles/dialogs_mac.mm
+        tools/snaggles/held_mac.mm)
     elseif(WIN32)
-      list(APPEND SNAGGLES_SOURCES tools/snaggles/menu_windows.cpp)
+      list(APPEND SNAGGLES_SOURCES tools/snaggles/menu_windows.cpp tools/snaggles/held_windows.cpp)
     else()
-      list(APPEND SNAGGLES_SOURCES tools/snaggles/menu_linux.cpp)
+      list(APPEND SNAGGLES_SOURCES tools/snaggles/menu_linux.cpp tools/snaggles/held_linux.cpp)
     endif()
     add_executable(snaggles ${SNAGGLES_SOURCES} ${SNAGGLETOOTH_PLAYER_RUN_SOURCES})
     target_link_libraries(snaggles PRIVATE
@@ -782,7 +789,7 @@ if((SNAGGLETOOTH_BUILD_PLAYER AND SNAGGLETOOTH_BUILD_TOOLS) OR SNAGGLETOOTH_BUIL
     target_compile_definitions(snaggles PRIVATE SDL_MAIN_HANDLED)
     if(APPLE)
       set_source_files_properties(tools/snaggles/menu_mac.mm tools/snaggles/dialogs_mac.mm
-        PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+        tools/snaggles/held_mac.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
       target_link_libraries(snaggles PRIVATE "-framework AppKit")
     elseif(WIN32)
       # The window is subclassed to catch its menu's commands.
@@ -1016,6 +1023,8 @@ if(SNAGGLETOOTH_BUILD_TESTS)
     tests/tools/close_requests_test.cpp
     tests/tools/live_disasm_test.cpp
     tests/tools/run_options_test.cpp
+    tests/tools/game_loop_test.cpp
+    tests/tools/emulation_thread_test.cpp
     tests/tools/snaggles_settings_test.cpp
     tests/tools/snaggles_menu_test.cpp
     tests/tools/snaggles_sha1_test.cpp
@@ -1026,6 +1035,8 @@ if(SNAGGLETOOTH_BUILD_TESTS)
     tools/player/close_requests.cpp
     tools/player/live_disasm.cpp
     tools/player/run_options.cpp
+    tools/player/game_loop.cpp
+    tools/player/emulation_thread.cpp
     tools/snaggles/settings.cpp
     tools/snaggles/menu.cpp
     tools/snaggles/sha1.cpp
@@ -1105,7 +1116,7 @@ if(SNAGGLETOOTH_BUILD_TESTS)
     gtest_discover_tests(snaggletooth_gpu_tests DISCOVERY_TIMEOUT 60)
 
     # The panel the player draws over a stopped game, and Snaggles's Settings window, New
-    # Disassembly window, stats window, drawn menu bar and empty state, read and clicked in a
+    # Disassembly window, stats window, drawn menu bar, empty state and alert, read and clicked in a
     # Dear ImGui context with no backend: a third executable, because it needs Dear ImGui,
     # which only the window tools' block builds. It is registered under the GPU suite's
     # switches, which every CI platform builds, so its count is the same on each.
@@ -1120,6 +1131,7 @@ if(SNAGGLETOOTH_BUILD_TESTS)
       tools/snaggles/menu_drawn.cpp
       tools/snaggles/new_disassembly_view.cpp
       tools/snaggles/stats_view.cpp
+      tools/snaggles/alert_view.cpp
     )
     target_link_libraries(snaggletooth_player_tests PRIVATE
       snaggletooth_player_pads

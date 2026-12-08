@@ -6,8 +6,8 @@
 snes_player <image> [--out <directory>] [--seconds N] [--scale N]
                     [--input <script> | --input-dir <directory>] [--config <file>]
                     [--region ntsc|pal] [--vsync on|off|auto] [--unthrottled]
-                    [--interlace weave|bob|off] [--apu-thread] [--ppu-thread] [--ppu-verify]
-                    [--gpu-ppu] [--gpu-verify] [--mute] [--quiet]
+                    [--interlace weave|bob|off] [--apu-thread] [--ppu-thread] [--emulation-thread]
+                    [--ppu-verify] [--gpu-ppu] [--gpu-verify] [--mute] [--quiet]
                     [--disasm <directory>] [--disasm-buffer-memory <GB>] [--disasm-buffer-disk <GB>]
                     [--disasm-snapshot-disk <GB>] [--disasm-buffer-dir <directory>] [--disasm-threads <n>]
                     [--disasm-resume-at <percent>]
@@ -60,6 +60,34 @@ the audio unit on its own thread
 ```
 the picture on its own thread
 ```
+
+## The machine on its own thread
+
+`--emulation-thread` steps the machine on a thread of the player's own, apart from the thread the window is on, so the game plays on while the system holds the window's thread. The system holds that thread inside a loop of its own for as long as a menu is held open on macOS, and for as long as the window is dragged by its title bar or its menu is open on Windows; on Linux nothing holds it. Without the option the game stands still for that long and resumes where it stood. With it the machine runs and its sound plays throughout, and the window shows the newest frame as soon as the system lets go. The run says which way it took —
+
+```
+the machine on its own thread
+```
+
+What moves to that thread is everything that needs no window: the machine's steps, the wait for each frame's deadline, the sound handed to the device, the recording, its table and its script, the cartridge's save, the copying a disassembly does between two runs of the machine, a stop played out, and under `--gpu-ppu` each frame's upload and dispatch to the device. What stays on the window's thread is what the system asks to be done there: the events, the keyboard and the gamepads, each present, the window's size and title, and the panel over a stopped game.
+
+Three things cross between the two threads.
+
+| What | How it crosses |
+|---|---|
+| The picture | Each frame shown is copied for the window, and the window presents the newest one it finds. A frame still waiting when the next arrives is replaced by it and not presented; `--out` keeps every frame all the same. Under `--gpu-ppu` no pixels cross: the window presents the device's texture as it stands. |
+| The pads | At each frame's sample point the game asks the window what the ports hold and waits up to 2 ms for the answer. It takes the newest answer there is whether or not one came in that time, so a window the system is holding costs a frame 2 ms and the pads are those last read. A run a script drives asks nothing. |
+| What you ask for | A close, the reset and pause chords and what you do in the disassembly's panel are handed to the game, which takes them between two runs of the machine, as it does without the option. |
+
+A run held to the display waits, in each frame, until the window has presented that frame, as a run on the window's thread waits in its present for the display. Where the window has not presented it within two frame intervals — the system is holding its thread — the frame goes on, and the frames after it do not wait again until the window next presents one; the run keeps its rate by its own deadlines meanwhile.
+
+While the system holds the window's thread the player presents nothing and answers no pads, so the picture stands at the last frame presented and what the ports held as the hold began stays held until it ends. A host with code of its own running inside the system's loop presents and answers from there (`GameSession::whileHeld` in `run.h`), and its picture keeps moving: [Snaggles](../snaggles/README.md#playing-a-game) does.
+
+**The recording, the sound's file, the script and a disassembly's tree are the same bytes with the option and without it.** The machine is stepped the same way on either thread, and what is kept is what the machine made. The cost is one copy of each picture shown, and the window's thread woken for each frame's picture and for its pads.
+
+It is the player's thread, where `--apu-thread` and `--ppu-thread` are the machine's: those two divide the machine's own work between cores for a host whose cores are slow, and this one is for the window. It combines with either, with both, and with every other option. `--disasm` turns those two on and leaves this one as you gave it.
+
+The run is in two parts for this. `game_loop.h` is the game's side, which calls into no windowing library and reaches its window through the calls of `frame_port.h`; `emulation_thread.h` is the thread it is stepped on and the port that posts between the two threads; and `run.h` is the session a host opens, steps and closes the same way in both forms. Snaggles runs every game with the machine on its own thread.
 
 ## The lines it draws
 
@@ -279,7 +307,7 @@ A tree being made when the close is asked for is given up at its next step, sinc
 
 ## What it is built on
 
-The library draws on the CPU only while a frame observer is set (`snaggletooth/snes/video_frame.h`), so the tool sets one, or under `--gpu-ppu` hands the machine its GPU device and sets a timeline observer instead, which is told of each frame once the device has drawn it. The library hands each finished frame over as the frame's vertical blank begins, and the frame goes to the window, the recording and the table in turn before the machine runs on. The controllers are read after that frame's wait rather than before it and presented there, ahead of the frame's auto-read, so what you are holding is sampled immediately ahead of the moment the console latches it, and the script records it as that frame's line ([input-script.md §2](../../docs/input-script.md#2-frames)). The sound is taken from the machine between frames, a quarter of a frame at a time, and handed straight to the device.
+The library draws on the CPU only while a frame observer is set (`snaggletooth/snes/video_frame.h`), so the tool sets one, or under `--gpu-ppu` hands the machine its GPU device and sets a timeline observer instead, which is told of each frame once the device has drawn it. The library hands each finished frame over as the frame's vertical blank begins, and the frame goes to the window, the recording and the table in turn before the machine runs on; under [`--emulation-thread`](#the-machine-on-its-own-thread) the window's share of that is a copy left for the window's thread. The controllers are read after that frame's wait rather than before it and presented there, ahead of the frame's auto-read, so what you are holding is sampled immediately ahead of the moment the console latches it, and the script records it as that frame's line ([input-script.md §2](../../docs/input-script.md#2-frames)). The sound is taken from the machine between frames, a quarter of a frame at a time, and handed straight to the device.
 
 The mapping is `snaggletooth_player_pads`, which holds no reference to any windowing library and opens no device: it turns a controller's reported state into the `Joypad` the machine takes. The rate arithmetic in `display.h` is the same kind of thing — it is handed what a panel reports and answers with the rate to pace by, when each frame of that pacing is owed, and the rate to open a device at, so all of it is checked by the suite. Every call that touches a real device is in this tool.
 

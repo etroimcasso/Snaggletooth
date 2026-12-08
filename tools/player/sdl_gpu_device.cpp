@@ -93,6 +93,7 @@ bool SdlGpuDevice::open(std::string& error) {
 }
 
 bool SdlGpuDevice::claim(SDL_Window* window, bool waitForRefresh, std::string& error) {
+  const std::lock_guard lock(mutex_);
   if (!SDL_ClaimWindowForGPUDevice(device_, window)) {
     error = SDL_GetError();
     return false;
@@ -106,6 +107,7 @@ bool SdlGpuDevice::claim(SDL_Window* window, bool waitForRefresh, std::string& e
 }
 
 bool SdlGpuDevice::setWaitForRefresh(bool waitForRefresh) {
+  const std::lock_guard lock(mutex_);
   if (window_ == nullptr) return false;
   SDL_WaitForGPUIdle(device_);
   return presentWith(waitForRefresh);
@@ -124,6 +126,7 @@ bool SdlGpuDevice::presentWith(bool waitForRefresh) {
 }
 
 void SdlGpuDevice::releaseWindow() {
+  const std::lock_guard lock(mutex_);
   if (window_ == nullptr) return;
   SDL_WaitForGPUIdle(device_);
   SDL_ReleaseWindowFromGPUDevice(device_, window_);
@@ -165,6 +168,7 @@ bool SdlGpuDevice::makePipeline(gpu::Pass pass, const gpu::ShaderBytecode& code,
 }
 
 void SdlGpuDevice::warm() {
+  const std::lock_guard lock(mutex_);
   const std::span<std::uint8_t> bytes = frameBytes(kWarmBytes);
   if (bytes.empty()) return;
   std::memset(bytes.data(), 0, kWarmHeaderBytes);
@@ -213,6 +217,7 @@ std::span<std::uint8_t> SdlGpuDevice::frameBytes(std::size_t bytes) {
 }
 
 void SdlGpuDevice::draw(const gpu::Frame& frame) {
+  const std::lock_guard lock(mutex_);
   const std::uint64_t began = SDL_GetTicksNS();
   lastDrawBegan_ = began;
   if (mapped_ == nullptr || pipelines_[0] == nullptr || pipelines_[1] == nullptr || pipelines_[2] == nullptr) return;
@@ -298,6 +303,7 @@ std::uint64_t SdlGpuDevice::submitAndWait(SDL_GPUCommandBuffer* command, std::ui
 }
 
 void SdlGpuDevice::redraw(gpu::RowMap rows) {
+  const std::lock_guard lock(mutex_);
   if (!drawn_) return;
   rows_ = rows;
   const unsigned textureRows = gpu::rowsUnder(rows, frame_.height);
@@ -351,6 +357,15 @@ bool SdlGpuDevice::present(unsigned width, unsigned rows, unsigned top) {
     SDL_SubmitGPUCommandBuffer(command);
     return true;
   }
+  // The wait for the swapchain's texture is over, and the lock is held from here
+  // through the submit: a draw on another thread never waits out a refresh, and the
+  // blit reads a whole frame. The shape presented is the last frame drawn's, which
+  // is the caller's unless a frame was drawn since the caller looked.
+  const std::lock_guard lock(mutex_);
+  if (drawn_ && width != 0u && rows != 0u) {
+    width = shapeWidth_;
+    rows = shapeRows_;
+  }
   // The band, where the swapchain has rows under it for the picture.
   const Uint32 band = top < swapchainHeight ? top : 0u;
   const SDL_GPUBlitInfo blit{
@@ -396,6 +411,7 @@ bool SdlGpuDevice::present(unsigned width, unsigned rows, unsigned top) {
 
 void SdlGpuDevice::setOverlay(std::function<void(SDL_GPUCommandBuffer*)> prepare,
                               std::function<void(SDL_GPUCommandBuffer*, SDL_GPURenderPass*)> draw) {
+  const std::lock_guard lock(mutex_);
   overlayPrepare_ = std::move(prepare);
   overlayDraw_ = std::move(draw);
 }
@@ -406,6 +422,7 @@ SDL_GPUTextureFormat SdlGpuDevice::swapchainFormat() const noexcept {
 }
 
 bool SdlGpuDevice::readBack(unsigned width, unsigned rows, std::vector<std::uint8_t>& rgba) {
+  const std::lock_guard lock(mutex_);
   const std::size_t bytes = static_cast<std::size_t>(width) * rows * kTexelBytes;
   if (bytes > downloadBytes_) {
     if (download_ != nullptr) SDL_ReleaseGPUTransferBuffer(device_, download_);
@@ -439,6 +456,7 @@ bool SdlGpuDevice::readBack(unsigned width, unsigned rows, std::vector<std::uint
 }
 
 std::uint64_t SdlGpuDevice::waitForDrawn() {
+  const std::lock_guard lock(mutex_);
   SDL_GPUCommandBuffer* command = SDL_AcquireGPUCommandBuffer(device_);
   SDL_GPUFence* fence = SDL_SubmitGPUCommandBufferAndAcquireFence(command);
   if (fence != nullptr) {

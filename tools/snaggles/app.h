@@ -7,12 +7,22 @@
 //   snaggles::App app(commandLine);   // after SDL_Init
 //   return app.run();
 //
-// Everything happens on one loop on the main thread. While a game runs, the loop
+// The application is one loop on the main thread. While a game runs, the loop
 // is the session's own steps, and every event the session polls is offered to
 // the application first: the menus' commands, the choosers' answers, the events
 // of Snaggles's own windows, Snaggles's chords and the Dock's request to show a
 // window are the application's, and everything else is the game's. With no game
 // the loop waits for events a tenth of a second at a time.
+//
+// Every game's machine runs on a thread of the session's own
+// (`RunOptions::emulationThread`), so the game plays on, picture and sound,
+// while the system holds the main thread: a menu held open, a window moved or
+// resized, an alert up, the `Close “<running>”?` alert among them. Inside each
+// of those loops the game's picture and pads are served by
+// `GameSession::whileHeld`, called from the tick `held.h` installs and from the
+// expose SDL sends its watchers; on Linux an alert is a window of Snaggles's own
+// (`alert_drawn.h`), whose loop makes the same call. Pause, a disassembly's stop
+// and Pause When Snaggles Is in the Background are what stop a game.
 //
 // On the Mac the menu bar is the application: each game opens a window of its own,
 // and closing the window, Stop and File ▸ Close Window end the game and Snaggles
@@ -174,8 +184,10 @@ class App {
 
   // While the person drags a window's edge the system's own loop holds the main
   // thread, and SDL sends that window's expose event each 60th of a second from
-  // inside it to the watchers it calls at once (`SDL_AddEventWatch`). Snaggles's
-  // own windows are drawn again there, so their contents follow the edge.
+  // inside it to the watchers it calls at once (`SDL_AddEventWatch`); on Windows
+  // it sends the same from inside a menu's loop and a window's move. The running
+  // game's picture and pads are served there (`GameSession::whileHeld`), and
+  // Snaggles's own windows are drawn again, so their contents follow the edge.
   static bool SDLCALL redrawWhileResized(void* app, SDL_Event* event);
   void redraw(SDL_WindowID window);
   // Under Pause When Snaggles Is in the Background: the running game paused when

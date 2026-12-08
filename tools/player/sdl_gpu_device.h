@@ -10,24 +10,40 @@
 // present() blits the texture; readBack() copies the texture's rows out as RGBA
 // bytes, each channel rounded from the texture's float, for a recording or a
 // comparison with the machine's own frame. setOverlay() gives present() a drawing
-// to make over the picture, the player's panel. Every call the machine makes
-// arrives on the thread the machine is stepped on; present(), readBack() and
-// setOverlay() are the player's own calls, made from the same thread.
+// to make over the picture, the player's panel. It is also the run's
+// DevicePicture (`device_picture.h`): lastRows(), readBack(), redraw() and
+// lastDrawNanos().
+//
+// Two threads may share a device: the one the machine is stepped on, and the
+// one that made the window. The machine's calls (formats(), makePipeline(),
+// frameBytes(), draw()) arrive on the thread that builds it and then on the
+// thread that steps it; the DevicePicture calls, waitForDrawn() and lastFrame()
+// are made on the thread that steps it. open(), claim(), setWaitForRefresh(),
+// releaseWindow(), present(), setOverlay(), device() and swapchainFormat() are
+// made on the thread that made the window. The names and the counts are read
+// while no frame is being drawn. Where the machine is stepped on the window's
+// thread, every call is that thread's.
+// A lock makes draw(), redraw(), readBack() and waitForDrawn() each whole
+// against a present. present() waits for the swapchain's texture before it
+// takes the lock, so a draw never waits for the display, and holds it from
+// reading the picture's shape through its submit, so it blits a whole frame.
 
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <mutex>
 #include <span>
 #include <string>
 #include <vector>
 
 #include "SDL3/SDL_gpu.h"
 #include "SDL3/SDL_video.h"
+#include "player/device_picture.h"
 #include "snaggletooth/gpu/gpu_ppu.h"
 
 namespace snaggletooth::player {
 
-class SdlGpuDevice final : public gpu::Device {
+class SdlGpuDevice final : public gpu::Device, public DevicePicture {
  public:
   SdlGpuDevice() = default;
   ~SdlGpuDevice() override;
@@ -61,10 +77,10 @@ class SdlGpuDevice final : public gpu::Device {
   void setPlacement(gpu::FieldPlacement placement) noexcept { placement_ = placement; }
   // The frame last uploaded dispatched again under another row map, which a
   // verifying run does to present the woven picture after reading the plain one.
-  void redraw(gpu::RowMap rows);
+  void redraw(gpu::RowMap rows) override;
   // The frame last drawn and the rows it was placed under.
   [[nodiscard]] const gpu::Frame& lastFrame() const noexcept { return frame_; }
-  [[nodiscard]] gpu::RowMap lastRows() const noexcept { return rows_; }
+  [[nodiscard]] gpu::RowMap lastRows() const noexcept override { return rows_; }
 
   // The texture's top-left `width` by `rows` texels blitted to the whole of the
   // claimed window, nearest-neighbor, then the overlay over it where one is set. A
@@ -72,7 +88,10 @@ class SdlGpuDevice final : public gpu::Device {
   // and answered true. `top` leaves that many of the swapchain's rows at the top
   // cleared to black for the overlay, and the picture is blitted under them. A
   // `width` or `rows` of 0 presents no picture: the window cleared to black, the
-  // overlay over it.
+  // overlay over it. Once a frame has been drawn, any other `width` and `rows`
+  // name the picture and the part blitted is the last frame drawn's own shape,
+  // which is theirs unless a frame of another shape was drawn since the caller
+  // read it.
   [[nodiscard]] bool present(unsigned width, unsigned rows, unsigned top = 0u);
   // A drawing over the picture at each present: `prepare` is called with the
   // present's command buffer after the blit, outside any pass, and `draw` inside
@@ -93,7 +112,7 @@ class SdlGpuDevice final : public gpu::Device {
   [[nodiscard]] SDL_GPUTextureFormat swapchainFormat() const noexcept;
   // The texture's top-left `width` by `rows` texels as RGBA bytes, row by row,
   // waited for.
-  [[nodiscard]] bool readBack(unsigned width, unsigned rows, std::vector<std::uint8_t>& rgba);
+  [[nodiscard]] bool readBack(unsigned width, unsigned rows, std::vector<std::uint8_t>& rgba) override;
   // Waits for the device to finish everything submitted so far and answers the
   // nanoseconds from the last draw()'s entry to that point: the frame's whole cost
   // on the GPU, measured by a run that proves the picture rather than shows it.
@@ -124,7 +143,7 @@ class SdlGpuDevice final : public gpu::Device {
   [[nodiscard]] std::uint64_t drawNanos() const noexcept { return drawNanos_; }
   [[nodiscard]] std::uint64_t drawNanosLeast() const noexcept { return drawCount_ == 0u ? 0u : drawNanosLeast_; }
   [[nodiscard]] std::uint64_t drawNanosMost() const noexcept { return drawNanosMost_; }
-  [[nodiscard]] std::uint64_t lastDrawNanos() const noexcept { return lastDrawNanos_; }
+  [[nodiscard]] std::uint64_t lastDrawNanos() const noexcept override { return lastDrawNanos_; }
 
  private:
   // The claimed window's present mode: the refresh where `waitForRefresh`,
@@ -148,6 +167,7 @@ class SdlGpuDevice final : public gpu::Device {
   // `command` submitted and waited for on a fence: the nanoseconds from `began`.
   std::uint64_t submitAndWait(SDL_GPUCommandBuffer* command, std::uint64_t began);
 
+  std::mutex mutex_;  // over what a frame and a present share: the texture, the shape, the overlay, the swapchain's mode
   SDL_GPUDevice* device_ = nullptr;
   SDL_GPUComputePipeline* pipelines_[3] = {nullptr, nullptr, nullptr};  // one a pass, in Pass's order
   SDL_GPUBuffer* scratch_ = nullptr;
