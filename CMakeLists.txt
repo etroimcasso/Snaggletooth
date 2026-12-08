@@ -717,9 +717,10 @@ if((SNAGGLETOOTH_BUILD_PLAYER AND SNAGGLETOOTH_BUILD_TOOLS) OR SNAGGLETOOTH_BUIL
   # requests to close it counts: none of the three calls into SDL, and the suite compiles
   # them too. The panel over a stopped game is two files: its model and drawing over Dear
   # ImGui's core, which the panel's suite compiles, and the context over SDL's backends.
-  # The run itself, its options and the game's session, is two more, which Snaggles
-  # compiles as well.
-  set(SNAGGLETOOTH_PLAYER_RUN_SOURCES tools/player/run.cpp tools/player/run_options.cpp
+  # The run itself is three more, which Snaggles compiles as well: its options, the game's
+  # session over the window, and the game's side of the session, which calls into neither
+  # SDL nor Dear ImGui and which the suite compiles too.
+  set(SNAGGLETOOTH_PLAYER_RUN_SOURCES tools/player/run.cpp tools/player/run_options.cpp tools/player/game_loop.cpp
     tools/player/user_files.cpp tools/player/sdl_gpu_device.cpp tools/player/pause.cpp
     tools/player/close_requests.cpp tools/player/live_disasm.cpp tools/player/panel.cpp tools/player/panel_sdl.cpp)
   if(SNAGGLETOOTH_BUILD_PLAYER AND SNAGGLETOOTH_BUILD_TOOLS)
@@ -1016,6 +1017,7 @@ if(SNAGGLETOOTH_BUILD_TESTS)
     tests/tools/close_requests_test.cpp
     tests/tools/live_disasm_test.cpp
     tests/tools/run_options_test.cpp
+    tests/tools/game_loop_test.cpp
     tests/tools/snaggles_settings_test.cpp
     tests/tools/snaggles_menu_test.cpp
     tests/tools/snaggles_sha1_test.cpp
@@ -1026,6 +1028,7 @@ if(SNAGGLETOOTH_BUILD_TESTS)
     tools/player/close_requests.cpp
     tools/player/live_disasm.cpp
     tools/player/run_options.cpp
+    tools/player/game_loop.cpp
     tools/snaggles/settings.cpp
     tools/snaggles/menu.cpp
     tools/snaggles/sha1.cpp

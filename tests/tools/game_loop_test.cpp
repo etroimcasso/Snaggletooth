@@ -1,0 +1,876 @@
+// The game's side of a run, driven with no window: a port that records each
+// call and answers what a case sets, and a clock the case counts. What a frame
+// asks of the port and in which order; the deadlines a run is held to and the
+// lost time it writes off; a run that shows no faster than its interval; a
+// script's pads; the reset and the pause taken between two runs; a stop that
+// runs no cycle; the bound; a speed taken at a frame's end; the recording, the
+// sound and the script held to the machine run plainly; a GPU device's frame;
+// and a disassembly's stop with the panel's actions.
+
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <iostream>
+#include <iterator>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <sstream>
+#include <string>
+#include <system_error>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include "../rom/run_test_support.h"
+#include "examples/example_cartridges.h"
+#include "gtest/gtest.h"
+#include "player/device_picture.h"
+#include "player/display.h"
+#include "player/frame_port.h"
+#include "player/game_loop.h"
+#include "player/live_disasm.h"
+#include "player/pads.h"
+#include "rom/input_script.h"
+#include "snaggletooth/snes/ppu_timeline.h"
+#include "snaggletooth/snes/snes.h"
+#include "snaggletooth/snes/video_frame.h"
+#include "video/avi_writer.h"
+
+namespace snaggletooth::player {
+namespace {
+
+constexpr std::uint64_t kStart = 5'000'000'000u;      // what the counted clock reads as a case begins
+constexpr std::uint64_t kStopPass = 20'000'000u;      // the wait between two passes of a stop
+constexpr std::uint64_t kTooManySteps = 200'000u;     // more steps than any case takes
+
+// A port that writes down what the game's side asks, in the order it asks, and
+// answers what the case set.
+struct Port final : FramePort {
+  Port(std::vector<std::string>& into, Snes& watched, const std::uint64_t& clock)
+      : trace(into), machine(watched), now(clock) {}
+
+  // ---- what a case sets ----
+  PadPair held;                          // what the ports hold
+  SpeedPlan plan;                        // the answer to takeSpeed
+  bool close = false;
+  bool pauseAsked = false;
+  bool toggleAsked = false;
+  bool resetAsked = false;
+  bool handPause = false;
+  std::optional<PanelActions> panel;     // the answer to the next takePanel
+  std::function<void()> onShow;
+  std::function<void()> onSample;        // every pads call
+  std::function<void(unsigned pass)> onStopped;
+
+  // ---- what the game's side asked ----
+  std::vector<std::string>& trace;       // the frame report's calls, and the clock's waits
+  Snes& machine;
+  const std::uint64_t& now;
+  std::vector<std::uint32_t> sampled;    // the frame of each pads call
+  std::vector<bool> sampledLive;
+  std::vector<std::uint64_t> sampledAt;  // the clock at each
+  std::vector<std::size_t> shownAfter;   // the pads calls made before each show
+  unsigned shownWidth = 0;
+  unsigned shownHeight = 0;
+  bool shownPixels = false;
+  std::vector<Speed> speeds;
+  std::vector<std::string> rates;
+  std::vector<std::uint64_t> ratesAt;
+  std::vector<std::string> statuses;     // each stopped pass's status
+  std::vector<std::uint64_t> stoppedMaster;
+  std::vector<std::uint64_t> resumedNanos;
+  unsigned attentions = 0;
+  unsigned idles = 0;
+  std::uint64_t pauseTakenMaster = 0;    // the machine's cycles at the last takePause that answered true
+  std::uint64_t resetTakenMaster = 0;    // and at the last takeReset that did
+
+  void show(const Shown& picture) override {
+    trace.push_back("show");
+    shownAfter.push_back(sampled.size());
+    shownWidth = picture.width;
+    shownHeight = picture.height;
+    shownPixels = picture.pixels != nullptr;
+    if (onShow) onShow();
+  }
+  void shape(unsigned width, unsigned rows) override {
+    trace.push_back("shape " + std::to_string(width) + "x" + std::to_string(rows));
+  }
+  void showDevice(unsigned width, unsigned rows) override {
+    trace.push_back("showDevice " + std::to_string(width) + "x" + std::to_string(rows));
+    shownAfter.push_back(sampled.size());
+  }
+  [[nodiscard]] SpeedPlan takeSpeed(const Speed& speed) override {
+    trace.push_back(speed.unlimited ? std::string("takeSpeed unlimited") : "takeSpeed " + std::to_string(speed.percent));
+    speeds.push_back(speed);
+    return plan;
+  }
+  [[nodiscard]] PadPair pads(std::uint32_t frame, bool live) override {
+    trace.push_back("pads " + std::to_string(frame));
+    sampled.push_back(frame);
+    sampledLive.push_back(live);
+    sampledAt.push_back(now);
+    if (onSample) onSample();
+    return held;
+  }
+  void rate(const std::string& text, std::uint64_t nanos) override {
+    trace.push_back("rate");
+    rates.push_back(text);
+    ratesAt.push_back(nanos);
+  }
+  [[nodiscard]] bool closing() override { return close; }
+  [[nodiscard]] bool takePause() override {
+    if (pauseAsked) pauseTakenMaster = machine.state().master;
+    return std::exchange(pauseAsked, false);
+  }
+  [[nodiscard]] bool takeToggle() override { return std::exchange(toggleAsked, false); }
+  [[nodiscard]] bool handPaused() override { return handPause; }
+  void setHandPaused(bool paused) override { handPause = paused; }
+  [[nodiscard]] bool takeReset() override {
+    if (resetAsked) resetTakenMaster = machine.state().master;
+    return std::exchange(resetAsked, false);
+  }
+  [[nodiscard]] std::optional<PanelActions> takePanel() override { return std::exchange(panel, std::nullopt); }
+  void idle() override { ++idles; }
+  void attention() override { ++attentions; }
+  void stopped(const std::string& status) override {
+    statuses.push_back(status);
+    stoppedMaster.push_back(machine.state().master);
+    if (onStopped) onStopped(static_cast<unsigned>(statuses.size()));
+  }
+  void resumed(std::uint64_t heldNanos) override { resumedNanos.push_back(heldNanos); }
+};
+
+// A machine over an example, the port, and a clock that moves only when the loop
+// waits or a case moves it.
+struct Bench {
+  explicit Bench(std::vector<std::uint8_t> image, bool audioThread = false, bool pictureThread = false)
+      : rom(std::move(image)), machine(configOf(rom, audioThread, pictureThread)), port(trace, machine, now) {}
+
+  [[nodiscard]] static SnesConfig configOf(const std::vector<std::uint8_t>& image, bool audioThread,
+                                           bool pictureThread) {
+    SnesConfig config;
+    config.rom = image;
+    config.apuThread = audioThread;
+    config.ppuThread = pictureThread;
+    return config;
+  }
+
+  [[nodiscard]] GameClock clock() {
+    return GameClock{.now = [this] { return now; },
+                     .sleep = [this](std::uint64_t nanos) {
+                       now += nanos;
+                       trace.push_back("sleep " + std::to_string(nanos));
+                     }};
+  }
+
+  std::vector<std::uint8_t> rom;
+  Snes machine;
+  std::vector<std::string> trace;
+  std::uint64_t now = kStart;
+  Port port;
+};
+
+// A pad with one button down.
+[[nodiscard]] Joypad holding(bool Joypad::*button) {
+  Joypad pad;
+  pad.*button = true;
+  return pad;
+}
+
+[[nodiscard]] FrameRate consoleRate() { return consoleFrameRate(consoleClock(Region::Ntsc)); }
+
+// A run held to the console's own rate, every frame shown.
+[[nodiscard]] GameSetup paced() {
+  GameSetup setup;
+  setup.plan.pacing = Pacing{.rate = consoleRate(), .locked = false};
+  return setup;
+}
+
+// A run no frame of which waits, shown no faster than every `showEvery` nanoseconds.
+[[nodiscard]] GameSetup unthrottled(std::uint64_t showEvery) {
+  GameSetup setup = paced();
+  setup.plan.unthrottled = true;
+  setup.plan.showEvery = showEvery;
+  return setup;
+}
+
+// Steps `game` until it has finished `frames` frames.
+void runTo(GameLoop& game, std::uint64_t frames) {
+  for (std::uint64_t steps = 0; game.frames() < frames; ++steps) {
+    ASSERT_LT(steps, kTooManySteps);
+    ASSERT_TRUE(game.step());
+  }
+}
+
+[[nodiscard]] std::string bytesOf(const std::filesystem::path& path) {
+  std::ifstream in(path, std::ios::binary);
+  return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+}
+
+[[nodiscard]] std::vector<std::string> linesOf(const std::string& text) {
+  std::vector<std::string> lines;
+  std::istringstream in(text);
+  for (std::string line; std::getline(in, line);) lines.push_back(line);
+  return lines;
+}
+
+// The machine run with nothing between it and the case: the script's pads of
+// frame 0 before the first step and of frame n at the report that ends frame
+// n + 1, every frame added to a recording as it arrives, and the sound drained
+// each quarter frame until the machine has run `seconds`.
+struct PlainRun final : FrameObserver {
+  PlainRun(Snes& watched, const disasm::InputScript& input, std::filesystem::path recordingAt)
+      : machine(watched), script(input), at(std::move(recordingAt)), console(consoleClock(Region::Ntsc)) {}
+
+  void present(std::uint32_t frame) {
+    const std::optional<Joypad> one = script.padAt(JoypadPort::One, frame);
+    const std::optional<Joypad> two = script.padAt(JoypadPort::Two, frame);
+    machine.setJoypad(JoypadPort::One, one);
+    machine.setJoypad(JoypadPort::Two, two);
+    recorder.frame(frame, one, two);
+  }
+
+  void frame(const VideoFrame& picture) override {
+    ++frames;
+    if (!recording) {
+      recording = std::make_unique<video::AviRecording>(
+          at, picture.width, picture.height,
+          video::FrameRate{.rate = static_cast<std::uint32_t>(console.hertzNumerator),
+                           .scale = static_cast<std::uint32_t>(console.masterCyclesPerFrame * console.hertzDenominator)});
+    }
+    recording->add(picture);
+    present(frames - 1u);
+  }
+
+  void run(std::uint64_t seconds) {
+    const std::uint64_t bound = seconds * (console.hertzNumerator / console.hertzDenominator);
+    machine.setFrameObserver(this);
+    present(0u);
+    while (machine.state().master < bound) {
+      machine.run(console.masterCyclesPerFrame / 4u);
+      const std::vector<StereoFrame> made = machine.takeFrames();
+      sound.insert(sound.end(), made.begin(), made.end());
+    }
+    machine.setFrameObserver(nullptr);
+    if (recording) recording->finish();
+    recording.reset();
+  }
+
+  Snes& machine;
+  const disasm::InputScript& script;
+  std::filesystem::path at;
+  ConsoleClock console;
+  std::unique_ptr<video::AviRecording> recording;
+  PadRecorder recorder;
+  std::vector<StereoFrame> sound;
+  std::uint32_t frames = 0;
+};
+
+// A GPU device's picture that draws nothing: every frame placed line for line,
+// read back as bytes that count the read, at a cost of 777 ns.
+struct FakeDevice final : DevicePicture {
+  [[nodiscard]] gpu::RowMap lastRows() const noexcept override { return gpu::RowMap{1u, 0u, 1u}; }
+  [[nodiscard]] bool readBack(unsigned width, unsigned rows, std::vector<std::uint8_t>& rgba) override {
+    ++reads;
+    rgba.assign(static_cast<std::size_t>(width) * rows * 4u, static_cast<std::uint8_t>(reads));
+    return true;
+  }
+  void redraw(gpu::RowMap) override { ++redraws; }
+  [[nodiscard]] std::uint64_t lastDrawNanos() const noexcept override { return 777u; }
+  unsigned reads = 0;
+  unsigned redraws = 0;
+};
+
+// A directory of this case's own, empty at the start of it.
+class PlayerGameLoop : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    const ::testing::TestInfo* const which = ::testing::UnitTest::GetInstance()->current_test_info();
+    root_ = std::filesystem::temp_directory_path() /
+            ("snaggletooth-game-loop-" + std::string(which == nullptr ? "case" : which->name()));
+    std::error_code ignored;
+    std::filesystem::remove_all(root_, ignored);
+    std::filesystem::create_directories(root_);
+  }
+  void TearDown() override {
+    std::error_code ignored;
+    std::filesystem::remove_all(root_, ignored);
+  }
+  std::filesystem::path root_;
+};
+
+}  // namespace
+
+TEST_F(PlayerGameLoop, AFrameShowsThenWaitsThenSamplesThePads) {
+  Bench bench(examples::movingImage());
+  bench.port.held = PadPair{.one = holding(&Joypad::b), .two = std::nullopt};
+  GameLoop game(bench.machine, bench.port, bench.clock(), paced());
+  bench.machine.setFrameObserver(&game);
+
+  // Frame zero's pads reach the machine before its first step.
+  game.beginRun();
+  EXPECT_EQ(bench.trace, std::vector<std::string>{"pads 0"});
+  EXPECT_EQ(bench.machine.joypad(JoypadPort::One), std::optional<Joypad>(holding(&Joypad::b)));
+  EXPECT_FALSE(bench.machine.joypad(JoypadPort::Two).has_value());
+  EXPECT_EQ(bench.machine.state().master, 0u);
+  bench.trace.clear();
+
+  // Each frame: the picture, the wait for the frame's deadline, the pads.
+  const FrameDeadline deadline(Region::Ntsc);
+  bench.port.held.one = holding(&Joypad::start);
+  runTo(game, 2u);
+  EXPECT_EQ(bench.trace, (std::vector<std::string>{
+                             "show",
+                             "sleep " + std::to_string(deadline.owedAt(1u)),
+                             "pads 0",
+                             "show",
+                             "sleep " + std::to_string(deadline.owedAt(2u) - deadline.owedAt(1u)),
+                             "pads 1",
+                         }));
+  EXPECT_EQ(bench.port.sampledLive, (std::vector<bool>{true, true, true}));
+  EXPECT_EQ(bench.machine.joypad(JoypadPort::One), std::optional<Joypad>(holding(&Joypad::start)));
+  EXPECT_TRUE(bench.port.shownPixels);
+  EXPECT_EQ(bench.port.shownWidth, 256u);
+  EXPECT_EQ(bench.port.shownHeight, 224u);
+
+  // The thirtieth frame tells the rate over the thirty, after its pads.
+  runTo(game, 30u);
+  ASSERT_EQ(bench.port.rates.size(), 1u);
+  EXPECT_EQ(bench.port.rates[0], rateText(30u * 1000u * kNanosPerSecond / deadline.owedAt(30u)) + " fps");
+  EXPECT_EQ(bench.port.rates[0], "60.098 fps");
+  EXPECT_EQ(bench.port.ratesAt[0], kStart + deadline.owedAt(30u));
+  ASSERT_GE(bench.trace.size(), 2u);
+  EXPECT_EQ(bench.trace[bench.trace.size() - 1u], "rate");
+  EXPECT_EQ(bench.trace[bench.trace.size() - 2u], "pads 29");
+  EXPECT_EQ(game.frames(), 30u);
+  bench.machine.setFrameObserver(nullptr);
+}
+
+TEST_F(PlayerGameLoop, TheRunIsHeldToItsDeadlinesAndWritesOffLostTime) {
+  Bench bench(examples::movingImage());
+  const FrameDeadline deadline(Region::Ntsc);
+  const std::uint64_t interval = deadline.wholeNanos();
+  const auto owed = [&deadline](std::uint64_t frames) { return deadline.owedAt(frames); };
+  // What each frame costs before its wait, by the frame's number.
+  std::vector<std::uint64_t> cost(12u, 0u);
+  for (const std::size_t quick : {1u, 2u, 3u, 5u, 7u}) cost[quick] = interval / 4u;
+  cost[4] = owed(4u) - owed(3u) + interval / 2u;  // half an interval late
+  cost[6] = 5u * interval;                        // four intervals late
+  cost[8] = owed(8u) - owed(7u) + 2u * interval;  // two intervals late, to the nanosecond
+  bench.port.onShow = [&] { bench.now += cost[bench.port.shownAfter.size()]; };
+  GameLoop game(bench.machine, bench.port, bench.clock(), paced());
+  bench.machine.setFrameObserver(&game);
+  game.beginRun();
+  runTo(game, 11u);
+  // The clock at each frame's sample point, which is where its wait ended.
+  const auto sampleOf = [&bench](std::size_t frame) { return bench.port.sampledAt[frame]; };
+  ASSERT_EQ(bench.port.sampledAt.size(), 12u);
+
+  // A frame that costs less than its interval is held to its deadline.
+  for (std::size_t frame = 1; frame <= 3u; ++frame) EXPECT_EQ(sampleOf(frame), kStart + owed(frame)) << frame;
+  // A frame half an interval late is not waited for, and the run catches its schedule.
+  EXPECT_EQ(sampleOf(4u), kStart + owed(4u) + interval / 2u);
+  EXPECT_EQ(sampleOf(5u), kStart + owed(5u));
+  // More than two intervals late: the lost time is written off, and the frames
+  // after are owed from where the run stands.
+  const std::uint64_t lost = owed(5u) + 5u * interval - owed(6u);
+  EXPECT_EQ(sampleOf(6u), kStart + owed(5u) + 5u * interval);
+  EXPECT_EQ(sampleOf(7u), kStart + lost + owed(7u));
+  // Two intervals late exactly is chased, not written off.
+  EXPECT_EQ(sampleOf(8u), kStart + lost + owed(8u) + 2u * interval);
+  EXPECT_EQ(sampleOf(9u), sampleOf(8u));
+  EXPECT_EQ(sampleOf(11u), kStart + lost + owed(11u));
+  bench.machine.setFrameObserver(nullptr);
+}
+
+TEST_F(PlayerGameLoop, AThinnedRunShowsNoFasterThanItsInterval) {
+  Bench bench(examples::movingImage());
+  constexpr std::uint64_t kFrameCost = 1'000'000u;
+  bench.port.onSample = [&bench] { bench.now += kFrameCost; };
+  GameLoop game(bench.machine, bench.port, bench.clock(), unthrottled(5u * kFrameCost / 2u));
+  bench.machine.setFrameObserver(&game);
+  game.beginRun();
+  runTo(game, 10u);
+  // Two and a half frames between presents: every third frame is shown.
+  EXPECT_EQ(bench.port.shownAfter, (std::vector<std::size_t>{1u, 4u, 7u, 10u}));
+  EXPECT_EQ(game.frames(), 10u);
+  // No frame waits.
+  for (const std::string& call : bench.trace) EXPECT_NE(call.rfind("sleep", 0), 0u) << call;
+  EXPECT_EQ(bench.now, kStart + 11u * kFrameCost);
+  bench.machine.setFrameObserver(nullptr);
+}
+
+TEST_F(PlayerGameLoop, AScriptedRunTakesItsPadsFromTheScript) {
+  Bench bench(examples::movingImage());
+  const disasm::InputScript script = disasm::exampleScript();
+  // What the devices hold is no part of a scripted run.
+  bench.port.held = PadPair{.one = holding(&Joypad::a), .two = holding(&Joypad::x)};
+  GameSetup setup = paced();
+  setup.script = &script;
+  GameLoop game(bench.machine, bench.port, bench.clock(), setup);
+  bench.machine.setFrameObserver(&game);
+  game.beginRun();
+  EXPECT_EQ(bench.machine.joypad(JoypadPort::One), script.padAt(JoypadPort::One, 0u));
+  bool pressed = false;
+  for (std::uint32_t frame = 1; frame <= 12u; ++frame) {
+    runTo(game, frame);
+    // The report that ends a frame presents the pads of the frame whose blank begins.
+    EXPECT_EQ(bench.machine.joypad(JoypadPort::One), script.padAt(JoypadPort::One, frame - 1u)) << frame;
+    EXPECT_EQ(bench.machine.joypad(JoypadPort::Two), script.padAt(JoypadPort::Two, frame - 1u)) << frame;
+    const std::optional<Joypad>& one = bench.machine.joypad(JoypadPort::One);
+    pressed = pressed || (one.has_value() && one->start);
+  }
+  EXPECT_TRUE(pressed) << "the script presses Start within twelve frames";
+  // The port is asked at every sample point, for its events, and never for the pads.
+  EXPECT_EQ(bench.port.sampled,
+            (std::vector<std::uint32_t>{0u, 0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 10u, 11u}));
+  for (const bool live : bench.port.sampledLive) EXPECT_FALSE(live);
+  bench.machine.setFrameObserver(nullptr);
+}
+
+TEST_F(PlayerGameLoop, TheResetAndThePauseAreTakenBetweenTwoRuns) {
+  Bench bench(examples::movingImage());
+  const std::uint64_t chunk = consoleClock(Region::Ntsc).masterCyclesPerFrame / 4u;
+  GameLoop game(bench.machine, bench.port, bench.clock(), paced());
+  bench.machine.setFrameObserver(&game);
+  game.beginRun();
+  ASSERT_TRUE(game.step());
+  const std::uint64_t before = bench.machine.state().master;
+  ASSERT_GE(before, chunk);
+
+  // The reset is taken once the step's run has ended, and the machine's count
+  // starts again.
+  bench.port.resetAsked = true;
+  ASSERT_TRUE(game.step());
+  EXPECT_GT(bench.port.resetTakenMaster, before + chunk / 2u);
+  EXPECT_EQ(bench.machine.state().master, 0u);
+  EXPECT_FALSE(bench.port.resetAsked);
+
+  // The pause chord in a run that disassembles nothing, where the host has not
+  // asked for it to pause: the game goes on, and says so once.
+  std::ostringstream said;
+  std::streambuf* const standard = std::cerr.rdbuf(said.rdbuf());
+  bench.port.pauseAsked = true;
+  const bool first = game.step();
+  const std::uint64_t taken = bench.port.pauseTakenMaster;
+  const std::uint64_t after = bench.machine.state().master;
+  bench.port.pauseAsked = true;
+  const bool second = game.step();
+  std::cerr.rdbuf(standard);
+  EXPECT_TRUE(first);
+  EXPECT_TRUE(second);
+  EXPECT_EQ(taken, after) << "the chord is taken after the step's run";
+  EXPECT_GE(after, chunk);
+  EXPECT_EQ(said.str(), "pause: this run disassembles nothing, so there is nothing to wait for; the game goes on\n");
+  EXPECT_TRUE(bench.port.statuses.empty());
+  EXPECT_FALSE(bench.port.handPause);
+  // The port's idle is called once a step.
+  EXPECT_EQ(bench.port.idles, 4u);
+  bench.machine.setFrameObserver(nullptr);
+}
+
+TEST_F(PlayerGameLoop, AStopRunsNoCycleAndMovesThePacingPastIt) {
+  Bench bench(examples::movingImage());
+  const FrameDeadline deadline(Region::Ntsc);
+  GameSetup setup = paced();
+  setup.pauseAnyGame = true;
+  GameLoop game(bench.machine, bench.port, bench.clock(), setup);
+  bench.machine.setFrameObserver(&game);
+  game.beginRun();
+  runTo(game, 3u);
+  ASSERT_EQ(bench.port.sampledAt.back(), kStart + deadline.owedAt(3u));
+
+  // The chord stops the game; pressed again on the stop's third pass, it resumes it.
+  bench.trace.clear();
+  bench.port.pauseAsked = true;
+  bench.port.onStopped = [&bench](unsigned pass) {
+    if (pass == 3u) bench.port.pauseAsked = true;
+  };
+  ASSERT_TRUE(game.step());
+  const std::uint64_t master = bench.machine.state().master;
+  EXPECT_EQ(bench.port.statuses, (std::vector<std::string>{"Paused", "Paused", "Paused"}));
+  EXPECT_EQ(bench.port.stoppedMaster, (std::vector<std::uint64_t>{master, master, master}));
+  EXPECT_EQ(bench.port.pauseTakenMaster, master);
+  const std::string wait = "sleep " + std::to_string(kStopPass);
+  EXPECT_EQ(bench.trace, (std::vector<std::string>{wait, wait, wait}));
+  EXPECT_EQ(bench.port.resumedNanos, std::vector<std::uint64_t>{3u * kStopPass});
+  EXPECT_FALSE(bench.port.handPause);
+  // One idle a pass and one for the step.
+  EXPECT_EQ(bench.port.idles, 4u + 4u * 3u);
+  EXPECT_EQ(bench.port.attentions, 0u);
+
+  // Every deadline after the stop is the stop later, and the mean rate carries none of it.
+  runTo(game, 6u);
+  EXPECT_EQ(bench.port.sampledAt[4], kStart + deadline.owedAt(4u) + 3u * kStopPass);
+  EXPECT_EQ(bench.port.sampledAt[6], kStart + deadline.owedAt(6u) + 3u * kStopPass);
+  EXPECT_EQ(game.meanMilliFps(), 5u * 1000u * kNanosPerSecond / (deadline.owedAt(6u) - deadline.owedAt(1u)));
+  EXPECT_EQ(game.meanMilliFps(), 60098u);
+
+  // A stop the port ends: the game is closing.
+  bench.port.handPause = true;
+  bench.port.onStopped = [&bench](unsigned pass) {
+    if (pass == 5u) bench.port.close = true;
+  };
+  ASSERT_TRUE(game.step());
+  EXPECT_EQ(bench.port.statuses.size(), 5u);
+  EXPECT_FALSE(game.step());
+  bench.machine.setFrameObserver(nullptr);
+}
+
+TEST_F(PlayerGameLoop, TheBoundEndsTheRunWithNothingRunPastIt) {
+  const ConsoleClock console = consoleClock(Region::Ntsc);
+  const std::uint64_t chunk = console.masterCyclesPerFrame / 4u;
+  const std::uint64_t second = console.hertzNumerator / console.hertzDenominator;
+  {
+    Bench bench(examples::movingImage());
+    GameSetup setup = unthrottled(0u);
+    setup.seconds = 1u;
+    GameLoop game(bench.machine, bench.port, bench.clock(), setup);
+    bench.machine.setFrameObserver(&game);
+    game.beginRun();
+    std::uint64_t steps = 0;
+    std::uint64_t last = 0;
+    while (game.step()) {
+      last = bench.machine.state().master;
+      ASSERT_LT(++steps, kTooManySteps);
+    }
+    // The step that reached the bound was the last, and it began short of it.
+    EXPECT_GE(last, second);
+    EXPECT_LT(last, second + 2u * chunk);
+    EXPECT_EQ(bench.machine.state().master, last);
+    EXPECT_FALSE(game.step());
+    EXPECT_EQ(bench.machine.state().master, last);
+    EXPECT_EQ(game.frames(), 60u);
+    bench.machine.setFrameObserver(nullptr);
+  }
+  {
+    // A reset starts the machine's count again and not the run's.
+    Bench bench(examples::movingImage());
+    GameSetup setup = unthrottled(0u);
+    setup.seconds = 1u;
+    GameLoop game(bench.machine, bench.port, bench.clock(), setup);
+    bench.machine.setFrameObserver(&game);
+    game.beginRun();
+    std::uint64_t steps = 0;
+    while (game.step()) {
+      if (++steps == 100u) bench.port.resetAsked = true;
+      ASSERT_LT(steps, kTooManySteps);
+    }
+    const std::uint64_t total = bench.port.resetTakenMaster + bench.machine.state().master;
+    EXPECT_GT(bench.port.resetTakenMaster, 0u);
+    EXPECT_GE(total, second);
+    EXPECT_LT(total, second + 2u * chunk);
+    bench.machine.setFrameObserver(nullptr);
+  }
+  {
+    // No bound: the port alone ends the run.
+    Bench bench(examples::movingImage());
+    GameLoop game(bench.machine, bench.port, bench.clock(), unthrottled(0u));
+    bench.machine.setFrameObserver(&game);
+    game.beginRun();
+    for (unsigned step = 0; step < 400u; ++step) ASSERT_TRUE(game.step());
+    EXPECT_GT(bench.machine.state().master, second);
+    const std::uint64_t stood = bench.machine.state().master;
+    bench.port.close = true;
+    EXPECT_FALSE(game.step());
+    EXPECT_EQ(bench.machine.state().master, stood);
+    bench.machine.setFrameObserver(nullptr);
+  }
+}
+
+TEST_F(PlayerGameLoop, ASpeedIsTakenAtAFramesEndAndCountedFromThere) {
+  Bench bench(examples::movingImage());
+  const FrameDeadline deadline(Region::Ntsc);
+  const FrameRate half = scaledRate(consoleRate(), 50u);
+  GameLoop game(bench.machine, bench.port, bench.clock(), paced());
+  std::vector<Speed> told;
+  std::vector<FrameRate> pacedAtTelling;
+  game.setSpeedListener([&](const Speed& speed) {
+    told.push_back(speed);
+    pacedAtTelling.push_back(game.pacing().rate);
+  });
+  bench.machine.setFrameObserver(&game);
+  game.beginRun();
+  runTo(game, 2u);
+  EXPECT_EQ(game.pacing().rate.numerator, consoleRate().numerator);
+
+  // Asked between two frames, the speed is taken at the next one's end: after its
+  // picture, before its pads, and the frame it is taken in waits for nothing.
+  bench.port.plan = SpeedPlan{.pacing = Pacing{.rate = half, .locked = false},
+                              .paced = half,
+                              .showEvery = 0u,
+                              .unthrottled = false,
+                              .scaled = true};
+  game.setSpeed(Speed{.percent = 50u, .unlimited = false});
+  bench.trace.clear();
+  const std::uint64_t standing = bench.now;
+  EXPECT_TRUE(bench.port.speeds.empty());
+  runTo(game, 3u);
+  EXPECT_EQ(bench.trace, (std::vector<std::string>{"show", "takeSpeed 50", "pads 2"}));
+  EXPECT_EQ(bench.now, standing);
+  ASSERT_EQ(told.size(), 1u);
+  EXPECT_EQ(told[0], (Speed{.percent = 50u, .unlimited = false}));
+  EXPECT_EQ(pacedAtTelling[0].numerator, half.numerator);
+  EXPECT_EQ(pacedAtTelling[0].denominator, half.denominator);
+  EXPECT_EQ(game.pacing().rate.denominator, half.denominator);
+  EXPECT_FALSE(game.pacing().locked);
+
+  // The frames after it are owed from that moment at the speed's rate.
+  const FramePace pace(half);
+  runTo(game, 5u);
+  EXPECT_EQ(bench.port.sampledAt[4], standing + pace.owedAt(1u));
+  EXPECT_EQ(bench.port.sampledAt[5], standing + pace.owedAt(2u));
+  EXPECT_EQ(pace.owedAt(1u), 2u * deadline.owedAt(1u));
+  // It is taken once.
+  EXPECT_EQ(bench.port.speeds.size(), 1u);
+  EXPECT_EQ(told.size(), 1u);
+
+  // An unlimited speed: no frame waits from there on.
+  bench.port.plan = SpeedPlan{.pacing = Pacing{.rate = consoleRate(), .locked = false},
+                              .paced = std::nullopt,
+                              .showEvery = 0u,
+                              .unthrottled = true,
+                              .scaled = false};
+  game.setSpeed(Speed{.percent = 100u, .unlimited = true});
+  runTo(game, 6u);
+  bench.trace.clear();
+  runTo(game, 8u);
+  EXPECT_EQ(bench.trace, (std::vector<std::string>{"show", "pads 6", "show", "pads 7"}));
+  EXPECT_EQ(told.back(), (Speed{.percent = 100u, .unlimited = true}));
+  bench.machine.setFrameObserver(nullptr);
+}
+
+TEST_F(PlayerGameLoop, TheRecordingKeepsEveryFrameAndTheSoundEveryChunk) {
+  const disasm::InputScript script = disasm::exampleScript();
+  unsigned image = 0;
+  for (const std::vector<std::uint8_t>& rom : {examples::movingImage(), examples::drawingImage()}) {
+    const std::string what = "image " + std::to_string(image);
+    const std::filesystem::path kept = root_ / ("kept-" + std::to_string(image));
+    const std::filesystem::path plain = root_ / ("plain-" + std::to_string(image));
+    ++image;
+    std::filesystem::create_directories(kept);
+    std::filesystem::create_directories(plain);
+
+    // The loop's run, shown a frame in ten.
+    Bench bench(rom);
+    constexpr std::uint64_t kFrameCost = 1'000'000u;
+    bench.port.onSample = [&bench] { bench.now += kFrameCost; };
+    GameSetup setup = unthrottled(19u * kFrameCost / 2u);
+    setup.script = &script;
+    setup.seconds = 1u;
+    std::vector<StereoFrame> handedOn;
+    setup.sound = [&handedOn](const std::vector<StereoFrame>& frames) {
+      handedOn.insert(handedOn.end(), frames.begin(), frames.end());
+    };
+    GameLoop game(bench.machine, bench.port, bench.clock(), setup);
+    game.record(kept, "run", kept / "run.snaginput");
+    bench.machine.setFrameObserver(&game);
+    game.beginRun();
+    std::uint64_t steps = 0;
+    while (game.step()) ASSERT_LT(++steps, kTooManySteps) << what;
+    bench.machine.setFrameObserver(nullptr);
+    game.finish();
+
+    // The same image run plainly under the same script.
+    Bench other(rom);
+    PlainRun reference(other.machine, script, plain / "run.avi");
+    reference.run(1u);
+
+    EXPECT_EQ(game.frames(), reference.frames) << what;
+    EXPECT_EQ(game.frames(), 60u) << what;
+    EXPECT_EQ(bench.port.shownAfter.size(), 6u) << what << ": a frame in ten is shown";
+    const std::string recorded = bytesOf(kept / "run.avi");
+    EXPECT_FALSE(recorded.empty()) << what;
+    EXPECT_TRUE(recorded == bytesOf(plain / "run.avi")) << what << ": the recording differs";
+    EXPECT_FALSE(reference.sound.empty()) << what;
+    EXPECT_TRUE(game.sound() == reference.sound) << what << ": the sound kept differs";
+    EXPECT_TRUE(handedOn == reference.sound) << what << ": the sound handed on differs";
+    EXPECT_EQ(bytesOf(kept / "run.snaginput"), disasm::writeInputScript(reference.recorder.script())) << what;
+    EXPECT_TRUE(bench.machine.state().asBytes() == other.machine.state().asBytes()) << what << ": the machines differ";
+
+    // The table: its head, then a row a frame, each beginning with the frame's number.
+    const std::vector<std::string> rows = linesOf(bytesOf(kept / "run.csv"));
+    ASSERT_EQ(rows.size(), 61u) << what;
+    EXPECT_EQ(rows[0], "frame,wall_ns,emulated_ns,master,dots,milli_fps,mean_milli_fps,gpu_ns") << what;
+    EXPECT_EQ(rows[1].rfind("1,", 0), 0u) << what << ": " << rows[1];
+    EXPECT_EQ(rows[60].rfind("60,", 0), 0u) << what << ": " << rows[60];
+    EXPECT_EQ(rows[60].substr(rows[60].size() - 2u), ",0") << what << ": no device, no device time";
+  }
+
+  // A run the devices drive writes what they held as its script.
+  Bench bench(examples::movingImage());
+  bench.port.onSample = [&bench] {
+    const std::size_t asked = bench.port.sampled.size();
+    bench.port.held.one = asked >= 4u && asked < 7u ? std::optional<Joypad>(holding(&Joypad::b))
+                                                    : std::optional<Joypad>(Joypad{});
+  };
+  GameLoop game(bench.machine, bench.port, bench.clock(), unthrottled(0u));
+  const std::filesystem::path live = root_ / "live";
+  std::filesystem::create_directories(live);
+  game.record(live, "run", live / "run.snaginput");
+  bench.machine.setFrameObserver(&game);
+  game.beginRun();
+  runTo(game, 10u);
+  bench.machine.setFrameObserver(nullptr);
+  game.finish();
+  std::string error;
+  const std::optional<disasm::InputScript> written = disasm::parseInputScript(bytesOf(live / "run.snaginput"), error);
+  ASSERT_TRUE(written.has_value()) << error;
+  // The fourth, fifth and sixth pads calls sample frames 2, 3 and 4: the first is
+  // frame zero's before the machine steps, and the second frame zero's again.
+  for (std::uint32_t frame = 0; frame < 10u; ++frame) {
+    const bool down = frame >= 2u && frame < 5u;
+    const std::optional<Joypad> pad = written->padAt(JoypadPort::One, frame);
+    ASSERT_TRUE(pad.has_value()) << frame;
+    EXPECT_EQ(pad->b, down) << frame;
+    EXPECT_FALSE(written->padAt(JoypadPort::Two, frame).has_value()) << frame;
+  }
+}
+
+TEST_F(PlayerGameLoop, ADevicesFrameIsShapedEveryFrameAndShownAndRecordedFromItsTexture) {
+  Bench bench(examples::movingImage());
+  FakeDevice device;
+  constexpr std::uint64_t kFrameCost = 1'000'000u;
+  bench.port.onSample = [&bench] { bench.now += kFrameCost; };
+  GameSetup setup = unthrottled(5u * kFrameCost / 2u);
+  setup.device = &device;
+  GameLoop game(bench.machine, bench.port, bench.clock(), setup);
+  game.record(root_, "run", root_ / "run.snaginput");
+  bench.machine.setPpuTimelineObserver(&game);
+  game.beginRun();
+  bench.trace.clear();
+  runTo(game, 5u);
+  bench.machine.setPpuTimelineObserver(nullptr);
+  game.finish();
+
+  // The window is told the shape every frame; the texture is shown where the
+  // interval allows, and never through `show`.
+  EXPECT_EQ(bench.trace, (std::vector<std::string>{
+                             "shape 256x224", "showDevice 256x224", "pads 0",
+                             "shape 256x224", "pads 1",
+                             "shape 256x224", "pads 2",
+                             "shape 256x224", "showDevice 256x224", "pads 3",
+                             "shape 256x224", "pads 4",
+                         }));
+  // Every frame is read back for the recording, shown or not, and the table
+  // carries the device's time.
+  EXPECT_EQ(device.reads, 5u);
+  EXPECT_EQ(device.redraws, 0u);
+  EXPECT_FALSE(bytesOf(root_ / "run.avi").empty());
+  const std::vector<std::string> rows = linesOf(bytesOf(root_ / "run.csv"));
+  ASSERT_EQ(rows.size(), 6u);
+  for (std::size_t row = 1; row < rows.size(); ++row) {
+    ASSERT_GE(rows[row].size(), 4u);
+    EXPECT_EQ(rows[row].substr(rows[row].size() - 4u), ",777") << rows[row];
+  }
+
+  // A run that keeps nothing reads nothing back.
+  Bench quiet(examples::movingImage());
+  FakeDevice unread;
+  GameSetup plain = unthrottled(0u);
+  plain.device = &unread;
+  GameLoop watched(quiet.machine, quiet.port, quiet.clock(), plain);
+  quiet.machine.setPpuTimelineObserver(&watched);
+  watched.beginRun();
+  runTo(watched, 3u);
+  quiet.machine.setPpuTimelineObserver(nullptr);
+  EXPECT_EQ(unread.reads, 0u);
+  EXPECT_EQ(quiet.port.shownAfter.size(), 3u);
+}
+
+TEST_F(PlayerGameLoop, ADisassemblysStopIsPlayedOutAndThePanelsActionsReachIt) {
+  Bench bench(examples::movingImage());
+  const disasm::InputScript script = disasm::exampleScript();
+  std::vector<std::string> said;
+  std::mutex saying;
+  const auto keep = [&said, &saying](const std::string& line) {
+    std::lock_guard lock(saying);
+    said.push_back(line);
+  };
+  LiveOptions options;
+  options.threads = 2;
+  options.treeIntervalNanos = ~std::uint64_t{0} / 2u;
+  {
+    LiveDisassembly live(bench.machine, bench.rom, root_ / "tree", options,
+                         LiveHooks{.say = keep, .always = keep, .run = {}, .step = {}});
+    GameSetup setup = unthrottled(0u);
+    setup.script = &script;
+    setup.live = &live;
+    // The stop's wait is counted, and a millisecond of it is spent, since the
+    // disassembly's own threads are at work.
+    GameClock clock = bench.clock();
+    clock.sleep = [&bench](std::uint64_t nanos) {
+      bench.now += nanos;
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    };
+    GameLoop game(bench.machine, bench.port, clock, setup);
+    bench.machine.setFrameObserver(&game);
+    live.start();
+    game.beginRun();
+    // The session's opening, where there is one, is a stop played out like any other.
+    runTo(game, 4u);
+    const std::size_t opening = bench.port.statuses.size();
+    const std::size_t openingEnds = bench.port.resumedNanos.size();
+
+    // The chord stops it by hand; the panel changes the pause settings on the
+    // second pass and the ceilings on the third; the host's toggle resumes it on
+    // the fifth.
+    const PauseSettings wanted{.resumePercent = 30u, .hold = true};
+    bench.port.pauseAsked = true;
+    bench.port.onStopped = [&bench, opening, wanted](unsigned pass) {
+      if (pass == opening + 2u) {
+        bench.port.panel = PanelActions{.toggle = false, .pause = wanted, .limits = std::nullopt};
+      } else if (pass == opening + 3u) {
+        bench.port.panel = PanelActions{
+            .toggle = false,
+            .pause = std::nullopt,
+            .limits = PanelLimits{.memoryBytes = 700'000'000u, .diskBytes = 9'000'000'000u, .snapshotBytes = 8'000'000'000u}};
+      } else if (pass == opening + 5u) {
+        bench.port.toggleAsked = true;
+      }
+    };
+    const std::uint64_t began = bench.now;
+    ASSERT_TRUE(game.step());
+    const std::uint64_t master = bench.machine.state().master;
+    ASSERT_EQ(bench.port.statuses.size(), opening + 5u);
+    EXPECT_EQ(bench.port.statuses[opening].rfind("paused, ", 0), 0u) << bench.port.statuses[opening];
+    for (std::size_t pass = opening; pass < bench.port.stoppedMaster.size(); ++pass) {
+      EXPECT_EQ(bench.port.stoppedMaster[pass], master) << pass;
+    }
+    EXPECT_EQ(live.pauseSettings(), wanted);
+    const LiveStatus status = live.status();
+    EXPECT_EQ(status.buffer.memoryBytes, 700'000'000u);
+    EXPECT_EQ(status.buffer.diskBytes, 9'000'000'000u);
+    EXPECT_EQ(status.buffer.snapshotBytes, 8'000'000'000u);
+    EXPECT_EQ(status.stopped, Stopped::No);
+    ASSERT_EQ(bench.port.resumedNanos.size(), openingEnds + 1u);
+    EXPECT_EQ(bench.port.resumedNanos.back(), 5u * kStopPass);
+    EXPECT_EQ(bench.now, began + 5u * kStopPass);
+    EXPECT_EQ(bench.port.attentions, 0u) << "a stop by hand draws no eye";
+    EXPECT_FALSE(bench.port.toggleAsked);
+
+    // The panel's resume button is the toggle: it stops a running game by hand.
+    game.apply(PanelActions{.toggle = true, .pause = std::nullopt, .limits = std::nullopt});
+    bench.port.onStopped = [&bench](unsigned) { bench.port.panel = PanelActions{.toggle = true, .pause = std::nullopt, .limits = std::nullopt}; };
+    const std::size_t passes = bench.port.statuses.size();
+    ASSERT_TRUE(game.step());
+    EXPECT_EQ(bench.port.statuses.size(), passes + 1u) << "stopped by the button, resumed by it on the first pass";
+    EXPECT_EQ(live.status().stopped, Stopped::No);
+
+    // The game plays on, its pads the script's.
+    bench.port.onStopped = {};
+    runTo(game, 8u);
+    EXPECT_EQ(bench.machine.joypad(JoypadPort::One), script.padAt(JoypadPort::One, 7u));
+    bench.machine.setFrameObserver(nullptr);
+    live.beginClose();
+    while (!live.closed()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    std::string error;
+    EXPECT_TRUE(live.closingTree(error).has_value()) << error;
+  }
+}
+
+}  // namespace snaggletooth::player

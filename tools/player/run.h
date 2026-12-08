@@ -59,6 +59,7 @@ namespace snaggletooth::player {
 class Devices;
 class Sound;
 class Player;
+class GameLoop;
 
 // What a host adds to a session; every member is optional, and a session with
 // none runs as snes_player runs.
@@ -237,18 +238,11 @@ class GameSession {
   std::optional<CartridgeSave> save_;
   std::optional<LiveDisassembly> live_;
   std::string stem_;  // the image's file name without its extension: the window's title and the recording's name
-  std::unique_ptr<Player> player_;
+  std::unique_ptr<Player> player_;   // the window's side: the picture, the events, the pads, the title, the panel
+  std::unique_ptr<GameLoop> loop_;   // the game's side, over `player_` as its port (`game_loop.h`)
   std::unique_ptr<Sound> speakers_;
 
-  std::uint64_t chunk_ = 0;  // the master cycles run between drains of the sound
-  std::uint64_t bound_ = 0;  // the master cycles `--seconds` allows; 0 is no bound
-  bool recording_ = false;   // `--out` was given, so the sound is kept for its file
-  std::vector<StereoFrame> sound_;
-  std::uint64_t beforeResets_ = 0;  // the master cycles run before the last reset
   bool closeRequested_ = false;     // a request to close from outside the window was taken
-  bool pauseRefused_ = false;       // a run that disassembles nothing has said what the pause chord does
-  bool pausedByHand_ = false;       // a game that disassembles nothing is stopped by `pause`
-  bool toggleAsked_ = false;        // `pause` or `resume` asked the disassembly to stop or resume
   bool closing_ = false;            // `close` has begun
   Speed speed_;                     // the speed asked for
   int soundRate_ = 0;               // the rate the sound arrives at, which the device was opened at
