@@ -217,6 +217,14 @@ void runTo(GameLoop& game, std::uint64_t frames) {
   return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
 }
 
+// A file's text as a program reads text: where the platform ends a written line
+// with a carriage return and a line feed, each such pair reads as a line feed.
+// The run's table is written as text.
+[[nodiscard]] std::string textOf(const std::filesystem::path& path) {
+  std::ifstream in(path);
+  return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+}
+
 [[nodiscard]] std::vector<std::string> linesOf(const std::string& text) {
   std::vector<std::string> lines;
   std::istringstream in(text);
@@ -705,7 +713,7 @@ TEST_F(PlayerGameLoop, TheRecordingKeepsEveryFrameAndTheSoundEveryChunk) {
     EXPECT_TRUE(bench.machine.state().asBytes() == other.machine.state().asBytes()) << what << ": the machines differ";
 
     // The table: its head, then a row a frame, each beginning with the frame's number.
-    const std::vector<std::string> rows = linesOf(bytesOf(kept / "run.csv"));
+    const std::vector<std::string> rows = linesOf(textOf(kept / "run.csv"));
     ASSERT_EQ(rows.size(), 61u) << what;
     EXPECT_EQ(rows[0], "frame,wall_ns,emulated_ns,master,dots,milli_fps,mean_milli_fps,gpu_ns") << what;
     EXPECT_EQ(rows[1].rfind("1,", 0), 0u) << what << ": " << rows[1];
@@ -773,7 +781,7 @@ TEST_F(PlayerGameLoop, ADevicesFrameIsShapedEveryFrameAndShownAndRecordedFromIts
   EXPECT_EQ(device.reads, 5u);
   EXPECT_EQ(device.redraws, 0u);
   EXPECT_FALSE(bytesOf(root_ / "run.avi").empty());
-  const std::vector<std::string> rows = linesOf(bytesOf(root_ / "run.csv"));
+  const std::vector<std::string> rows = linesOf(textOf(root_ / "run.csv"));
   ASSERT_EQ(rows.size(), 6u);
   for (std::size_t row = 1; row < rows.size(); ++row) {
     ASSERT_GE(rows[row].size(), 4u);
