@@ -30,6 +30,11 @@
 // machine's frame report, in that order within a frame, and `pads` once more
 // from `GameLoop::beginRun`; the others arrive from `GameLoop::step`, between
 // two runs of the machine.
+//
+// A window on the thread the game is stepped on does each call's work as it
+// arrives. A window on another thread is reached through `PostedPort`
+// (`emulation_thread.h`), which keeps what the game posts until the window
+// takes it and hands the game what the window last answered.
 
 #include <cstdint>
 #include <optional>
@@ -83,8 +88,8 @@ class FramePort {
   // Under --gpu-ppu: the top-left `width` by `rows` texels of the device's
   // texture to present, in place of `show`.
   virtual void showDevice(unsigned width, unsigned rows) = 0;
-  // A speed asked for (`GameLoop::setSpeed`), taken at this frame's end: the
-  // window sets its present for it and answers what the run paces by from here.
+  // A speed asked for (`takeSpeedAsked`), taken at this frame's end: the window
+  // sets its present for it and answers what the run paces by from here.
   [[nodiscard]] virtual SpeedPlan takeSpeed(const Speed& speed) = 0;
   // The sample point of frame `frame`, after the frame's wait: every event
   // waiting is taken, and with `live` the answer is what each port holds now. A
@@ -110,6 +115,9 @@ class FramePort {
   virtual void setHandPaused(bool paused) = 0;
   // Whether the reset button was pressed since this last said so.
   [[nodiscard]] virtual bool takeReset() = 0;
+  // The speed the host asked for since this last said so, or nothing: the run
+  // takes it at the next frame's end (`takeSpeed`).
+  [[nodiscard]] virtual std::optional<Speed> takeSpeedAsked() = 0;
   // What the person did in the panel at the last `stopped`, once; nothing where
   // no panel was drawn.
   [[nodiscard]] virtual std::optional<PanelActions> takePanel() = 0;

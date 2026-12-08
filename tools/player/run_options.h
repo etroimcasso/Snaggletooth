@@ -22,7 +22,8 @@
 // whatever follows them is not read.
 //
 // A scale of 0 reads as 1. `--gpu-verify` turns `--gpu-ppu` on, and `--disasm`
-// turns `--apu-thread` and `--ppu-thread` on.
+// turns `--apu-thread` and `--ppu-thread` on. `--emulation-thread` is on only
+// where it is given.
 
 #include <cstdint>
 #include <span>
@@ -49,6 +50,7 @@ struct RunOptions {
   bool unthrottled = false;
   bool apuThread = false;
   bool ppuThread = false;
+  bool emulationThread = false;  // --emulation-thread: the machine on a thread of its own
   bool ppuVerify = false;
   bool gpuPpu = false;
   bool gpuVerify = false;
@@ -77,6 +79,7 @@ enum class Given : std::uint8_t {
   Interlace,           // --interlace
   ApuThread,           // --apu-thread
   PpuThread,           // --ppu-thread
+  EmulationThread,     // --emulation-thread
   PpuVerify,           // --ppu-verify
   GpuPpu,              // --gpu-ppu
   GpuVerify,           // --gpu-verify

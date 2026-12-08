@@ -250,6 +250,26 @@ TEST(SnagglesSettings, ADisassemblysTreeIsItsFolderWithBothThreads) {
   EXPECT_EQ(o.liveOptions.bufferDirectory, "");
 }
 
+TEST(SnagglesSettings, EveryGameRunsOnItsOwnThread) {
+  // Whatever the settings say, with a disassembly and without.
+  EXPECT_TRUE(runOptionsFor(Settings{}, "game.sfc", std::nullopt).emulationThread);
+  EXPECT_TRUE(runOptionsFor(everyChanged(), "game.sfc", std::nullopt).emulationThread);
+  EXPECT_TRUE(runOptionsFor(Settings{}, "/work/One Disasm/one.sfc", "/work/One Disasm").emulationThread);
+
+  // The launch's first game too, whether or not the command line gave the option.
+  EXPECT_TRUE(applyCommandLine(Settings{}, commandLine({"game.sfc"})).emulationThread);
+  EXPECT_TRUE(applyCommandLine(Settings{}, commandLine({"game.sfc", "--disasm", "/tree"})).emulationThread);
+  const player::CommandLine given = commandLine({"game.sfc", "--emulation-thread", "--scale", "2"});
+  EXPECT_TRUE(given.options.emulationThread);
+  EXPECT_TRUE(applyCommandLine(Settings{}, given).emulationThread);
+
+  // The option is no setting: the launch gave the window's size alone, and the
+  // file has no line for it.
+  const Launch launch = launchOf(given);
+  EXPECT_EQ(launch.given, std::vector<Setting>{Setting::WindowSize});
+  EXPECT_EQ(writeSettings(overlay(everyChanged(), launch)).find("emulation"), std::string::npos);
+}
+
 TEST(SnagglesSettings, TheCommandLineOverridesAndIsNotWritten) {
   const Settings saved = everyChanged();
   const player::CommandLine line =

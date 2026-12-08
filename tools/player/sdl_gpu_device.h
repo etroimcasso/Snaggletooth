@@ -12,13 +12,26 @@
 // comparison with the machine's own frame. setOverlay() gives present() a drawing
 // to make over the picture, the player's panel. It is also the run's
 // DevicePicture (`device_picture.h`): lastRows(), readBack(), redraw() and
-// lastDrawNanos(). Every call the machine makes arrives on the thread the
-// machine is stepped on; present(), readBack() and setOverlay() are the player's
-// own calls, made from the same thread.
+// lastDrawNanos().
+//
+// Two threads may share a device: the one the machine is stepped on, and the
+// one that made the window. The machine's calls (formats(), makePipeline(),
+// frameBytes(), draw()) arrive on the thread that builds it and then on the
+// thread that steps it; the DevicePicture calls, waitForDrawn() and lastFrame()
+// are made on the thread that steps it. open(), claim(), setWaitForRefresh(),
+// releaseWindow(), present(), setOverlay(), device() and swapchainFormat() are
+// made on the thread that made the window. The names and the counts are read
+// while no frame is being drawn. Where the machine is stepped on the window's
+// thread, every call is that thread's.
+// A lock makes draw(), redraw(), readBack() and waitForDrawn() each whole
+// against a present. present() waits for the swapchain's texture before it
+// takes the lock, so a draw never waits for the display, and holds it from
+// reading the picture's shape through its submit, so it blits a whole frame.
 
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <mutex>
 #include <span>
 #include <string>
 #include <vector>
@@ -75,7 +88,10 @@ class SdlGpuDevice final : public gpu::Device, public DevicePicture {
   // and answered true. `top` leaves that many of the swapchain's rows at the top
   // cleared to black for the overlay, and the picture is blitted under them. A
   // `width` or `rows` of 0 presents no picture: the window cleared to black, the
-  // overlay over it.
+  // overlay over it. Once a frame has been drawn, any other `width` and `rows`
+  // name the picture and the part blitted is the last frame drawn's own shape,
+  // which is theirs unless a frame of another shape was drawn since the caller
+  // read it.
   [[nodiscard]] bool present(unsigned width, unsigned rows, unsigned top = 0u);
   // A drawing over the picture at each present: `prepare` is called with the
   // present's command buffer after the blit, outside any pass, and `draw` inside
@@ -151,6 +167,7 @@ class SdlGpuDevice final : public gpu::Device, public DevicePicture {
   // `command` submitted and waited for on a fence: the nanoseconds from `began`.
   std::uint64_t submitAndWait(SDL_GPUCommandBuffer* command, std::uint64_t began);
 
+  std::mutex mutex_;  // over what a frame and a present share: the texture, the shape, the overlay, the swapchain's mode
   SDL_GPUDevice* device_ = nullptr;
   SDL_GPUComputePipeline* pipelines_[3] = {nullptr, nullptr, nullptr};  // one a pass, in Pass's order
   SDL_GPUBuffer* scratch_ = nullptr;

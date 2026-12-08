@@ -32,6 +32,22 @@
 // so. The window is resized to each frame's shape times the scale.
 //
 // Every call is made on the thread that made the window.
+//
+// With `RunOptions::emulationThread` (`--emulation-thread`) the machine, its
+// sound and its recording run on a thread of the session's own from the end of
+// `open` until `close` has joined it, so the game plays on while the system holds
+// the window's thread: a menu held open, a window dragged, an alert up. The
+// session's calls stay the window's thread's. `step` is then one pass of the
+// window, which a host makes in the same loop:
+//
+//   while (session.step()) {
+//   }
+//
+// and a host whose own code runs on the window's thread from inside a loop of the
+// system's — a timer in a menu's tracking loop, an event watcher called during a
+// move or a resize — calls `whileHeld` there, which shows the game's newest
+// picture and answers its pads. The recording, the sound's file, the script and a
+// disassembly's tree are the same bytes with the thread and without it.
 
 #include <cstdint>
 #include <filesystem>
@@ -60,12 +76,17 @@ class Devices;
 class Sound;
 class Player;
 class GameLoop;
+class PostedPort;
+class EmulationThread;
+struct PostedPicture;
+class FramePort;
 
 // What a host adds to a session; every member is optional, and a session with
 // none runs as snes_player runs.
 struct SessionHooks {
   // Handed every event the session polls, first; true when the host took the
-  // event, which the session then leaves alone.
+  // event, which the session then leaves alone. The event the game's own thread
+  // wakes the session with is the session's and is handed to nobody.
   std::function<bool(const SDL_Event&)> event;
   // Called once each pass of `step`, and once each pass while the game is
   // stopped or closing, for a window of the host's own.
@@ -158,7 +179,23 @@ class GameSession {
   // taken. False, with nothing run, once the window was closed, a request to
   // close arrived, `requestStop` was called or `--seconds` of game time were
   // spent.
+  //
+  // With the machine on its own thread, one pass of the window instead: a wait
+  // of up to 20 ms for an event, which the game's thread ends when it has
+  // something for the window; every event taken; the pads answered where the
+  // game asked; the game's newest picture presented where one is new; the rate
+  // in the title; a stop's panel and title drawn while one is played out; and
+  // what the person and the host asked for handed to the game. False once the
+  // game's thread has ended, for the reasons above.
   [[nodiscard]] bool step();
+  // For a host to call on the window's thread from inside a loop of the system's
+  // that holds it. No event is polled. The gamepads are read from their devices
+  // (`SDL_UpdateGamepads`), the pads are answered as they stand, and the game's
+  // newest picture is presented where one is new. The keyboard is read as SDL
+  // last heard it, so a host resets it (`SDL_ResetKeyboard`) as such a loop
+  // begins where SDL does not: a key held then drives the game again once it is
+  // pressed again. Nothing where the machine has no thread of its own.
+  void whileHeld();
   // The save's last write, the sound's file, the disassembly's close and the
   // run's closing lines; the renderer, the panel and the sound device are
   // given back. Answers the run's exit code: 0, or 1 where the disassembly's
@@ -179,7 +216,9 @@ class GameSession {
   // ---- a host's controls, each made between `open` and the end of `close` ----
   //
   // A call from inside the `event` hook is taken between two runs of the machine,
-  // as a chord is.
+  // as a chord is. With the machine on its own thread each is handed to that
+  // thread and taken there between two runs, and `paused`, `status`, `rate` and
+  // `disassembly` answer what that thread last made known.
 
   // Stops a running game, as the pause chord does under `--disasm`; a game that
   // disassembles nothing stops between two runs of the machine, the last picture
@@ -196,7 +235,8 @@ class GameSession {
   void reset();
   // The run's speed from the next frame on: its deadlines count from that
   // frame and that moment (`Speed`). 100 percent paces the run as it opened,
-  // held to the panel where the panel allows it.
+  // held to the panel where the panel allows it. With the machine on its own
+  // thread the present's wait for the display is set as this is called.
   void setSpeed(Speed speed);
   [[nodiscard]] Speed speed() const noexcept { return speed_; }
   // The sound stopped at once, its device closed, or opened again.
@@ -218,6 +258,12 @@ class GameSession {
   // run's `--quiet`, a failure's whatever it says.
   void say(const std::string& line) const;
   [[nodiscard]] bool closeAsked();
+  // With the machine on its own thread: the shape, the newest picture and the
+  // device's newest frame the game posted, each taken, shown in the window and
+  // reported presented.
+  void showPosted();
+  // The port the game's side was made over: the window, or the port that posts.
+  [[nodiscard]] FramePort& port() const;
 
   RunOptions options_;
   SessionHooks hooks_;
@@ -239,14 +285,18 @@ class GameSession {
   std::optional<LiveDisassembly> live_;
   std::string stem_;  // the image's file name without its extension: the window's title and the recording's name
   std::unique_ptr<Player> player_;   // the window's side: the picture, the events, the pads, the title, the panel
-  std::unique_ptr<GameLoop> loop_;   // the game's side, over `player_` as its port (`game_loop.h`)
+  std::unique_ptr<PostedPort> posted_;      // with the machine on its own thread, the port between the two sides
+  std::unique_ptr<PostedPicture> picture_;  // and the picture last taken from it
+  std::unique_ptr<GameLoop> loop_;   // the game's side, over `player_` or `posted_` as its port (`game_loop.h`)
   std::unique_ptr<Sound> speakers_;
+  // The thread the game's side is stepped on, from the end of `open` until `close`
+  // has joined it. Declared after everything it reaches, so it has ended before
+  // any of that is destroyed.
+  std::unique_ptr<EmulationThread> thread_;
 
   bool closeRequested_ = false;     // a request to close from outside the window was taken
   bool closing_ = false;            // `close` has begun
   Speed speed_;                     // the speed asked for
-  int soundRate_ = 0;               // the rate the sound arrives at, which the device was opened at
-  float soundRatio_ = 1.0f;         // and the rate it is played at over that
 };
 
 }  // namespace snaggletooth::player

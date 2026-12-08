@@ -66,6 +66,8 @@ const std::string kUsage =
     "  --apu-thread                run the sound chip on its own thread; only where\n"
     "                              --ppu-thread alone cannot hold full speed\n"
     "  --ppu-thread                draw the picture on its own thread\n"
+    "  --emulation-thread          run the machine on its own thread, so the game plays on\n"
+    "                              while the system holds the window's\n"
     "  --ppu-verify                draw every line and check it against the frame before;\n"
     "                              for proving a run, not for playing one\n"
     "  --gpu-ppu                   draw the picture on the GPU with the core's own shader\n"
@@ -185,6 +187,46 @@ TEST(PlayerOptions, OneOptionTurnsOthersOnWithoutNamingThem) {
   EXPECT_EQ(disasm.given, std::vector<Given>{Given::Disasm});
 
   EXPECT_EQ(run({"game.sfc", "--scale", "0"}).options.scale, 1u) << "a scale of 0 reads as 1";
+}
+
+TEST(PlayerOptions, TheEmulationThreadIsOffUnlessGiven) {
+  // Nothing else turns it on: not an image alone, not the machine's two threads,
+  // not the GPU, not a disassembly, which turns those two threads on.
+  EXPECT_FALSE(run({"game.sfc"}).options.emulationThread);
+  EXPECT_FALSE(run({"game.sfc", "--apu-thread", "--ppu-thread", "--gpu-ppu", "--unthrottled"}).options.emulationThread);
+  const CommandLine disasm = run({"game.sfc", "--disasm", "tree"});
+  EXPECT_FALSE(disasm.options.emulationThread);
+  EXPECT_TRUE(disasm.options.ppuThread);
+
+  // Given, it is on and named, and it changes no other option.
+  const CommandLine given = run({"game.sfc", "--emulation-thread"});
+  EXPECT_TRUE(given.options.emulationThread);
+  EXPECT_EQ(given.given, std::vector<Given>{Given::EmulationThread});
+  EXPECT_FALSE(given.options.apuThread);
+  EXPECT_FALSE(given.options.ppuThread);
+  EXPECT_FALSE(given.options.gpuPpu);
+  EXPECT_FALSE(given.options.unthrottled);
+  EXPECT_EQ(given.options.vsync, Vsync::Auto);
+
+  // It is given beside any other option, twice as once.
+  const CommandLine beside = run({"--emulation-thread", "game.sfc", "--disasm", "tree", "--gpu-ppu", "--seconds", "5",
+                                  "--emulation-thread", "--input", "run.snaginput", "--out", "rec", "--unthrottled"});
+  EXPECT_TRUE(beside.options.emulationThread);
+  EXPECT_TRUE(beside.options.gpuPpu);
+  EXPECT_TRUE(beside.options.unthrottled);
+  EXPECT_EQ(beside.options.disasmDir, "tree");
+  EXPECT_EQ(beside.given, (std::vector<Given>{Given::EmulationThread, Given::Disasm, Given::GpuPpu, Given::Seconds,
+                                              Given::Input, Given::Out, Given::Unthrottled}));
+
+  // The option list says what it is for, after the picture's thread.
+  const Refusal misspelled = refused({"game.sfc", "--emulation-threads"});
+  EXPECT_EQ(misspelled.code, 2);
+  EXPECT_NE(misspelled.text.find("  --ppu-thread                draw the picture on its own thread\n"
+                              "  --emulation-thread          run the machine on its own thread, so the game plays on\n"
+                              "                              while the system holds the window's\n"
+                              "  --ppu-verify "),
+            std::string::npos);
+  EXPECT_NE(misspelled.text.find("snes_player: `--emulation-threads` is not an option\n"), std::string::npos);
 }
 
 TEST(PlayerOptions, TheTwoPrintingOptionsAnswerAsSoonAsTheyAreRead) {

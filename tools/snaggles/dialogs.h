@@ -79,7 +79,11 @@ void pushReopen();
 [[nodiscard]] bool isReopen(const SDL_Event& event);
 
 // The system's alert, an error with an OK button, over `parent` where it is not
-// null; it waits for the person.
+// null; it waits for the person. A running game plays on under it and under
+// `confirm`'s (`held.h`). On Linux both are windows of Snaggles's own, drawn
+// with Dear ImGui (`alert_drawn.h`), and the system's alert is shown only where
+// that window cannot be made; under the system's one there the game runs and
+// its picture stands still.
 void alert(const std::string& title, const std::string& text, SDL_Window* parent);
 
 // The system's alert asking the person to go on, with Cancel, which Escape

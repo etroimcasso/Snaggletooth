@@ -61,6 +61,7 @@ struct Port final : FramePort {
   bool toggleAsked = false;
   bool resetAsked = false;
   bool handPause = false;
+  std::optional<Speed> speedAsked;       // the answer to the next takeSpeedAsked
   std::optional<PanelActions> panel;     // the answer to the next takePanel
   std::function<void()> onShow;
   std::function<void()> onSample;        // every pads call
@@ -87,6 +88,7 @@ struct Port final : FramePort {
   unsigned idles = 0;
   std::uint64_t pauseTakenMaster = 0;    // the machine's cycles at the last takePause that answered true
   std::uint64_t resetTakenMaster = 0;    // and at the last takeReset that did
+  std::uint64_t speedTakenMaster = 0;    // and at the last takeSpeedAsked that answered a speed
 
   void show(const Shown& picture) override {
     trace.push_back("show");
@@ -132,6 +134,10 @@ struct Port final : FramePort {
   [[nodiscard]] bool takeReset() override {
     if (resetAsked) resetTakenMaster = machine.state().master;
     return std::exchange(resetAsked, false);
+  }
+  [[nodiscard]] std::optional<Speed> takeSpeedAsked() override {
+    if (speedAsked) speedTakenMaster = machine.state().master;
+    return std::exchange(speedAsked, std::nullopt);
   }
   [[nodiscard]] std::optional<PanelActions> takePanel() override { return std::exchange(panel, std::nullopt); }
   void idle() override { ++idles; }
@@ -598,18 +604,24 @@ TEST_F(PlayerGameLoop, ASpeedIsTakenAtAFramesEndAndCountedFromThere) {
   runTo(game, 2u);
   EXPECT_EQ(game.pacing().rate.numerator, consoleRate().numerator);
 
-  // Asked between two frames, the speed is taken at the next one's end: after its
-  // picture, before its pads, and the frame it is taken in waits for nothing.
+  // Asked of the port between two frames, the speed is taken at the next one's
+  // end: after its picture, before its pads, and the frame it is taken in waits
+  // for nothing.
   bench.port.plan = SpeedPlan{.pacing = Pacing{.rate = half, .locked = false},
                               .paced = half,
                               .showEvery = 0u,
                               .unthrottled = false,
                               .scaled = true};
-  game.setSpeed(Speed{.percent = 50u, .unlimited = false});
+  bench.port.speedAsked = Speed{.percent = 50u, .unlimited = false};
   bench.trace.clear();
   const std::uint64_t standing = bench.now;
+  const std::uint64_t asked = bench.machine.state().master;
   EXPECT_TRUE(bench.port.speeds.empty());
   runTo(game, 3u);
+  // The port is asked before the step's run, so a speed asked between two steps
+  // is the run's from the first cycle after it.
+  EXPECT_EQ(bench.port.speedTakenMaster, asked);
+  EXPECT_FALSE(bench.port.speedAsked.has_value());
   EXPECT_EQ(bench.trace, (std::vector<std::string>{"show", "takeSpeed 50", "pads 2"}));
   EXPECT_EQ(bench.now, standing);
   ASSERT_EQ(told.size(), 1u);
@@ -635,7 +647,7 @@ TEST_F(PlayerGameLoop, ASpeedIsTakenAtAFramesEndAndCountedFromThere) {
                               .showEvery = 0u,
                               .unthrottled = true,
                               .scaled = false};
-  game.setSpeed(Speed{.percent = 100u, .unlimited = true});
+  bench.port.speedAsked = Speed{.percent = 100u, .unlimited = true};
   runTo(game, 6u);
   bench.trace.clear();
   runTo(game, 8u);

@@ -82,6 +82,7 @@ void GameLoop::beginRun() { presentPads(0u); }
 
 bool GameLoop::step() {
   if (port_.closing() || (bound_ != 0u && beforeResets_ + machine_.state().master >= bound_)) return false;
+  if (const std::optional<Speed> asked = port_.takeSpeedAsked()) pendingSpeed_ = *asked;
   machine_.run(chunk_);
   const std::vector<StereoFrame> produced = machine_.takeFrames();
   if (sound_) sound_(produced);

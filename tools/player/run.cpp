@@ -10,6 +10,7 @@
 #include <iostream>
 #include <iterator>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -30,10 +31,14 @@
 #include <sys/resource.h>
 #include <unistd.h>
 #endif
+#if defined(__APPLE__)
+#include <pthread/qos.h>
+#endif
 
 #include "SDL3/SDL.h"
 #include "player/default_snagpad.h"
 #include "player/display.h"
+#include "player/emulation_thread.h"
 #include "player/frame_port.h"
 #include "player/game_loop.h"
 #include "player/interlace.h"
@@ -410,28 +415,79 @@ class Devices {
 
 // The default playback device, taking the DSP's frames as they are made. A tool
 // that could not open one still runs — the machine is the point and the picture is
-// still there — so every method is safe on a sink that never opened.
+// still there — so every method is safe on a sink that never opened. `put` and
+// `retune` are called on the thread the machine is stepped on and the rest on the
+// window's, which are two threads where the machine has its own; each call is made
+// whole under one lock.
 class Sound {
  public:
+  // `rate` is the rate the run delivers samples at as it opens — the DSP's own where
+  // the run is held to the console, a shade under it where the run is held to a
+  // slower panel.
+  explicit Sound(int rate) : rate_(rate) {}
+
   ~Sound() {
     if (stream_ != nullptr) SDL_DestroyAudioStream(stream_);
   }
 
   Sound(const Sound&) = delete;
   Sound& operator=(const Sound&) = delete;
-  Sound() = default;
 
-  // Opens the device and starts it, telling it the rate the run delivers samples at
-  // — the DSP's own where the run is held to the console, a shade under it where the
-  // run is held to a slower panel. Says why it could not rather than failing the run.
-  void open(int rate) {
+  // Opens the device and starts it, telling it the rate the run delivers samples at.
+  // Says why it could not rather than failing the run.
+  void open() {
+    const std::lock_guard lock(mutex_);
+    start();
+  }
+
+  // Opens the device again at the rate and the speed `retune` last gave.
+  void reopen() {
+    const std::lock_guard lock(mutex_);
+    start();
+    tune();
+  }
+
+  // The frames the machine has just made, handed to the device — unless the sound
+  // already queued has run far enough ahead of the speakers that keeping this chunk
+  // would only add to the delay.
+  void put(const std::vector<snaggletooth::StereoFrame>& frames) {
+    const std::lock_guard lock(mutex_);
+    if (stream_ == nullptr || frames.empty()) return;
+    if (SDL_GetAudioStreamQueued(stream_) > bound_) return;
+    SDL_PutAudioStreamData(stream_, frames.data(),
+                           static_cast<int>(frames.size() * sizeof(snaggletooth::StereoFrame)));
+  }
+
+  // The stream told it arrives at `rate` and played `ratio` times as fast, its
+  // pitch with it; the queue's bound stays a quarter of a second of what plays. A
+  // device that is closed takes both when it is next opened (`reopen`).
+  void retune(int rate, float ratio) {
+    const std::lock_guard lock(mutex_);
+    rate_ = rate;
+    ratio_ = ratio;
+    tune();
+  }
+
+  // The device closed; `put` then keeps nothing.
+  void close() {
+    const std::lock_guard lock(mutex_);
+    if (stream_ != nullptr) SDL_DestroyAudioStream(stream_);
+    stream_ = nullptr;
+  }
+  [[nodiscard]] bool opened() const {
+    const std::lock_guard lock(mutex_);
+    return stream_ != nullptr;
+  }
+
+ private:
+  void start() {
     // How far the sound may run ahead of the speakers before a chunk is left out: a
     // quarter of a second, which is latency a person notices. The machine is paced to a
     // frame interval and the device consumes at its own crystal, so the two drift apart
     // slowly; dropping a chunk costs a tenth of a frame of sound and puts the queue back
     // where it belongs.
-    bound_ = rate * kBytesPerSample / 4;
-    const SDL_AudioSpec spec{.format = SDL_AUDIO_S16, .channels = kChannels, .freq = rate};
+    bound_ = rate_ * kBytesPerSample / 4;
+    const SDL_AudioSpec spec{.format = SDL_AUDIO_S16, .channels = kChannels, .freq = rate_};
     stream_ = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, nullptr, nullptr);
     if (stream_ == nullptr) {
       std::cerr << "no sound: " << SDL_GetError() << "\n";
@@ -440,44 +496,30 @@ class Sound {
     SDL_ResumeAudioStreamDevice(stream_);
   }
 
-  // The frames the machine has just made, handed to the device — unless the sound
-  // already queued has run far enough ahead of the speakers that keeping this chunk
-  // would only add to the delay.
-  void put(const std::vector<snaggletooth::StereoFrame>& frames) {
-    if (stream_ == nullptr || frames.empty()) return;
-    if (SDL_GetAudioStreamQueued(stream_) > bound_) return;
-    SDL_PutAudioStreamData(stream_, frames.data(),
-                           static_cast<int>(frames.size() * sizeof(snaggletooth::StereoFrame)));
-  }
-
-  // The stream told it arrives at `rate` and played `ratio` times as fast, its
-  // pitch with it; the queue's bound stays a quarter of a second of what plays.
-  void retune(int rate, float ratio) {
-    bound_ = static_cast<int>(static_cast<float>(rate * kBytesPerSample / 4) * ratio);
+  void tune() {
+    bound_ = static_cast<int>(static_cast<float>(rate_ * kBytesPerSample / 4) * ratio_);
     if (stream_ == nullptr) return;
-    const SDL_AudioSpec spec{.format = SDL_AUDIO_S16, .channels = kChannels, .freq = rate};
+    const SDL_AudioSpec spec{.format = SDL_AUDIO_S16, .channels = kChannels, .freq = rate_};
     SDL_SetAudioStreamFormat(stream_, &spec, nullptr);
-    SDL_SetAudioStreamFrequencyRatio(stream_, ratio);
+    SDL_SetAudioStreamFrequencyRatio(stream_, ratio_);
   }
 
-  // The device closed; `put` then keeps nothing.
-  void close() {
-    if (stream_ != nullptr) SDL_DestroyAudioStream(stream_);
-    stream_ = nullptr;
-  }
-  [[nodiscard]] bool opened() const noexcept { return stream_ != nullptr; }
-
- private:
+  mutable std::mutex mutex_;
   SDL_AudioStream* stream_ = nullptr;
   int bound_ = 0;
+  int rate_;            // the rate the stream arrives at
+  float ratio_ = 1.0f;  // and the speed it is played at over that
 };
 
 // The window's side of a run: the picture presented, the events, the keyboard and
 // the pads, the title, the panel over a stopped game, and what the person asked
-// for since the game's side last looked. It is the port the game's side
-// (`game_loop.h`) is given, and each call does its work at once, on the thread
-// that calls it. Under --gpu-ppu the window is the GPU device's, and a frame is
-// presented from the device's texture.
+// for since the game's side last looked. Each call does its work at once, on the
+// thread that calls it, which is the thread that made the window. A game stepped
+// on that thread (`game_loop.h`) is given this as its port. A game on a thread of
+// its own is given a `PostedPort` (`emulation_thread.h`), and the session makes
+// these calls from the window's thread with what that port holds. Under --gpu-ppu
+// the window is the GPU device's, and a frame is presented from the device's
+// texture.
 class Player final : public FramePort {
  public:
   // `recorded` is a run read from a script or written to one.
@@ -614,6 +656,22 @@ class Player final : public FramePort {
 
   // The host asks a disassembly to stop or to resume, as the chord does.
   void askToggle() noexcept { toggleAsked_ = true; }
+  // The host asks for a speed, which the game's side takes between two runs.
+  void askSpeed(const Speed& speed) { speedAsked_ = speed; }
+
+  // Every event waiting taken, as `pads` and `stopped` take them, and what each
+  // port holds now with no event taken: the two halves of `pads`, for a window
+  // that answers a game on a thread of its own.
+  void takeEvents() { pump(); }
+  [[nodiscard]] PadPair portsHeld() {
+    // Port one is read before port two.
+    const std::optional<snaggletooth::Joypad> one = devices_.port(snaggletooth::JoypadPort::One);
+    const std::optional<snaggletooth::Joypad> two = devices_.port(snaggletooth::JoypadPort::Two);
+    return PadPair{.one = one, .two = two};
+  }
+  // An event of this type is dropped as it is polled, before the host is handed
+  // it: the one the game's thread wakes the window with.
+  void drop(Uint32 type) noexcept { dropped_ = type; }
 
   // Everything the title says after the game's name, asked for each time the
   // title is set, with what the title would say there by itself (the rate, or a
@@ -697,10 +755,7 @@ class Player final : public FramePort {
   [[nodiscard]] PadPair pads(std::uint32_t, bool live) override {
     pump();
     if (!live) return PadPair{};
-    // Port one is read before port two.
-    const std::optional<snaggletooth::Joypad> one = devices_.port(snaggletooth::JoypadPort::One);
-    const std::optional<snaggletooth::Joypad> two = devices_.port(snaggletooth::JoypadPort::Two);
-    return PadPair{.one = one, .two = two};
+    return portsHeld();
   }
 
   void rate(const std::string& text, std::uint64_t nanos) override {
@@ -717,6 +772,7 @@ class Player final : public FramePort {
   [[nodiscard]] bool handPaused() override { return handPaused_; }
   void setHandPaused(bool paused) override { handPaused_ = paused; }
   [[nodiscard]] bool takeReset() override { return std::exchange(resetAsked_, false); }
+  [[nodiscard]] std::optional<Speed> takeSpeedAsked() override { return std::exchange(speedAsked_, std::nullopt); }
   [[nodiscard]] std::optional<PanelActions> takePanel() override { return std::exchange(panelDid_, std::nullopt); }
   void idle() override {
     if (hooks_.idle) hooks_.idle();
@@ -919,6 +975,7 @@ class Player final : public FramePort {
   void pump() {
     SDL_Event event;
     while (SDL_PollEvent(&event)) {
+      if (dropped_ != 0u && event.type == dropped_) continue;
       if (hooks_.event && hooks_.event(event)) continue;
       if (panelHost_ != nullptr && (panelUp_ || hooks_.overlay)) panelHost_->event(event);
       if (event.type == SDL_EVENT_QUIT || event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
@@ -960,6 +1017,8 @@ class Player final : public FramePort {
   bool pauseAsked_ = false;    // the pause chord was pressed since the game's side last took it
   bool toggleAsked_ = false;   // the host asked a disassembly to stop or resume since it was last taken
   bool handPaused_ = false;    // a game that disassembles nothing is stopped by hand
+  std::optional<Speed> speedAsked_;  // the speed the host asked for since the game's side last took one
+  Uint32 dropped_ = 0;         // the event type polled and dropped, or 0 for none
   bool closed_ = false;
   unsigned closeAsks_ = 0;     // the window system's requests to close, since the close's loop last took them
   std::function<bool()> outsideClose_;  // whether a request to close arrived from outside the window
@@ -982,6 +1041,33 @@ class Player final : public FramePort {
 };
 
 // ---- the session -------------------------------------------------------------------
+
+namespace {
+
+// The longest one pass of the window waits for an event while the game runs on a
+// thread of its own.
+constexpr Sint32 kPassMillis = 20;
+
+// The event the game's thread wakes the window's with, registered once a process;
+// 0 where SDL has none left to give, and the window then looks every pass.
+[[nodiscard]] Uint32 wakeEvent() {
+  static const Uint32 type = SDL_RegisterEvents(1);
+  return type;
+}
+
+// The game's thread given the scheduling class of the thread it relieves. On macOS
+// a thread a program starts runs at the default class, under the main thread's of
+// an application a person is using; elsewhere a thread runs as it is created.
+void takeTheWindowThreadsClass() {
+#if defined(__APPLE__)
+  pthread_set_qos_class_self_np(qos_class_main(), 0);
+#endif
+}
+
+// Whether the person did anything in a drawing of the panel.
+[[nodiscard]] bool didAnything(const PanelActions& did) { return did.toggle || did.pause || did.limits; }
+
+}  // namespace
 
 GameSession::GameSession(RunOptions options, SessionHooks hooks)
     : options_(std::move(options)), hooks_(std::move(hooks)) {
@@ -1226,10 +1312,26 @@ std::optional<Refusal> GameSession::open(SDL_Window* window) {
     }
   }
   player.setOutsideClose([this] { return closeAsked(); });
-  // The game's side, over the window as its port: its clock is SDL's, and its sound
-  // goes to the speakers, which are opened below.
+  // With the machine on its own thread the game's side is given a port that posts,
+  // and each post wakes this thread with one event unless one is already waiting.
+  if (o.emulationThread) {
+    const Uint32 wake = wakeEvent();
+    player.drop(wake);
+    posted_ = std::make_unique<PostedPort>(PostedSetup{.plan = player.opened(),
+                                                       .wake = [wake] {
+                                                         if (wake == 0u) return;
+                                                         SDL_Event event{};
+                                                         event.type = wake;
+                                                         SDL_PushEvent(&event);
+                                                       },
+                                                       .padWaitNanos = 2'000'000u,
+                                                       .showWaitNanos = 0u});
+    picture_ = std::make_unique<PostedPicture>();
+  }
+  // The game's side, over the window as its port or over the port that posts: its
+  // clock is SDL's, and its sound goes to the speakers, which are opened below.
   loop_ = std::make_unique<GameLoop>(
-      machine, player,
+      machine, posted_ ? static_cast<FramePort&>(*posted_) : static_cast<FramePort&>(player),
       GameClock{.now = [] { return static_cast<std::uint64_t>(SDL_GetTicksNS()); },
                 .sleep = [](std::uint64_t nanos) { SDL_DelayNS(nanos); }},
       GameSetup{.region = region_,
@@ -1282,6 +1384,7 @@ std::optional<Refusal> GameSession::open(SDL_Window* window) {
     }
     if (o.apuThread) std::cerr << "the audio unit on its own thread\n";
     if (o.ppuThread) std::cerr << "the picture on its own thread\n";
+    if (o.emulationThread) std::cerr << "the machine on its own thread\n";
     if (o.ppuVerify) std::cerr << "every line drawn and checked against the frame before\n";
     if (o.gpuPpu) {
       std::cerr << "the picture drawn on the GPU (" << gpuDevice_.formatName() << ", " << gpuDevice_.driverName()
@@ -1306,26 +1409,36 @@ std::optional<Refusal> GameSession::open(SDL_Window* window) {
       SDL_free(connected);
     }
   }
+  // Frame zero's pads are sampled on this thread in both forms: with the machine on
+  // its own thread the events are taken and the answer left for the port here.
+  if (posted_) {
+    player.takeEvents();
+    posted_->answerPads(scripted_ ? PadPair{} : player.portsHeld());
+  }
   loop.beginRun();
 
-  speakers_ = std::make_unique<Sound>();
   // The device is told the rate the run delivers at rather than the rate the DSP makes:
   // a run held to a panel slower than the console makes its samples that fraction
   // slower too, and a device consuming the DSP's own rate would run dry every few
   // minutes. What is written to a file is untouched — a recording is the machine's
   // output at its own rate, whatever the panel showing it runs at.
-  soundRate_ = pacedSampleRate(kSampleRate, consoleFrameRate(clock_), pacing.rate);
-  if (!o.mute) speakers_->open(soundRate_);
+  speakers_ = std::make_unique<Sound>(pacedSampleRate(kSampleRate, consoleFrameRate(clock_), pacing.rate));
+  if (!o.mute) speakers_->open();
   // A speed taken at a frame's end retunes the sound: at the console's speed it
   // arrives at the rate the pacing gives, as above; at any other it arrives at the
   // DSP's own rate and is played at the speed's share of it.
   loop.setSpeedListener([this](const Speed& speed) {
-    soundRate_ = !speed.unlimited && speed.percent == 100u
-                     ? pacedSampleRate(kSampleRate, consoleFrameRate(clock_), loop_->pacing().rate)
-                     : kSampleRate;
-    soundRatio_ = speed.unlimited ? 1.0f : static_cast<float>(speed.percent) / 100.0f;
-    speakers_->retune(soundRate_, soundRatio_);
+    const int rate = !speed.unlimited && speed.percent == 100u
+                         ? pacedSampleRate(kSampleRate, consoleFrameRate(clock_), loop_->pacing().rate)
+                         : kSampleRate;
+    speakers_->retune(rate, speed.unlimited ? 1.0f : static_cast<float>(speed.percent) / 100.0f);
   });
+  // The thread last: from here the machine, its sound and its recording are its own
+  // until `close` has joined it.
+  if (posted_) {
+    thread_ = std::make_unique<EmulationThread>(loop, *posted_, takeTheWindowThreadsClass);
+    thread_->start();
+  }
   return std::nullopt;
 }
 
@@ -1338,10 +1451,65 @@ bool GameSession::closeAsked() {
   return closeRequested_;
 }
 
-bool GameSession::step() { return loop_->step(); }
+bool GameSession::step() {
+  if (!posted_) return loop_->step();
+  // The machine has its own thread, and this is one pass of the window: the wait
+  // ends with the first event, the game's wake among them.
+  Player& player = *player_;
+  PostedPort& posted = *posted_;
+  static_cast<void>(SDL_WaitEventTimeout(nullptr, kPassMillis));
+  posted.beginPass();
+  player.takeEvents();
+  if (posted.padsAsked()) posted.answerPads(scripted_ ? PadPair{} : player.portsHeld());
+  showPosted();
+  // The rate is posted from a frame's end and a stop from after the frame's run, so
+  // the title a stop sets is set after the rate's.
+  if (const std::optional<PostedRate> told = posted.takeRate()) player.rate(told->text, told->nanos);
+  if (posted.takeAttention()) player.attention();
+  if (const std::optional<std::uint64_t> held = posted.takeResumed()) player.resumed(*held);
+  if (const std::optional<std::string> stop = posted.stopStatus()) {
+    player.stopped(*stop);
+    if (const std::optional<PanelActions> did = player.takePanel(); did && didAnything(*did)) posted.postPanel(*did);
+  }
+  // What a chord, the window or the host asked for, for the game to take between
+  // two runs of its machine.
+  if (player.closing()) posted.close();
+  if (player.takePause()) posted.askPause();
+  if (player.takeToggle()) posted.askToggle();
+  if (player.takeReset()) posted.askReset();
+  player.idle();
+  return !posted.ended();
+}
+
+void GameSession::showPosted() {
+  Player& player = *player_;
+  PostedPort& posted = *posted_;
+  if (const std::optional<PostedShape> shape = posted.takeShape()) player.shape(shape->width, shape->rows);
+  if (posted.takePicture(*picture_)) {
+    player.show(Shown{.pixels = picture_->pixels.data(), .width = picture_->width, .height = picture_->height});
+    posted.presented(picture_->sequence);
+  }
+  if (const std::optional<PostedDevice> device = posted.takeDevice()) {
+    player.showDevice(device->width, device->rows);
+    posted.presented(device->sequence);
+  }
+}
+
+void GameSession::whileHeld() {
+  if (!thread_) return;
+  // No event is polled here: the system's loop has the events. The gamepads are
+  // read from their devices, and the keyboard is as SDL last heard it.
+  if (!scripted_) SDL_UpdateGamepads();
+  posted_->answerPads(scripted_ ? PadPair{} : player_->portsHeld());
+  showPosted();
+}
 
 void GameSession::requestStop() {
   if (player_) player_->requestClose();
+}
+
+FramePort& GameSession::port() const {
+  return posted_ ? static_cast<FramePort&>(*posted_) : static_cast<FramePort&>(*player_);
 }
 
 void GameSession::pause() {
@@ -1349,7 +1517,7 @@ void GameSession::pause() {
   if (live_) {
     if (live_->status().stopped == Stopped::No) player_->askToggle();
   } else {
-    player_->setHandPaused(true);
+    port().setHandPaused(true);
   }
 }
 
@@ -1358,12 +1526,12 @@ void GameSession::resume() {
   if (live_) {
     if (live_->status().stopped != Stopped::No) player_->askToggle();
   } else {
-    player_->setHandPaused(false);
+    port().setHandPaused(false);
   }
 }
 
 bool GameSession::paused() const {
-  return live_ ? live_->status().stopped != Stopped::No : (player_ && player_->handPaused());
+  return live_ ? live_->status().stopped != Stopped::No : (player_ && port().handPaused());
 }
 
 void GameSession::reset() {
@@ -1373,7 +1541,15 @@ void GameSession::reset() {
 void GameSession::setSpeed(Speed speed) {
   if (speed == speed_) return;
   speed_ = speed;
-  if (loop_) loop_->setSpeed(speed);
+  if (!loop_) return;
+  // The window's present is set for the speed on this thread. A game on this
+  // thread has it set as the speed is taken, at a frame's end; a game on its own
+  // thread has it set here, and is posted what to pace by.
+  if (posted_) {
+    posted_->postSpeed(speed, player_->takeSpeed(speed));
+  } else {
+    player_->askSpeed(speed);
+  }
 }
 
 void GameSession::setMute(bool mute) {
@@ -1382,8 +1558,7 @@ void GameSession::setMute(bool mute) {
   if (mute) {
     speakers_->close();
   } else if (!speakers_->opened()) {
-    speakers_->open(soundRate_);
-    speakers_->retune(soundRate_, soundRatio_);
+    speakers_->reopen();
   }
 }
 
@@ -1400,7 +1575,7 @@ SessionStatus GameSession::status() const {
     status.running = !stopped && !closing_;
     status.resumable = stopped && !closing_ && panelOf(look, {}).canResume;
   } else {
-    const bool byHand = player_ && player_->handPaused();
+    const bool byHand = player_ && port().handPaused();
     status.running = !byHand && !closing_;
     status.resumable = byHand && !closing_;
   }
@@ -1426,6 +1601,15 @@ int GameSession::close() {
   Snes& machine = *machine_;
   Player& player = *player_;
   GameLoop& loop = *loop_;
+  // The game's thread first: once it has ended, every call below is this thread's,
+  // as it is for a game that never had one. What it posted last is taken here.
+  if (thread_) {
+    thread_->stop();
+    thread_->join();
+    thread_.reset();
+    showPosted();
+    if (const std::optional<std::uint64_t> held = posted_->takeResumed()) player.resumed(*held);
+  }
   machine.setFrameObserver(nullptr);
   machine.setPpuTimelineObserver(nullptr);
   loop.finish();

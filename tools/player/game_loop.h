@@ -27,8 +27,11 @@
 // device has drawn it; under --gpu-verify it is both, and compares the two
 // pictures of each frame.
 //
-// Every call is made on one thread, the one the machine is stepped on, and the
-// port's calls arrive on it.
+// Every call is made by one thread at a time, and the port's calls arrive on
+// the thread that calls `step`. A run on the window's thread makes every call
+// there. A run with a thread of its own (`emulation_thread.h`) is made, recorded
+// and begun on the window's thread, stepped on its own, and finished on the
+// window's once that thread has ended.
 
 #include <cstdint>
 #include <filesystem>
@@ -105,9 +108,9 @@ class GameLoop final : public FrameObserver, public PpuTimelineObserver {
   // run goes on without it.
   void record(const std::filesystem::path& directory, const std::string& stem, const std::filesystem::path& script);
 
-  // The speed the run takes at the next frame's end, where its deadlines are
-  // counted from again; `applied` is told each speed once it is taken.
-  void setSpeed(Speed speed) { pendingSpeed_ = speed; }
+  // `applied` is told each speed once the run has taken it: a speed the port
+  // hands `step` (`FramePort::takeSpeedAsked`) is taken at the next frame's end,
+  // where the run's deadlines are counted from again.
   void setSpeedListener(std::function<void(const Speed&)> applied) { speedApplied_ = std::move(applied); }
 
   // Frame zero: the events waiting are taken and the pads held at the start are
@@ -115,7 +118,8 @@ class GameLoop final : public FrameObserver, public PpuTimelineObserver {
   // script opens on the frame the run does.
   void beginRun();
 
-  // One run of a quarter of a frame and what follows it: the sound handed on;
+  // A speed the port holds taken, then one run of a quarter of a frame and what
+  // follows it: the sound handed on;
   // under a disassembly a stop played out, a pass every 20 ms, until it ends or
   // the port says the game is closing; with none, a pause by hand played out
   // the same way; the reset button taken. A stop runs no cycle, and the

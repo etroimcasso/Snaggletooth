@@ -34,7 +34,7 @@ snaggles --user-files
 
 On the Mac the command is the executable inside the application, `Snaggles.app/Contents/MacOS/Snaggles`, or `open Snaggles.app --args <arguments>`.
 
-Snaggles takes every option `snes_player` takes, and each means what it means there ([tools/player/README.md](../player/README.md)); the image is optional. With an image, Snaggles opens with that game running. With a folder holding a disassembly, it opens that disassembly ([Disassemblies](#disassemblies)). `--disasm <directory>` with an image disassembles into that directory as `snes_player` does, without making it a project.
+Snaggles takes every option `snes_player` takes, and each means what it means there ([tools/player/README.md](../player/README.md)); the image is optional. `--emulation-thread` changes nothing here: every game Snaggles runs has its machine on a thread of its own ([Playing a game](#playing-a-game)). With an image, Snaggles opens with that game running. With a folder holding a disassembly, it opens that disassembly ([Disassemblies](#disassemblies)). `--disasm <directory>` with an image disassembles into that directory as `snes_player` does, without making it a project.
 
 The options override your settings for the first game alone. They are not written to the settings file, and the Settings window shows them while that game is open; once you change one of those settings yourself, your change is kept. `--unthrottled` opens the first game at Unlimited speed. `--default-config` and `--user-files` print what they print for `snes_player` and exit. A command line Snaggles refuses prints the option list and what was wrong, and exits with `snes_player`'s codes.
 
@@ -72,6 +72,10 @@ The keyboard and every controller connected drive the game as they do in `snes_p
 Emulation ▸ Pause stops the game between two runs of the machine: no cycle runs, the last picture stays, and the title says `Paused`. Resume, or the pause chord, plays it on. While the game is being disassembled, Pause and Resume are the disassembly's own pause, with its panel over the game ([Disassembling as you play](../player/README.md#disassembling-as-you-play)). Reset is the console's reset button; a game replayed from a recorded script, or recording one, leaves it alone, as `snes_player` does. Stop ends the game.
 
 Settings ▸ General ▸ Pause When Snaggles Is in the Background pauses the game when you switch to another application and resumes it when you come back, unless you paused it yourself. It is off by default.
+
+The game plays on, picture and sound, while a menu is open, while a window — the game's, Settings, the stats — is moved or resized, and while an alert is up, the `Close “<running>”?` alert among them. On Linux an alert is a small window Snaggles draws itself, as it draws its menu bar there, with the same title, text and buttons; Return answers the button that goes on and Escape answers Cancel. Pause, a disassembly's stop and Pause When Snaggles Is in the Background are what stop a game; nothing else does. Every game runs with its machine on a thread of its own for this ([The machine on its own thread](../player/README.md#the-machine-on-its-own-thread)), and there is no setting for it.
+
+While a menu is open the keyboard does not drive the game: a key you were holding lets go as the menu opens, and drives the game again once the menu is closed and you press it again. A controller drives the game throughout.
 
 ## Opening another game
 

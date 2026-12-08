@@ -50,6 +50,8 @@ namespace {
       "  --apu-thread                run the sound chip on its own thread; only where\n"
       "                              --ppu-thread alone cannot hold full speed\n"
       "  --ppu-thread                draw the picture on its own thread\n"
+      "  --emulation-thread          run the machine on its own thread, so the game plays on\n"
+      "                              while the system holds the window's\n"
       "  --ppu-verify                draw every line and check it against the frame before;\n"
       "                              for proving a run, not for playing one\n"
       "  --gpu-ppu                   draw the picture on the GPU with the core's own shader\n"
@@ -190,6 +192,9 @@ std::variant<CommandLine, Request, Refusal> parseCommandLine(std::span<const std
     } else if (arg == "--ppu-thread") {
       options.ppuThread = true;
       give(Given::PpuThread);
+    } else if (arg == "--emulation-thread") {
+      options.emulationThread = true;
+      give(Given::EmulationThread);
     } else if (arg == "--ppu-verify") {
       options.ppuVerify = true;
       give(Given::PpuVerify);

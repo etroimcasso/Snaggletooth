@@ -13,6 +13,7 @@
 #include "player/display.h"
 #include "player/user_files.h"
 #include "snaggles/dialogs.h"
+#include "snaggles/held.h"
 #include "snaggles/history.h"
 #include "snaggles/menu_drawn.h"
 #include "snaggles/menu_platform.h"
@@ -181,10 +182,15 @@ App::~App() {
 }
 
 bool SDLCALL App::redrawWhileResized(void* app, SDL_Event* event) {
-  // The expose SDL sends during a live resize carries 1; every other event, from
+  // The expose SDL sends from inside a loop of the system's carries 1: a window's
+  // live resize on the Mac, and on Windows a menu's loop and a window's move or
+  // resize. Whichever window it names, the game's picture and pads are served
+  // first, then Snaggles's own window is drawn again. Every other event, from
   // whatever thread pushed it, is left alone.
   if (event->type == SDL_EVENT_WINDOW_EXPOSED && event->window.data1 == 1) {
-    static_cast<App*>(app)->redraw(event->window.windowID);
+    App* const self = static_cast<App*>(app);
+    if (self->session_) self->session_->whileHeld();
+    self->redraw(event->window.windowID);
   }
   return true;
 }
@@ -218,6 +224,9 @@ int App::run() {
   registerEvents();
   SDL_AddEventWatch(redrawWhileResized, this);
   installMenuBar();
+  installHeldTicks([this] {
+    if (session_) session_->whileHeld();
+  });
   refreshHotkeys();
   if (thisPlatform() != Platform::Mac) openEmptyState();
   idle();

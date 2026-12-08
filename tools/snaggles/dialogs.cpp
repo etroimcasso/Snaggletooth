@@ -5,6 +5,8 @@
 
 #include "SDL3/SDL_dialog.h"
 #include "SDL3/SDL_messagebox.h"
+#include "snaggles/alert_drawn.h"
+#include "snaggles/held.h"
 
 namespace snaggletooth::snaggles {
 namespace {
@@ -108,10 +110,23 @@ void pushReopen() {
 bool isReopen(const SDL_Event& event) { return reopenEvent != 0u && event.type == reopenEvent; }
 
 void alert(const std::string& title, const std::string& text, SDL_Window* parent) {
+  // Linux's alerts are Snaggles's own windows, which hold nothing; the system's is
+  // shown where that window cannot be made.
+  if (thisPlatform() == Platform::Linux &&
+      showDrawnAlert(AlertModel{.title = title, .text = text, .accept = "OK", .cancellable = false}, parent) !=
+          DrawnAlert::NotShown) {
+    return;
+  }
+  const HeldAlert held;
   SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, title.c_str(), text.c_str(), parent);
 }
 
 bool confirm(const std::string& title, const std::string& text, const std::string& accept, SDL_Window* parent) {
+  if (thisPlatform() == Platform::Linux) {
+    const DrawnAlert drawn =
+        showDrawnAlert(AlertModel{.title = title, .text = text, .accept = accept, .cancellable = true}, parent);
+    if (drawn != DrawnAlert::NotShown) return drawn == DrawnAlert::Accepted;
+  }
   constexpr int kCancel = 0;
   constexpr int kAccept = 1;
   const SDL_MessageBoxButtonData buttons[] = {
@@ -126,6 +141,7 @@ bool confirm(const std::string& title, const std::string& text, const std::strin
                                .buttons = buttons,
                                .colorScheme = nullptr};
   int chosen = kCancel;
+  const HeldAlert held;
   if (!SDL_ShowMessageBox(&box, &chosen)) return false;
   return chosen == kAccept;
 }
