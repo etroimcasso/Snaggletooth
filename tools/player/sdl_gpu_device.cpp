@@ -384,7 +384,19 @@ bool SdlGpuDevice::present(unsigned width, unsigned rows, unsigned top) {
   };
   // With no picture yet the swapchain is cleared to black in the overlay's pass.
   const bool picture = width != 0u && rows != 0u;
-  if (picture) SDL_BlitGPUTexture(command, &blit);
+  // A host's picture step draws the picture where one is set; the blit where there
+  // is none or the step answers false.
+  const bool stepped = picture && picture_ &&
+                       picture_(PresentPicture{.command = command,
+                                               .swapchain = swapchain,
+                                               .format = SDL_GetGPUSwapchainTextureFormat(device_, window_),
+                                               .swapchainWidth = swapchainWidth,
+                                               .swapchainHeight = swapchainHeight,
+                                               .texture = texture_,
+                                               .width = width,
+                                               .rows = rows,
+                                               .top = top});
+  if (picture && !stepped) SDL_BlitGPUTexture(command, &blit);
   if (overlayPrepare_) overlayPrepare_(command);
   if (overlayDraw_ || !picture) {
     const SDL_GPUColorTargetInfo target{
@@ -414,6 +426,11 @@ void SdlGpuDevice::setOverlay(std::function<void(SDL_GPUCommandBuffer*)> prepare
   const std::lock_guard lock(mutex_);
   overlayPrepare_ = std::move(prepare);
   overlayDraw_ = std::move(draw);
+}
+
+void SdlGpuDevice::setPicture(std::function<bool(const PresentPicture&)> draw) {
+  const std::lock_guard lock(mutex_);
+  picture_ = std::move(draw);
 }
 
 SDL_GPUTextureFormat SdlGpuDevice::swapchainFormat() const noexcept {

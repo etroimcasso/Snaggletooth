@@ -73,6 +73,11 @@ void PanelHost::scaleText(float factor) {
   style.FontScaleMain = factor;
 }
 
+void PanelHost::sizeInPoints() {
+  ImGui::SetCurrentContext(context_);
+  ImGui::GetStyle().FontScaleDpi = 1.0f;
+}
+
 void PanelHost::event(const SDL_Event& polled) {
   ImGui::SetCurrentContext(context_);
   static_cast<void>(ImGui_ImplSDL3_ProcessEvent(&polled));

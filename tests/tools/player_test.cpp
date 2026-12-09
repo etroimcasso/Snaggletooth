@@ -230,6 +230,35 @@ TEST(PlayerPads, TheKeyboardAndAPadShareAPort) {
   EXPECT_EQ(held(together), "b a") << "a hand on each is one player";
 }
 
+TEST(PlayerPads, AKeyHeldWithAModifierIsNotThatKey) {
+  const KeyboardMap map = defaultKeyboard();
+  // The keyboard's eight modifier keys, numbered past every key the mapping names.
+  const KeyId modifiers[8] = {100, 101, 102, 103, 104, 105, 106, 107};
+  const KeyId enter = keyNumbers().at("return");
+  const KeyId alone[1] = {enter};
+  EXPECT_EQ(held(padFromKeyboard(alone, map, modifiers)), "start");
+  for (const KeyId modifier : modifiers) {
+    const KeyId chord[2] = {modifier, enter};
+    EXPECT_EQ(held(padFromKeyboard(chord, map, modifiers)), "nothing") << "modifier " << modifier;
+    const KeyId beside[3] = {enter, keyNumbers().at("right"), modifier};
+    EXPECT_EQ(held(padFromKeyboard(beside, map, modifiers)), "nothing") << "modifier " << modifier;
+    // The form with no modifiers to name reads every key as itself.
+    EXPECT_EQ(held(padFromKeyboard(chord, map)), "start") << "modifier " << modifier;
+    EXPECT_EQ(held(padFromKeyboard(chord, map, {})), "start") << "modifier " << modifier;
+  }
+
+  // A modifier key the mapping gives to a button is that button and makes no chord.
+  KeyboardMap shifted = map;
+  shifted.keys[static_cast<std::size_t>(Button::Select)].assign(1u, modifiers[2]);
+  const KeyId select[1] = {modifiers[2]};
+  EXPECT_EQ(held(padFromKeyboard(select, shifted, modifiers)), "select");
+  const KeyId both[2] = {modifiers[2], enter};
+  EXPECT_EQ(held(padFromKeyboard(both, shifted, modifiers)), "select start");
+  // Another modifier held beside them, one that is no button, is a chord again.
+  const KeyId three[3] = {modifiers[2], enter, modifiers[5]};
+  EXPECT_EQ(held(padFromKeyboard(three, shifted, modifiers)), "nothing");
+}
+
 // ---- the ports ---------------------------------------------------------------------
 
 TEST(PlayerPads, ThePortsFillAsPadsArePluggedIn) {

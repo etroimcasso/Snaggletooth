@@ -135,11 +135,9 @@ bool OwnWindow::open(const char* title, int width, int height, SDL_WindowFlags f
     close();
     return false;
   }
-  // The host scales its text by the window's pixel density, which a game's window,
-  // a pixel to a point, leaves at one; this window draws at the display's density,
-  // which Dear ImGui's framebuffer scale already carries, so its text keeps its own
-  // size. The host left its context current.
-  ImGui::GetStyle().FontScaleDpi = 1.0f;
+  // This window draws at the display's density, which Dear ImGui's framebuffer
+  // scale already carries, so its text keeps its size in points.
+  host->sizeInPoints();
   drawnAt = 0;
   SDL_RaiseWindow(window);
   return true;

@@ -708,6 +708,31 @@ if((SNAGGLETOOTH_BUILD_PLAYER AND SNAGGLETOOTH_BUILD_TOOLS) OR SNAGGLETOOTH_BUIL
   target_include_directories(snaggletooth_imgui_sdl SYSTEM PUBLIC third_party/imgui/backends)
   target_link_libraries(snaggletooth_imgui_sdl PUBLIC snaggletooth_imgui SDL3::SDL3)
 
+  # The fitted picture: the two draws that fit the picture to a window of any size on a GPU
+  # device (tools/player/fit_gpu.h), with their three shader stages compiled at build time for
+  # this platform's shader format and carried in this library. The player, Snaggles and the GPU
+  # suite link it. It needs the shader tools shaders/SnaggletoothShaders.cmake finds whatever
+  # SNAGGLETOOTH_GPU_PPU says, so the tools are looked for here as well.
+  if(NOT COMMAND snaggletooth_compile_shader)
+    include(shaders/SnaggletoothShaders.cmake)
+  endif()
+  snaggletooth_find_shader_tools()
+  add_library(snaggletooth_player_fit STATIC tools/player/fit_gpu.cpp)
+  target_link_libraries(snaggletooth_player_fit PUBLIC snaggletooth_player_pads SDL3::SDL3)
+  if(MSVC)
+    target_compile_options(snaggletooth_player_fit PRIVATE /W4 /WX)
+  else()
+    target_compile_options(snaggletooth_player_fit PRIVATE -Wall -Wextra -Werror)
+  endif()
+  snaggletooth_compile_shader(snaggletooth_player_fit STEM blit.vert
+    SRC "${CMAKE_CURRENT_SOURCE_DIR}/shaders/blit.vert.hlsl" STAGE vert)
+  snaggletooth_compile_shader(snaggletooth_player_fit STEM blit_fractional.frag
+    SRC "${CMAKE_CURRENT_SOURCE_DIR}/shaders/blit_fractional.frag.hlsl" STAGE frag
+    INCLUDE "${CMAKE_CURRENT_SOURCE_DIR}/shaders" UNIFORMS 1)
+  snaggletooth_compile_shader(snaggletooth_player_fit STEM blit_fractional_renderer.frag
+    SRC "${CMAKE_CURRENT_SOURCE_DIR}/shaders/blit_fractional_renderer.frag.hlsl" STAGE frag
+    INCLUDE "${CMAKE_CURRENT_SOURCE_DIR}/shaders" UNIFORMS 1)
+
   # The store the player keeps a person's files in is the player's own code rather
   # than a library of its own: one tool uses it, and the suite compiles the same
   # source directly so it is tested without a window or a device anywhere near it.
@@ -730,7 +755,7 @@ if((SNAGGLETOOTH_BUILD_PLAYER AND SNAGGLETOOTH_BUILD_TOOLS) OR SNAGGLETOOTH_BUIL
     # and so the WAV writer; the player takes all of it through that one link. Naming any
     # of them again is a duplicate the Apple linker reports.
     target_link_libraries(snes_player PRIVATE
-      snaggletooth_player_pads snaggletooth_video snaggletooth_imgui_sdl SDL3::SDL3)
+      snaggletooth_player_fit snaggletooth_player_pads snaggletooth_video snaggletooth_imgui_sdl SDL3::SDL3)
     # SDL_MAIN_HANDLED stops SDL's headers redefining main; the tool calls SDL_SetMainReady
     # before SDL_Init, so it keeps a plain main() of its own.
     target_compile_definitions(snes_player PRIVATE SDL_MAIN_HANDLED)
@@ -785,7 +810,7 @@ if((SNAGGLETOOTH_BUILD_PLAYER AND SNAGGLETOOTH_BUILD_TOOLS) OR SNAGGLETOOTH_BUIL
     endif()
     add_executable(snaggles ${SNAGGLES_SOURCES} ${SNAGGLETOOTH_PLAYER_RUN_SOURCES})
     target_link_libraries(snaggles PRIVATE
-      snaggletooth_player_pads snaggletooth_video snaggletooth_imgui_sdl SDL3::SDL3)
+      snaggletooth_player_fit snaggletooth_player_pads snaggletooth_video snaggletooth_imgui_sdl SDL3::SDL3)
     target_compile_definitions(snaggles PRIVATE SDL_MAIN_HANDLED)
     if(APPLE)
       set_source_files_properties(tools/snaggles/menu_mac.mm tools/snaggles/dialogs_mac.mm
@@ -1018,6 +1043,7 @@ if(SNAGGLETOOTH_BUILD_TESTS)
     tests/tools/avi_test.cpp
     tests/tools/player_test.cpp
     tests/tools/player_interlace_test.cpp
+    tests/tools/player_fit_test.cpp
     tests/tools/user_files_test.cpp
     tests/tools/pause_test.cpp
     tests/tools/close_requests_test.cpp
@@ -1094,14 +1120,17 @@ if(SNAGGLETOOTH_BUILD_TESTS)
   gtest_discover_tests(snaggletooth_tests DISCOVERY_TIMEOUT 60)
 
   # The GPU PPU's cases need a GPU device, which the player's SDL device opens, so they
-  # are a second executable built wherever the player or Snaggles is. On a runner with no
-  # device every case skips, visibly, and is counted.
+  # are a second executable built wherever the player or Snaggles is; the fitted picture's
+  # cases on a device are there with them. On a runner with no device every case skips,
+  # visibly, and is counted.
   if((SNAGGLETOOTH_BUILD_PLAYER AND SNAGGLETOOTH_BUILD_TOOLS) OR SNAGGLETOOTH_BUILD_SNAGGLES)
     add_executable(snaggletooth_gpu_tests
       tests/gpu/gpu_ppu_test.cpp
+      tests/gpu/fit_test.cpp
       tools/player/sdl_gpu_device.cpp
     )
     target_link_libraries(snaggletooth_gpu_tests PRIVATE
+      snaggletooth_player_fit
       snaggletooth_player_pads
       SDL3::SDL3
       GTest::gtest_main
