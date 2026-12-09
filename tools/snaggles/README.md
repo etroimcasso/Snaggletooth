@@ -8,6 +8,7 @@ Snaggles is Snaggletooth's emulator: a game in a window, with a menu bar, a Sett
 - [The command line](#the-command-line)
 - [The menus](#the-menus)
 - [Playing a game](#playing-a-game)
+- [The game window](#the-game-window)
 - [Opening another game](#opening-another-game)
 - [Speed](#speed)
 - [The Settings window](#the-settings-window)
@@ -47,7 +48,7 @@ The Mac's menu bar:
 | Snaggles | About Snaggles · Settings… ⌘, · Services · Hide Snaggles ⌘H · Hide Others ⌥⌘H · Show All · Quit Snaggles ⌘Q |
 | File | Open Game… ⌘O · New Disassembly… · Open Disassembly… · Open Recent ▸ · Close Window ⌘W |
 | Emulation | Resume ⌘P · Pause ⌘P · Stop · Reset ⌘R · Speed ▸ |
-| View | Window Size ▸ 1× to 6× |
+| View | Window Size ▸ 1× to 6× · Enter Full Screen ⌘↩ |
 | Window | Minimize ⌘M · Zoom · Show Disassembly Stats ⌘D · Attach Stats to Game Window · Bring All to Front |
 
 Windows and Linux:
@@ -56,10 +57,12 @@ Windows and Linux:
 |---|---|
 | File | Open Game… Ctrl+O · New Disassembly… · Open Disassembly… · Open Recent ▸ · Close Game Ctrl+W · Settings… Ctrl+, · Exit (Windows) or Quit Ctrl+Q (Linux) |
 | Emulation | Resume Ctrl+P · Pause Ctrl+P · Stop · Reset Ctrl+R · Speed ▸ |
-| View | Window Size ▸ 1× to 6× |
+| View | Window Size ▸ 1× to 6× · Full Screen F11 |
 | Window | Show Disassembly Stats Ctrl+D · Attach Stats to Game Window |
 
-On Windows the menu bar is the window's own and Alt opens it; on Linux it is drawn across the top of the window, with the game's picture under it.
+On Windows the menu bar is the window's own and Alt opens it; on Linux it is drawn across the top of the window, with the game's picture under it. In full screen neither is there ([The game window](#the-game-window)).
+
+Window Size checks the preset the window is at, and none while the window is at a size of your own; its sizes are dimmed in full screen. Enter Full Screen reads Exit Full Screen in full screen on the Mac, and Full Screen is checked there on Windows and Linux. On Windows and Linux Alt+Return is full screen beside F11.
 
 Resume and Pause carry your controller mapping's first pause chord, and Reset its first reset chord, so the menus show the keys the game takes; a mapping with no such chord leaves the item without one. Close Window and Close Game end the game; on the Mac, Close Window closes the Settings, New Disassembly or Disassembly window instead when that window has the keyboard. Show Disassembly Stats reads Hide Disassembly Stats while the stats show.
 
@@ -77,6 +80,20 @@ The game plays on, picture and sound, while a menu is open, while a window — t
 
 While a menu is open the keyboard does not drive the game: a key you were holding lets go as the menu opens, and drives the game again once the menu is closed and you press it again. A controller drives the game throughout.
 
+## The game window
+
+The game's window takes any size. The picture is fitted to it: 256 pixels across to the picture's 224 or 239 lines, as large as the window holds, centered, with black around it, drawn at your display's own pixels. Each pixel of the window shows the part of the picture it covers: a window pixel inside one of the picture's pixels shows that pixel, and one across two shows the two mixed by how much of it each covers. At a whole multiple every window pixel lies inside one, and the picture is exactly the console's pixels, each a block of the same size.
+
+**Window Size** puts the window at the picture times 1 to 6, and the window follows the picture there: a game that moves between 224 and 239 lines grows and shrinks it. Drag an edge and the window keeps the size you gave it, the picture fitted inside; Snaggles keeps that size and opens the next game's window at it, at this launch and the next. Choosing a Window Size puts the window back at that preset. A game's hi-res and interlaced pictures fill the same rectangle as its others, each pixel half as wide or half as tall, as a television showed them, and the window does not change size for them.
+
+**Full screen** is the same picture fitted to the screen. On the Mac it is View ▸ Enter Full Screen, ⌘Return or the window's green button, and the game's window gets a space of its own, the menu bar showing when the pointer reaches the top of the screen and the stats window showing over the game. On Windows and Linux it is View ▸ Full Screen, F11 or Alt+Return, and the menu bar is gone until you leave full screen; every key works there. A game opens in full screen where the last one was left in it, and on Windows and Linux the window starts in full screen where Snaggles was left so. Leaving full screen puts the window back at its preset, or at the size you gave it.
+
+**Pixel Shape**, in Settings ▸ General, is Square — every pixel as wide as it is tall — or TV, the width a television gave each pixel: 8:7 on a 60 Hz console and about 1.386 on a 50 Hz one, so a 50 Hz game is wider. A window at a preset takes the new shape's width at once.
+
+**Interface Size**, in Settings ▸ General, is the size of what Snaggles draws over the game in its window — the disassembly's panel, the attached stats and, on Linux, the menu bar and the empty window's buttons: Small, Medium (the default, the Settings window's own size), Large or Extra Large. It does not change with the window's size. The Settings, New Disassembly and stats windows keep their size.
+
+The picture is drawn on the GPU. Where no GPU device opens for it, it is drawn with SDL's pixel-art filter, which is close to it, and the status lines say so ([A window of any size](../player/README.md#a-window-of-any-size)).
+
 ## Opening another game
 
 Opening a game or a disassembly while another is running asks first: `Close “<running>”?`, with `Cancel` and `Close and Open`. The running game then ends as Stop ends it — a disassembly finishes its close in full, writing its last tree — and the new one opens after it. A game already ending is not asked about again.
@@ -89,18 +106,18 @@ Every game opens at 100%, or at Unlimited where the command line gave `--unthrot
 
 ## The Settings window
 
-Settings… opens a window of its own with six tabs. Each setting has a line under it saying what it does. Play Sound, Window Size and Pause When Snaggles Is in the Background apply at once; everything else applies to the next game you open, and while a game is open the window says `Changes take effect the next time you open a game.`
+Settings… opens a window of its own with six tabs. Each setting has a line under it saying what it does. Play Sound, Window Size, Pixel Shape, Interface Size and Pause When Snaggles Is in the Background apply at once; everything else applies to the next game you open, and while a game is open the window says `Changes take effect the next time you open a game.`
 
 | Tab | Settings |
 |---|---|
-| General | Region (Automatic, NTSC, PAL) · Sync to Display (Automatic, On, Off) · Interlaced Games (Weave, Bob, Off) · Play Sound · Window Size · Pause When Snaggles Is in the Background |
+| General | Region (Automatic, NTSC, PAL) · Sync to Display (Automatic, On, Off) · Interlaced Games (Weave, Bob, Off) · Play Sound · Window Size (1× to 6×, Custom at a size of your own) · Pixel Shape (Square, TV) · Interface Size (Small, Medium, Large, Extra Large) · Pause When Snaggles Is in the Background |
 | Controls | Controller Mapping (Automatic, or a file you choose) · Replay a Recorded Run (Off, a script, or a folder of scripts) |
 | Recording | Record Each Game · Folder |
 | Performance | Draw the Picture on Its Own Thread · Run the Sound Chip on Its Own Thread · Draw the Picture on the GPU |
 | Disassembly | Create a Git Repository · Commit Each Session · RAM · Files · Snapshots · Buffer Folder · Threads · Resume At |
 | Diagnostics | Check Every Picture Line · Compare the GPU and CPU Pictures · Stop After · Print Status Lines |
 
-Each is the `snes_player` option of the same purpose: Region is `--region`, Sync to Display `--vsync`, Interlaced Games `--interlace`, Play Sound off is `--mute`, Window Size `--scale`, Controller Mapping `--config`, a replay `--input` or `--input-dir`, recording `--out`, the three Performance boxes `--ppu-thread`, `--apu-thread` and `--gpu-ppu`, the Disassembly sizes and folder the `--disasm-*` options, Check Every Picture Line `--ppu-verify`, Compare the GPU and CPU Pictures `--gpu-verify`, Stop After `--seconds`, and Print Status Lines off `--quiet`. While a disassembly is open, the two thread boxes show checked and dimmed: a disassembly runs both. The Disassembly tab's settings apply to every disassembly you open. A size field reads as the `--disasm-*` options do, in GB; one that does not read is marked in red and changes nothing.
+Each is the `snes_player` option of the same purpose: Region is `--region`, Sync to Display `--vsync`, Interlaced Games `--interlace`, Play Sound off is `--mute`, Window Size `--scale`, Controller Mapping `--config`, a replay `--input` or `--input-dir`, recording `--out`, the three Performance boxes `--ppu-thread`, `--apu-thread` and `--gpu-ppu`, the Disassembly sizes and folder the `--disasm-*` options, Check Every Picture Line `--ppu-verify`, Compare the GPU and CPU Pictures `--gpu-verify`, Stop After `--seconds`, and Print Status Lines off `--quiet`. Pixel Shape and Interface Size are Snaggles's own and have no option. While a disassembly is open, the two thread boxes show checked and dimmed: a disassembly runs both. The Disassembly tab's settings apply to every disassembly you open. A size field reads as the `--disasm-*` options do, in GB; one that does not read is marked in red and changes nothing.
 
 ## The settings file
 
@@ -114,6 +131,11 @@ sync to display = automatic
 interlaced games = weave
 sound = on
 window size = 3
+window width = automatic
+window height = automatic
+full screen = off
+pixel shape = square
+interface size = medium
 pause in background = off
 [controls]
 mapping = automatic
@@ -151,6 +173,8 @@ status lines = on
 game = /path/one.sfc
 disassembly = /path/to/a disassembly
 ```
+
+`window size` is the preset, 1 to 6. `window width` and `window height` are the size you gave the window, in points, which the next window opens at in the preset's place; both are `automatic` at a preset, and the two stand together or not at all. `full screen` is whether the last game was left in full screen. `pixel shape` is `square` or `tv`, and `interface size` one of `small`, `medium`, `large` and `extra large`. A `--scale` on the command line opens the first game at that preset over a size you gave.
 
 Sizes are in GB of a billion bytes. A path is the rest of its line, its spaces at either end dropped. A line Snaggles cannot read is skipped and its setting keeps its default, so a settings file never keeps Snaggles from opening.
 
@@ -203,7 +227,7 @@ Quit Snaggles, ⌘Q, the system's own quit and, on Windows and Linux, the window
 
 ## Building it
 
-Snaggles is the `snaggles` target, built with `SNAGGLETOOTH_BUILD_SNAGGLES`, which is on when Snaggletooth is the top-level project. It needs SDL3 and Dear ImGui, which the submodules provide; SDL is built with its file dialogs, which give Snaggles the system's own file and folder choosers. To build Snaggles alone — with the tool libraries, `snes_render` and `snes_verify` it runs, and nothing else:
+Snaggles is the `snaggles` target, built with `SNAGGLETOOTH_BUILD_SNAGGLES`, which is on when Snaggletooth is the top-level project. It needs SDL3 and Dear ImGui, which the submodules provide; SDL is built with its file dialogs, which give Snaggles the system's own file and folder choosers. It compiles the game window's shaders as it builds, so it needs the shader tools [Requirements](../../docs/build-and-consume.md#requirements) lists, whatever `SNAGGLETOOTH_GPU_PPU` says. To build Snaggles alone — with the tool libraries, `snes_render` and `snes_verify` it runs, and nothing else:
 
 ```
 cmake -B build -DCMAKE_BUILD_TYPE=Release -DSNAGGLETOOTH_BUILD_SNAGGLES=ON \

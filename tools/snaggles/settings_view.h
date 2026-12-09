@@ -11,10 +11,13 @@
 //   if (did.changed) apply(*did.changed);
 //   if (did.choose) snaggles::askForFile(*did.choose, window);  // `dialogs.h`
 //
-// Play Sound, Window Size and Pause When Snaggles Is in the Background apply at
-// once; while a game is open every other tab, and General above those three, ends with `Changes take effect the next time you
-// open a game.` While a disassembly is open the two thread boxes show checked and
-// dimmed, `On while disassembling.` beside them. A size field reads as the
+// Play Sound, Window Size, Pixel Shape, Interface Size and Pause When Snaggles Is
+// in the Background apply at once; while a game is open every other tab, and
+// General above those five, ends with `Changes take effect the next time you open
+// a game.` Window Size shows `Custom` while the window is at a size the person gave
+// it, and choosing a size, the one shown included, puts the window at it. While a
+// disassembly is open the two thread boxes show checked and dimmed, `On while
+// disassembling.` beside them. A size field reads as the
 // `--disasm-*` options do (`player::parseGigabytes`) and Stop After as whole
 // seconds; a field that does not read is underlined in red with what it takes and
 // changes nothing.
@@ -36,6 +39,7 @@ struct SettingsView {
   bool gameOpen = false;
   bool disassembling = false;
   unsigned cores = 1;  // the machine's cores, the most the Threads menu offers
+  bool customSize = false;  // the window is at a size the person gave it, not a preset
 };
 
 // The text in the window's typed fields, kept by the caller between drawings, and
@@ -52,10 +56,13 @@ struct SettingsEdits {
 struct SettingsActions {
   std::optional<Settings> changed;  // the settings after what the person changed
   std::optional<Ask> choose;        // a file or folder chooser asked for
+  std::optional<unsigned> preset;   // a Window Size chosen, which the window takes even where the setting is that size
 };
 
 // What one drawing put where, for a caller that reads it back: every sentence and
-// label it drew, in order, and each control's rectangle by its label.
+// label it drew, and what each pop-up menu shows, in order; and each control's
+// rectangle by its label, and each choice of an open pop-up menu by its label, a
+// space and the choice: `Pixel Shape: TV`.
 struct SettingsLayout {
   SettingsTab tab = SettingsTab::General;  // the tab drawn
   std::vector<std::string> said;

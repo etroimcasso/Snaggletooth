@@ -153,6 +153,8 @@ A pad is read by **where its buttons sit** rather than by the letters printed on
 
 The keyboard and a pad on one port add together, so a hand on each is one player.
 
+A key held with a modifier is not that key: while Control, Shift, Alt (Option) or Command, left or right, is down and the mapping gives it to no button, the keyboard holds no button, so `Alt+Return` does not press Start. A modifier key the mapping gives to a button is that button ([pad-config.md §2](../../docs/pad-config.md#2-the-keyboard)).
+
 Command and `R` on a Mac, Control and `R` everywhere else, is the console's reset button. The cartridge starts again from its reset vector with work RAM and its save as they were, the way it does on the console. A run replayed from a script or recorded to one leaves the button alone, since a script has no word for it.
 
 Command and `P` on a Mac, Control and `P` everywhere else, is the pause chord: under `--disasm` it stops the game and resumes it ([When the buffer reaches its ceilings](#when-the-buffer-reaches-its-ceilings)).
@@ -305,13 +307,53 @@ The time left is what the last tree the session wrote spent in the step this one
 
 A tree being made when the close is asked for is given up at its next step, since the last tree is made from the whole run after it, and the two commands of one already written are not begun; the run says `quit during a mid-session tree: skipped it, the final tree covers the whole session`.
 
+## A window of any size
+
+`snes_player`'s window is each frame's texels times `--scale`, as above. A host that lets the person size its window — [Snaggles](../snaggles/README.md#the-game-window) — hands its session a fit (`SessionHooks::fit` in `run.h`), and the picture is fitted to the window whatever size it is: 256 pixels across to the picture's lines, at the pixel shape the fit names, as large as the window holds under the host's band, centered, black around it. The shape is square, or the width a television gave a pixel — 8:7 on a 60 Hz console and 2950000:2128137, about 1.386, on a 50 Hz one, each worked from the console's dot clock (`fit.h`). A hi-res frame's texels are half as wide and an interlaced frame's half as tall, in the same rectangle a normal frame fills.
+
+Each pixel of the window shows the texels it covers, by area: a pixel inside one texel shows that texel, and a pixel across a boundary shows the two mixed by the share of it each covers. At a whole number of pixels a texel every pixel lies inside one texel, and the picture is the nearest copy. The window is drawn at the display's own pixels where the host makes it with `SDL_WINDOW_HIGH_PIXEL_DENSITY`.
+
+The window follows a preset — the picture times a whole multiple — until the person drags an edge, and from then on keeps their size. Full screen is the same fit to the screen, and what stood before it stands after it.
+
+```cpp
+player::SessionHooks hooks;
+hooks.fit = player::Fit{
+    .shape = player::PixelShape::Television, .interfaceScale = 1.0f, .followsScale = true, .follow = std::nullopt};
+player::GameSession session(options, hooks);
+// ... prepare and build as `run.h` shows ...
+SDL_Window* window = SDL_CreateWindow(title, width, height, session.windowFlags() | SDL_WINDOW_RESIZABLE |
+                                                                SDL_WINDOW_HIGH_PIXEL_DENSITY);
+if (auto refused = session.open(window)) return refuse(*refused);
+session.setScale(4u);                               // the preset 4x, held from now on
+session.setPixelShape(player::PixelShape::Square);  // from the next present
+session.setInterfaceScale(1.25f);                   // the panel and the host's overlay a quarter larger
+if (!session.preset()) { /* the person sized the window */ }
+```
+
+| Call | What it does |
+|---|---|
+| `Fit::shape`, `setPixelShape` | The pixel shape; a window at a preset takes the new shape's size at once. |
+| `Fit::interfaceScale`, `setInterfaceScale` | What is drawn over the game — the disassembly's panel and the host's overlay — as a factor of Dear ImGui's own size in the window's points. |
+| `Fit::followsScale` | The window opens held to `--scale` as a preset; off, it opens at the size the host made it, as a size of the person's. |
+| `setScale` | Chooses a preset; in full screen the window takes it once full screen ends. |
+| `preset` | The preset standing, or nothing once the person sized the window. |
+| `windowFollow`, `Fit::follow` | What the window is held to — its preset, a size of the person's and its full screen — answered by one session and handed to the next that opens over the same window. |
+
+The fitted picture is drawn on the GPU. Under `--gpu-ppu` the GPU device's present draws it through the fitted draw's pipeline (`FitPipeline` in `fit_gpu.h`). Otherwise the session opens a GPU device for the picture and draws through SDL's `gpu` renderer with the fitted draw's render state (`FitState`). Where no device or renderer opens, the picture is drawn through SDL's default renderer with SDL's pixel-art filter, close to the fitted draw and not the same, and the run says so whatever `--quiet` says —
+
+```
+no GPU device for the picture: <reason>; drawn with SDL's pixel-art filter
+```
+
+A device that refuses the fitted draw's pipeline under `--gpu-ppu` is said once, `the GPU device cannot draw the fitted picture: <reason>`, and its present copies the picture as `snes_player`'s does. `fitPicture` in `fit.h` computes the same drawing on the CPU, operation for operation, and the GPU suite holds both draws to it pixel for pixel.
+
 ## What it is built on
 
 The library draws on the CPU only while a frame observer is set (`snaggletooth/snes/video_frame.h`), so the tool sets one, or under `--gpu-ppu` hands the machine its GPU device and sets a timeline observer instead, which is told of each frame once the device has drawn it. The library hands each finished frame over as the frame's vertical blank begins, and the frame goes to the window, the recording and the table in turn before the machine runs on; under [`--emulation-thread`](#the-machine-on-its-own-thread) the window's share of that is a copy left for the window's thread. The controllers are read after that frame's wait rather than before it and presented there, ahead of the frame's auto-read, so what you are holding is sampled immediately ahead of the moment the console latches it, and the script records it as that frame's line ([input-script.md §2](../../docs/input-script.md#2-frames)). The sound is taken from the machine between frames, a quarter of a frame at a time, and handed straight to the device.
 
 The mapping is `snaggletooth_player_pads`, which holds no reference to any windowing library and opens no device: it turns a controller's reported state into the `Joypad` the machine takes. The rate arithmetic in `display.h` is the same kind of thing — it is handed what a panel reports and answers with the rate to pace by, when each frame of that pacing is owed, and the rate to open a device at, so all of it is checked by the suite. Every call that touches a real device is in this tool.
 
-The player, `snes_gpu_verify` and the GPU suite are the targets that link SDL. They are built when `SNAGGLETOOTH_BUILD_PLAYER` and `SNAGGLETOOTH_BUILD_TOOLS` are both on — the default for a top-level build — and takes SDL from a parent build that already defines `SDL3::SDL3`, or from the pinned submodule at `third_party/sdl`, built statically with the subsystems a window, a speaker and a gamepad do not need switched off. The library itself never links SDL.
+The player, `snes_gpu_verify` and the GPU suite are the targets that link SDL. They are built when `SNAGGLETOOTH_BUILD_PLAYER` and `SNAGGLETOOTH_BUILD_TOOLS` are both on — the default for a top-level build — and takes SDL from a parent build that already defines `SDL3::SDL3`, or from the pinned submodule at `third_party/sdl`, built statically with the subsystems a window, a speaker and a gamepad do not need switched off. The library itself never links SDL. The player and Snaggles compile the fitted draw's three shader stages at build time into `snaggletooth_player_fit`, so their build needs the shader tools whatever `SNAGGLETOOTH_GPU_PPU` says ([build-and-consume.md §Requirements](../../docs/build-and-consume.md#requirements)).
 
 The panel over a stopped game is drawn with [Dear ImGui](https://github.com/ocornut/imgui), built from the pinned submodule at `third_party/imgui` into the player alone, through SDL's renderer or, under `--gpu-ppu`, in a pass the GPU device's present opens for it (`SdlGpuDevice::setOverlay`), set for the panel's own presents alone, so a present of a running game is the device's as it is without the panel. A build with the player off needs no checkout of it, and a configure of the player without one stops and names the command that fetches it. The panel's suite, `snaggletooth_player_tests`, draws and clicks it in a Dear ImGui context with no window and no backend.
 

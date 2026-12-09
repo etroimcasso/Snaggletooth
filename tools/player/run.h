@@ -43,7 +43,8 @@
 // the display's own pixels, and sets a fit:
 //
 //   player::SessionHooks hooks;
-//   hooks.fit = player::Fit{.shape = player::PixelShape::Television, .interfaceScale = 1.0f, .followsScale = true};
+//   hooks.fit = player::Fit{
+//       .shape = player::PixelShape::Television, .interfaceScale = 1.0f, .followsScale = true, .follow = std::nullopt};
 //   player::GameSession session(options, hooks);
 //   ...
 //   SDL_Window* window = SDL_CreateWindow(title, width, height, session.windowFlags() | SDL_WINDOW_RESIZABLE |
@@ -121,6 +122,11 @@ struct Fit {
   // The window opens held to `RunOptions::scale` as a preset. Off, it is left at
   // the size the host made it, as a size of the person's.
   bool followsScale = true;
+  // What the window is held to as the session opens, in `followsScale`'s place: a
+  // window that carries on from a session before (`GameSession::windowFollow`) or
+  // from the host's own drawing keeps its preset, its size of the person's and its
+  // full screen. The window is in full screen where this says it is.
+  std::optional<WindowFollow> follow;
 };
 
 // What a host adds to a session; every member is optional, and a session with
@@ -306,6 +312,10 @@ class GameSession {
   // nothing once the person sized the window; without one the scale. Nothing
   // before `open`.
   [[nodiscard]] std::optional<unsigned> preset() const;
+  // With a fit, what the window is held to as it stands, for a host that keeps the
+  // window past the session and hands it to the next (`Fit::follow`). Nothing
+  // without a fit or before `open`.
+  [[nodiscard]] std::optional<WindowFollow> windowFollow() const;
   [[nodiscard]] SessionStatus status() const;
   // The resolved reset and pause chords of the run's mapping; empty before `build`.
   [[nodiscard]] HotkeyMap hotkeys() const;

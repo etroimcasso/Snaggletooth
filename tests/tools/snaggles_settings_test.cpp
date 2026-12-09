@@ -1,9 +1,11 @@
 // Snaggles's settings: the file's form and its defaults, a line that does not
-// read, the run options a game takes from the settings, the launch's command line
-// over them and what of it is written, and the recent list.
+// read, the window's size, full screen, the pixel shape and the interface size, the
+// run options a game takes from the settings, the launch's command line over them
+// and what of it is written, and the recent list.
 
 #include <algorithm>
 #include <string>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -32,6 +34,11 @@ Settings everyChanged() {
   s.interlace = player::Interlace::Bob;
   s.sound = false;
   s.windowSize = 5;
+  s.windowWidth = 1000.5f;
+  s.windowHeight = 700.0f;
+  s.fullScreen = true;
+  s.pixelShape = player::PixelShape::Television;
+  s.interfaceSize = InterfaceSize::ExtraLarge;
   s.pauseInBackground = true;
   s.mapping = "/maps/mine.snagpad";
   s.replay = Replay::Folder;
@@ -101,6 +108,11 @@ TEST(SnagglesSettings, TheDefaultFileIsTheForm) {
             "interlaced games = weave\n"
             "sound = on\n"
             "window size = 3\n"
+            "window width = automatic\n"
+            "window height = automatic\n"
+            "full screen = off\n"
+            "pixel shape = square\n"
+            "interface size = medium\n"
             "pause in background = off\n"
             "[controls]\n"
             "mapping = automatic\n"
@@ -142,6 +154,9 @@ TEST(SnagglesSettings, AFileRoundTrips) {
   const Settings changed = everyChanged();
   const std::string text = writeSettings(changed);
   EXPECT_EQ(parseSettings(text), changed);
+  EXPECT_NE(text.find("window size = 5\nwindow width = 1000.5\nwindow height = 700\nfull screen = on\n"
+                      "pixel shape = tv\ninterface size = extra large\n"),
+            std::string::npos);
   EXPECT_NE(text.find("ram = 1.5\n"), std::string::npos);
   EXPECT_NE(text.find("files = 0.25\n"), std::string::npos);
   EXPECT_NE(text.find("snapshots = 20.000000001\n"), std::string::npos);
@@ -171,6 +186,11 @@ TEST(SnagglesSettings, ALineThatDoesNotReadLeavesTheDefault) {
       "sound = loud\n"
       "window size = 7\n"
       "window size = 0\n"
+      "window width = wide\n"
+      "window height = 0\n"
+      "full screen = yes\n"
+      "pixel shape = round\n"
+      "interface size = huge\n"
       "pause in background = sometimes\n"
       "this line has no equals sign\n"
       "[controls]\n"
@@ -197,6 +217,92 @@ TEST(SnagglesSettings, ALineThatDoesNotReadLeavesTheDefault) {
       "game =\n"
       "film = /x.sfc\n");
   EXPECT_EQ(read, Settings{});
+}
+
+TEST(SnagglesSettings, TheWindowsSizeTheShapeAndTheInterfaceSizeAreReadAndWritten) {
+  const Settings read = parseSettings(
+      "[general]\n"
+      "window size = 4\n"
+      "window width = 812.5\n"
+      "window height = 640\n"
+      "full screen = on\n"
+      "pixel shape = tv\n"
+      "interface size = small\n");
+  EXPECT_EQ(read.windowSize, 4u);
+  ASSERT_TRUE(read.windowWidth.has_value());
+  ASSERT_TRUE(read.windowHeight.has_value());
+  EXPECT_EQ(*read.windowWidth, 812.5f);
+  EXPECT_EQ(*read.windowHeight, 640.0f);
+  EXPECT_TRUE(read.fullScreen);
+  EXPECT_EQ(read.pixelShape, player::PixelShape::Television);
+  EXPECT_EQ(read.interfaceSize, InterfaceSize::Small);
+  // Each interface size is read as the file writes it, and is its factor.
+  const std::vector<std::pair<std::string, InterfaceSize>> sizes{{"small", InterfaceSize::Small},
+                                                                 {"medium", InterfaceSize::Medium},
+                                                                 {"large", InterfaceSize::Large},
+                                                                 {"extra large", InterfaceSize::ExtraLarge}};
+  for (const auto& [name, size] : sizes) {
+    Settings s;
+    s.interfaceSize = size;
+    EXPECT_NE(writeSettings(s).find("interface size = " + name + "\n"), std::string::npos) << name;
+    EXPECT_EQ(parseSettings("[general]\ninterface size = " + name + "\n").interfaceSize, size) << name;
+  }
+  EXPECT_EQ(interfaceFactor(InterfaceSize::Small), 0.8f);
+  EXPECT_EQ(interfaceFactor(InterfaceSize::Medium), 1.0f);
+  EXPECT_EQ(interfaceFactor(InterfaceSize::Large), 1.25f);
+  EXPECT_EQ(interfaceFactor(InterfaceSize::ExtraLarge), 1.5f);
+  // A size stands on both sides or not at all, read or written.
+  const Settings one = parseSettings("[general]\nwindow width = 900\n");
+  EXPECT_FALSE(one.windowWidth.has_value());
+  EXPECT_FALSE(one.windowHeight.has_value());
+  Settings half;
+  half.windowHeight = 500.0f;
+  EXPECT_NE(writeSettings(half).find("window width = automatic\nwindow height = automatic\n"), std::string::npos);
+  // `automatic` puts a side back.
+  EXPECT_FALSE(parseSettings("[general]\nwindow width = 900\nwindow height = 600\nwindow width = automatic\n")
+                   .windowWidth.has_value());
+  // The size, full screen, the shape and the interface size each change only
+  // themselves.
+  Settings before;
+  Settings after = before;
+  after.pixelShape = player::PixelShape::Television;
+  Launch none;
+  Settings saved;
+  takeChanges(saved, none, before, after);
+  Settings expected;
+  expected.pixelShape = player::PixelShape::Television;
+  EXPECT_EQ(saved, expected);
+  EXPECT_EQ(runOptionsFor(after, "g.sfc", std::nullopt).scale, runOptionsFor(before, "g.sfc", std::nullopt).scale);
+}
+
+TEST(SnagglesSettings, AScaleOnTheCommandLineReplacesAKeptSize) {
+  Settings saved;
+  saved.windowSize = 3;
+  saved.windowWidth = 900.0f;
+  saved.windowHeight = 700.0f;
+  Launch launch = launchOf(commandLine({"game.sfc", "--scale", "2"}));
+  const Settings shown = overlay(saved, launch);
+  EXPECT_EQ(shown.windowSize, 2u);
+  EXPECT_FALSE(shown.windowWidth.has_value()) << "the launch's first game opens at the preset";
+  EXPECT_FALSE(shown.windowHeight.has_value());
+  EXPECT_EQ(applyCommandLine(shown, commandLine({"game.sfc", "--scale", "2"})).scale, 2u);
+  // Nothing of it is written while the launch's option stands.
+  EXPECT_EQ(writeSettings(saved).find("window size = 2"), std::string::npos);
+  EXPECT_NE(writeSettings(saved).find("window width = 900\nwindow height = 700\n"), std::string::npos);
+  // A preset the person chooses is theirs, and clears the kept size.
+  Settings chosen = shown;
+  chosen.windowSize = 4;
+  takeChanges(saved, launch, shown, chosen);
+  EXPECT_EQ(saved.windowSize, 4u);
+  EXPECT_FALSE(saved.windowWidth.has_value());
+  EXPECT_FALSE(saved.windowHeight.has_value());
+  EXPECT_TRUE(launch.given.empty());
+  // Without the option the kept size stands over the preset.
+  Settings kept;
+  kept.windowWidth = 900.0f;
+  kept.windowHeight = 700.0f;
+  const Settings plain = overlay(kept, launchOf(commandLine({"game.sfc", "--mute"})));
+  EXPECT_EQ(plain.windowWidth, std::optional<float>(900.0f));
 }
 
 TEST(SnagglesSettings, TheRunOptionsFollowTheSettings) {

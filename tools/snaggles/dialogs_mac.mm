@@ -2,7 +2,8 @@
 // may make as they choose it, with the open panel's New Folder button; a game
 // chosen with no window under the chooser, a panel of its own beside the menu bar
 // rather than a modal one that holds the menus until it is answered; and a window
-// that floats over Snaggles's others, as an inspector does.
+// that floats over Snaggles's others, as an inspector does, a full-screen game's
+// among them.
 
 #include "snaggles/dialogs.h"
 
@@ -83,6 +84,8 @@ void floatOverSnaggles(SDL_Window* window) {
   if (floating == nil) return;
   floating.level = NSFloatingWindowLevel;
   floating.hidesOnDeactivate = YES;
+  // It shows over a game's window in full screen, in that window's own space.
+  floating.collectionBehavior |= NSWindowCollectionBehaviorFullScreenAuxiliary;
 }
 
 }  // namespace snaggletooth::snaggles

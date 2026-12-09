@@ -83,6 +83,8 @@ The default puts the four face buttons where they sit on a pad rather than where
 
 The keyboard is always in play, so a person with a pad in one hand and a hand on the keyboard is one player: both feed the port, and a button either of them holds is held.
 
+A key held with a modifier is not that key. While Control, Shift, Alt (Option on a Mac) or Command (the Windows or Super key elsewhere), left or right, is held and the mapping gives it to no button, the keyboard holds no button at all: `Alt+Return` does not press Start, and `Cmd+P` does not press whatever `P` holds. A modifier key the mapping gives to a button is that button, held with the other keys as any key is. Nothing is held back or delayed: what the keyboard holds is worked from the keys down at that moment.
+
 ## 3. The gamepad
 
 ```
@@ -228,7 +230,7 @@ const snaggletooth::Joypad held = snaggletooth::player::padFromGamepad(input, ma
 machine.setJoypad(snaggletooth::JoypadPort::One, held);
 ```
 
-`resolve` takes the pad's family and the four letters it prints, and answers the mapping for that pad. `padFromGamepad` turns a `PadInput` — the pad's state as the application that owns the device reports it — into the `Joypad` the machine takes. `padFromKeyboard` does the same for the keys held down, and `either` adds two together for a port they share.
+`resolve` takes the pad's family and the four letters it prints, and answers the mapping for that pad. `padFromGamepad` turns a `PadInput` — the pad's state as the application that owns the device reports it — into the `Joypad` the machine takes. `padFromKeyboard` does the same for the keys held down; its form that also takes the modifier keys holds no button while one of them the mapping does not use is down, as [The keyboard](#2-the-keyboard) describes, and is the form the player reads the keyboard through. `either` adds two together for a port they share.
 
 Nothing in the library opens a device, reads an event or touches a file: it holds no reference to any windowing or input library, and an application supplies the state. The machine's own `Button`, `Joypad` and `JoypadPort` are the [machine's](snes-machine.md#the-controller-ports).
 

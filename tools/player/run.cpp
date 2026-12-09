@@ -579,8 +579,8 @@ class Player final : public FramePort {
   // renderer or texture here. False, with `error` the line the run prints, where the
   // window cannot be drawn into.
   //
-  // With a fit the window is the host's size or the preset's (`Fit::followsScale`)
-  // and stays whatever size it is given; each present fits the picture to it. The
+  // With a fit the window is the host's size or the preset's (`Fit::followsScale`),
+  // or held as `Fit::follow` holds it, and stays whatever size it is given; each present fits the picture to it. The
   // renderer is SDL's `gpu` renderer over a device opened here, drawing through the
   // fitted draw's render state, or under --gpu-ppu the device's present draws
   // through the fitted draw's pipeline. Where the device, that renderer or the
@@ -656,7 +656,9 @@ class Player final : public FramePort {
       }
     }
     if (fitted_) {
-      if (hooks_.fit->followsScale) {
+      if (hooks_.fit->follow) {
+        follow_ = *hooks_.fit->follow;
+      } else if (hooks_.fit->followsScale) {
         setWindowSize(follow_.choose(scale_, lines_, aspect(), 0u));
       } else {
         int width = 0;
@@ -714,6 +716,11 @@ class Player final : public FramePort {
   // once the person sized the window; without one the scale.
   [[nodiscard]] std::optional<unsigned> preset() const noexcept {
     return fitted_ ? follow_.preset : std::optional<unsigned>(scale_);
+  }
+
+  // With a fit, what the window is held to.
+  [[nodiscard]] std::optional<WindowFollow> windowFollow() const noexcept {
+    return fitted_ ? std::optional<WindowFollow>(follow_) : std::nullopt;
   }
 
   // With a fit, from inside a loop of the system's that holds the window's thread:
@@ -1847,6 +1854,10 @@ void GameSession::setInterfaceScale(float factor) {
 
 std::optional<unsigned> GameSession::preset() const {
   return player_ ? player_->preset() : std::nullopt;
+}
+
+std::optional<WindowFollow> GameSession::windowFollow() const {
+  return player_ ? player_->windowFollow() : std::nullopt;
 }
 
 SessionStatus GameSession::status() const {

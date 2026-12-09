@@ -49,6 +49,20 @@
 // utility window kept above the game's — or a window attached to the game's, over
 // its picture. At the end of each session the close commits what it wrote.
 //
+// The game's window takes any size and full screen, the picture fitted to it at
+// the display's own pixels (`player::SessionHooks::fit`, `fit.h`): at a Window Size
+// preset the window is the picture times a whole multiple and follows it; once the
+// person drags an edge the window keeps their size, which Snaggles keeps between
+// launches once it has stood for half a second and opens the next window at; and a
+// game opens in full screen where the last one was left in it. Full screen is View
+// ▸ Enter Full Screen (⌘Return) and the window's green button on the Mac, View ▸ Full
+// Screen (F11, and Alt+Return) on Windows and Linux. In full screen
+// the Mac's system hides the menu bar, Windows's menu is taken off the window, and
+// Linux's menu bar is not drawn; every key still works. Pixel Shape and Interface
+// Size apply at once. Away from the Mac the empty window is held the same way
+// between games, and a window made again for a game drawn the other way keeps its
+// size, its place and its full screen.
+//
 // Options given on the command line override the settings for the first game,
 // which opens at launch where an image or a disassembly's folder was given
 // (`settings.h`). Every game opens at 100 percent speed, or Unlimited where the
@@ -154,7 +168,10 @@ class App {
   // A game to open once the one running, if any, has ended: the running one is
   // closed as Stop closes it, its disassembly finishing in full first.
   void queue(player::RunOptions options, Recent entry);
-  [[nodiscard]] player::SessionHooks hooks();
+  // The session's hooks: the fitted picture at the settings' pixel shape and
+  // interface size, the window carried on as `carried` holds it where it is given,
+  // and otherwise held to the preset unless the person's size is kept.
+  [[nodiscard]] player::SessionHooks hooks(const std::optional<player::WindowFollow>& carried);
 
   // The disassembly in `folder`, opened as `project.h` checks it; a folder with a
   // tree and no `.snagdism` file asks for the game it was made from.
@@ -178,9 +195,34 @@ class App {
   void openEmptyState();
   void closeEmptyState();
   void paintEmptyState();
-  // The empty window at the picture's size for the Window Size setting, Linux's
-  // menu bar above it.
-  void sizeEmptyWindow();
+  // What the empty window is held to at launch: the person's kept size, or the
+  // Window Size preset.
+  void startEmptyFollow();
+
+  // ---- the game's window: its size, full screen and the picture's shape ----
+
+  // The pixel's aspect at the settings' shape, for the window's sizes before a game
+  // says its region: PAL's where the settings name PAL, NTSC's otherwise.
+  [[nodiscard]] player::PixelAspect aspect() const;
+  [[nodiscard]] bool fullScreen() const;
+  // The preset the window is held to, or nothing at a size of the person's.
+  [[nodiscard]] std::optional<unsigned> currentPreset() const;
+  // Linux's menu bar's height over the window in points, where it is drawn.
+  [[nodiscard]] unsigned bandPoints() const;
+  // The window's smallest size, the picture at 1× in the narrowest shape the
+  // setting allows, and the band; set where it changed, outside full screen.
+  void limitWindow();
+  // The window's events Snaggles follows whoever has the game: full screen begun
+  // and ended, kept in the settings, Windows's menu taken off and put back; with no
+  // game, the empty window's size and full screen.
+  void watchWindow(const SDL_Event& event);
+  void toggleFullScreen();
+  // The preset `scale` chosen, the window held to it.
+  void applyPreset(unsigned scale);
+  // A size of the person's that has stood for half a second, or at once where
+  // `now`, kept in the settings; a preset standing clears it. Nothing in full
+  // screen.
+  void keepWindowSize(bool now);
 
   // While the person drags a window's edge the system's own loop holds the main
   // thread, and SDL sends that window's expose event each 60th of a second from
@@ -247,7 +289,15 @@ class App {
   // The empty state, away from the Mac.
   SDL_Renderer* emptyRenderer_ = nullptr;
   std::unique_ptr<player::PanelHost> emptyHost_;
-  float emptyTop_ = 0.0f;  // Linux's menu bar's height over the empty state
+  float emptyTop_ = 0.0f;  // Linux's menu bar's height over the empty state, 0 in full screen
+  // What the window is held to away from the Mac while no game has it; a game's
+  // session takes it on and hands it back.
+  player::WindowFollow emptyFollow_;
+
+  float barPoints_ = 0.0f;  // Linux's menu bar's height, in points, last drawn
+  std::optional<player::WindowSize> minimum_;  // the window's smallest size, as last set
+  std::optional<player::WindowSize> seen_;     // a size of the person's not yet kept
+  std::uint64_t seenAt_ = 0;                   // and when it was first seen
 };
 
 }  // namespace snaggletooth::snaggles

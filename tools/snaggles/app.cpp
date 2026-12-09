@@ -1,6 +1,7 @@
 #include "snaggles/app.h"
 
 #include <algorithm>
+#include <cmath>
 #include <exception>
 #include <iostream>
 #include <span>
@@ -25,9 +26,15 @@
 namespace snaggletooth::snaggles {
 namespace {
 
-// A progressive frame's size, which a game's window opens at times the scale.
-constexpr unsigned kWidth = 256u;
+// A progressive frame's lines, which a game's window opens at times the scale.
 constexpr unsigned kShortHeight = 224u;
+
+// The window the person may size and put in full screen, drawn at the display's
+// own pixels.
+constexpr SDL_WindowFlags kGameWindow = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
+
+// How long a size of the person's stands before it is kept.
+constexpr std::uint64_t kKeepSizeNanos = 500'000'000u;
 
 // Snaggles's own windows, in points.
 constexpr int kSettingsWidth = 680;
@@ -50,6 +57,23 @@ constexpr const char* kClosingNote = "The game will close when done.";
 // A chord as the menus carry it, its key as SDL names it.
 MenuChord menuChordOf(const player::Chord& chord) {
   return MenuChord{.modifiers = chord.modifiers, .key = SDL_GetScancodeName(static_cast<SDL_Scancode>(chord.key))};
+}
+
+// A key pressed as the menus name a chord: its modifiers and its key as SDL
+// names it.
+MenuChord pressedChord(const SDL_KeyboardEvent& key) {
+  std::uint8_t modifiers = 0;
+  if ((key.mod & SDL_KMOD_CTRL) != 0) modifiers |= player::kModifierCtrl;
+  if ((key.mod & SDL_KMOD_ALT) != 0) modifiers |= player::kModifierAlt;
+  if ((key.mod & SDL_KMOD_SHIFT) != 0) modifiers |= player::kModifierShift;
+  if ((key.mod & SDL_KMOD_GUI) != 0) modifiers |= player::kModifierCmd;
+  return MenuChord{.modifiers = modifiers, .key = SDL_GetScancodeName(key.scancode)};
+}
+
+// A size in the window's coordinates, from a kept one in points.
+player::WindowSize keptSize(const Settings& settings) {
+  return player::WindowSize{.width = static_cast<unsigned>(std::lround(*settings.windowWidth)),
+                            .height = static_cast<unsigned>(std::lround(*settings.windowHeight))};
 }
 
 // A refusal's text as an alert's: its line, without the newline that ends it.
@@ -226,7 +250,11 @@ int App::run() {
     if (session_) session_->whileHeld();
   });
   refreshHotkeys();
-  if (thisPlatform() != Platform::Mac) openEmptyState();
+  if (thisPlatform() != Platform::Mac) {
+    startEmptyFollow();
+    openEmptyState();
+    if (window_ != nullptr && shown().fullScreen) SDL_SetWindowFullscreen(window_, true);
+  }
   idle();
   if (!launch_.options.image.empty()) {
     const std::filesystem::path given = std::filesystem::absolute(launch_.options.image);
@@ -259,12 +287,13 @@ int App::run() {
     }
     idle();
   }
+  keepWindowSize(true);
   settings_.close();
   newDisassembly_.close();
   return 0;
 }
 
-player::SessionHooks App::hooks() {
+player::SessionHooks App::hooks(const std::optional<player::WindowFollow>& carried) {
   player::SessionHooks hooks;
   hooks.event = [this](const SDL_Event& event) { return take(event); };
   hooks.idle = [this] { idle(); };
@@ -274,12 +303,15 @@ player::SessionHooks App::hooks() {
   // SDL starts at launch, before any game, so the pads connected then are announced
   // to Snaggles's own loop; each game takes them as it opens.
   hooks.takeConnectedPads = true;
-  // Linux's menu bar is drawn over every game; the stats window over a game being
-  // disassembled.
   // Linux's menu bar is drawn over every game; the stats over a game being
   // disassembled while they are attached to its window.
   if (thisPlatform() == Platform::Linux || disassembly_) hooks.overlay = [this] { return drawOver(); };
   hooks.closingNote = kClosingNote;
+  const Settings s = shown();
+  hooks.fit = player::Fit{.shape = s.pixelShape,
+                          .interfaceScale = interfaceFactor(s.interfaceSize),
+                          .followsScale = !(s.windowWidth && s.windowHeight),
+                          .follow = carried};
   return hooks;
 }
 
@@ -343,7 +375,23 @@ void App::open(player::RunOptions options, const Recent& entry) {
     alert(quoted(image) + " Can't Be Opened", alertText(text), mac ? nullptr : window_);
     if (!mac) openEmptyState();
   };
-  auto session = std::make_unique<player::GameSession>(options, hooks());
+  // Away from the Mac the window carries on from the empty state. A window made
+  // again for a game drawn on the GPU opens at the size the window had out of full
+  // screen and enters full screen once the game is open, where the window was in it.
+  const Settings s = shown();
+  const bool remade = !mac && (options.gpuPpu || window_ == nullptr);
+  const bool wasFullScreen = remade && fullScreen();
+  std::optional<player::WindowFollow> carried;
+  if (!mac) {
+    carried = emptyFollow_;
+    if (remade) {
+      const player::WindowSize windowed = carried->returning.value_or(carried->asked);
+      carried->asked = windowed;
+      carried->fullScreen = false;
+      carried->returning.reset();
+    }
+  }
+  auto session = std::make_unique<player::GameSession>(options, hooks(carried));
   if (const std::optional<player::Refusal> refused = session->prepare()) return refuse(refused->text);
   // Under a disassembly, a request to close from outside the window starts the
   // disassembly's close and each one after it is answered, as snes_player does.
@@ -356,10 +404,13 @@ void App::open(player::RunOptions options, const Recent& entry) {
     requests_.reset();
     return refuse(refused->text);
   }
-  const player::WindowSize size = player::windowSize(kWidth, kShortHeight, options.scale);
   if (mac) {
+    // At the person's kept size, or the preset's, which the session sets again.
+    const player::WindowSize size = s.windowWidth && s.windowHeight
+                                        ? keptSize(s)
+                                        : player::presetSize(options.scale, kShortHeight, aspect());
     window_ = SDL_CreateWindow(image.stem().string().c_str(), static_cast<int>(size.width),
-                               static_cast<int>(size.height), session->windowFlags());
+                               static_cast<int>(size.height), session->windowFlags() | kGameWindow);
     if (window_ == nullptr) {
       session.reset();
       requests_.reset();
@@ -377,8 +428,11 @@ void App::open(player::RunOptions options, const Recent& entry) {
         SDL_GetWindowPosition(window_, &x, &y);
         SDL_DestroyWindow(window_);
       }
+      const player::WindowSize size = carried->asked.width != 0u && carried->asked.height != 0u
+                                          ? carried->asked
+                                          : player::presetSize(options.scale, kShortHeight, aspect());
       window_ = SDL_CreateWindow(image.stem().string().c_str(), static_cast<int>(size.width),
-                                 static_cast<int>(size.height), 0);
+                                 static_cast<int>(size.height), kGameWindow);
       if (window_ == nullptr) {
         session.reset();
         requests_.reset();
@@ -388,10 +442,13 @@ void App::open(player::RunOptions options, const Recent& entry) {
       }
       SDL_SetWindowPosition(window_, x, y);
       attachMenuBar(window_);
+      // The new window is held as the game takes it, should the game not open.
+      emptyFollow_ = *carried;
     }
     SDL_SetWindowTitle(window_, image.stem().string().c_str());
-    SDL_SetWindowSize(window_, static_cast<int>(size.width), static_cast<int>(size.height));
   }
+  minimum_.reset();
+  limitWindow();
   gameOnGpu_ = options.gpuPpu;
   session_ = std::move(session);
   if (const std::optional<player::Refusal> refused = session_->open(window_)) {
@@ -404,6 +461,7 @@ void App::open(player::RunOptions options, const Recent& entry) {
     return refuse(refused->text);
   }
   running_ = entry.path;
+  if ((mac && s.fullScreen) || wasFullScreen) SDL_SetWindowFullscreen(window_, true);
   if (disassembly_) {
     statsShown_ = true;
     showStats();
@@ -414,6 +472,9 @@ void App::open(player::RunOptions options, const Recent& entry) {
 }
 
 void App::endGame() {
+  keepWindowSize(true);
+  // Away from the Mac the empty state holds the window as the game left it.
+  if (const std::optional<player::WindowFollow> follow = session_->windowFollow()) emptyFollow_ = *follow;
   static_cast<void>(session_->close());
   session_.reset();
   requests_.reset();
@@ -425,14 +486,23 @@ void App::endGame() {
     window_ = nullptr;
   } else {
     if (window_ != nullptr && std::exchange(gameOnGpu_, false)) {
-      // A window the GPU device drew into is made again for the empty state's renderer.
+      // A window the GPU device drew into is made again for the empty state's
+      // renderer, at its size out of full screen and in its place, and enters full
+      // screen where it was in it.
       int x = SDL_WINDOWPOS_UNDEFINED;
       int y = SDL_WINDOWPOS_UNDEFINED;
       SDL_GetWindowPosition(window_, &x, &y);
+      const bool wasFullScreen = fullScreen();
+      emptyFollow_.asked = emptyFollow_.returning.value_or(emptyFollow_.asked);
+      emptyFollow_.fullScreen = false;
+      emptyFollow_.returning.reset();
       SDL_DestroyWindow(window_);
       window_ = nullptr;
       openEmptyState();
-      if (window_ != nullptr) SDL_SetWindowPosition(window_, x, y);
+      if (window_ != nullptr) {
+        SDL_SetWindowPosition(window_, x, y);
+        if (wasFullScreen) SDL_SetWindowFullscreen(window_, true);
+      }
     } else {
       openEmptyState();
     }
@@ -504,6 +574,7 @@ bool App::take(const SDL_Event& event) {
     return true;
   }
   const bool ours = window_ != nullptr && SDL_GetWindowFromEvent(&event) == window_;
+  if (ours) watchWindow(event);
   if (ours && chord(event)) return true;
   // With no game the empty state's context takes the window's events.
   if (ours && !session_ && emptyHost_ != nullptr) {
@@ -520,7 +591,13 @@ bool App::take(const SDL_Event& event) {
 }
 
 bool App::chord(const SDL_Event& event) {
-  if (thisPlatform() == Platform::Mac || event.type != SDL_EVENT_KEY_DOWN || event.key.repeat) return false;
+  if (event.type != SDL_EVENT_KEY_DOWN || event.key.repeat) return false;
+  // The full-screen key is taken before the game sees it, on every platform.
+  if (isFullScreenKey(pressedChord(event.key), thisPlatform())) {
+    command(Command::FullScreen, 0);
+    return true;
+  }
+  if (thisPlatform() == Platform::Mac) return false;
   const SDL_Keymod mod = event.key.mod;
   if ((mod & SDL_KMOD_CTRL) == 0 || (mod & (SDL_KMOD_ALT | SDL_KMOD_SHIFT | SDL_KMOD_GUI)) != 0) return false;
   switch (event.key.scancode) {
@@ -642,10 +719,15 @@ void App::command(Command command, int value) {
     case Command::WindowSize: {
       Settings after = shown();
       after.windowSize = static_cast<unsigned>(value);
+      after.windowWidth.reset();
+      after.windowHeight.reset();
       change(after);
-      if (!session_) sizeEmptyWindow();
+      applyPreset(after.windowSize);
       break;
     }
+    case Command::FullScreen:
+      toggleFullScreen();
+      break;
     default:
       break;
   }
@@ -707,10 +789,25 @@ void App::change(const Settings& after) {
   const Settings before = shown();
   takeChanges(saved_, launchSettings_, before, after);
   const Settings now = shown();
-  // Play Sound and Window Size apply at once; the rest applies to the next game.
-  if (session_) {
-    if (now.sound != before.sound) session_->setMute(!now.sound);
-    if (now.windowSize != before.windowSize) session_->setScale(now.windowSize);
+  // Play Sound, Pixel Shape and Interface Size apply at once, and Window Size where
+  // the person chose one (`applyPreset`); the rest applies to the next game.
+  if (session_ && now.sound != before.sound) session_->setMute(!now.sound);
+  if (now.pixelShape != before.pixelShape) {
+    // A smaller window is allowed before the window takes the new shape's size, and
+    // a larger one is required once it has (`limitWindow`).
+    if (now.pixelShape == player::PixelShape::Square) limitWindow();
+    if (session_) {
+      session_->setPixelShape(now.pixelShape);
+    } else if (window_ != nullptr && emptyRenderer_ != nullptr) {
+      if (const std::optional<player::WindowSize> size = emptyFollow_.shaped(kShortHeight, aspect(), bandPoints())) {
+        SDL_SetWindowSize(window_, static_cast<int>(size->width), static_cast<int>(size->height));
+      }
+    }
+  }
+  if (now.interfaceSize != before.interfaceSize) {
+    const float factor = interfaceFactor(now.interfaceSize);
+    if (session_) session_->setInterfaceScale(factor);
+    if (emptyHost_ != nullptr) emptyHost_->scaleText(factor);
   }
   if (!session_ && now.mapping != before.mapping) refreshHotkeys();
   // The typed fields take the new values at the next drawing.
@@ -745,6 +842,8 @@ void App::idle() {
   paintStats();
   followBackground();
   if (!session_) paintEmptyState();
+  limitWindow();
+  keepWindowSize(false);
 }
 
 MenuState App::menuState() const {
@@ -760,7 +859,9 @@ MenuState App::menuState() const {
   }
   state.statsShown = state.disassembling && statsShown_;
   state.statsAttached = saved_.statsAttached;
-  state.scale = shown().windowSize;
+  state.hasWindow = window_ != nullptr;
+  state.fullScreen = fullScreen();
+  state.scale = currentPreset();
   state.recent = recentEntries(saved_.recent);
   if (!hotkeys_.pause.empty()) state.pauseChord = menuChordOf(hotkeys_.pause.front());
   if (!hotkeys_.reset.empty()) state.resetChord = menuChordOf(hotkeys_.reset.front());
@@ -812,7 +913,8 @@ void App::paintSettings() {
   settings_.drawnAt = now;
   const SettingsView view{.gameOpen = session_ != nullptr,
                           .disassembling = session_ && session_->status().disassembling,
-                          .cores = static_cast<unsigned>(std::max(SDL_GetNumLogicalCPUCores(), 1))};
+                          .cores = static_cast<unsigned>(std::max(SDL_GetNumLogicalCPUCores(), 1)),
+                          .customSize = !currentPreset().has_value()};
   settings_.host->begin();
   const SettingsActions did = drawSettings(shown(), settingsEdits_, view);
   SDL_SetRenderDrawColor(settings_.renderer, 28, 28, 32, 255);
@@ -820,6 +922,7 @@ void App::paintSettings() {
   settings_.host->end(settings_.renderer);
   SDL_RenderPresent(settings_.renderer);
   if (did.changed) change(*did.changed);
+  if (did.preset) applyPreset(*did.preset);
   if (did.choose) {
     const bool file = *did.choose == Ask::Mapping || *did.choose == Ask::ReplayScript;
     if (file) {
@@ -941,11 +1044,14 @@ bool App::makeDisassembly(const std::filesystem::path& game, const std::filesyst
 
 float App::drawOver() {
   float band = 0.0f;
-  if (thisPlatform() == Platform::Linux) {
+  if (thisPlatform() == Platform::Linux && !fullScreen()) {
     const DrawnBar bar = drawMenuBar(drawnBar_);
     // A command is taken between two runs of the machine, as a chord is.
     if (bar.chosen) pushCommand(bar.chosen->command, bar.chosen->value);
-    band = bar.height;
+    barPoints_ = bar.height;
+    // The window's context is sized in points; the band is the window's pixels.
+    const float density = SDL_GetWindowPixelDensity(window_);
+    band = bar.height * (density > 0.0f ? density : 1.0f);
   }
   if (disassembly_ && statsShown_ && saved_.statsAttached) drawAttached();
   return band;
@@ -1030,16 +1136,28 @@ void App::paintStats() {
 
 // ---- the empty state, away from the Mac ------------------------------------------
 
+void App::startEmptyFollow() {
+  const Settings s = shown();
+  emptyFollow_ = player::WindowFollow{};
+  if (s.windowWidth && s.windowHeight) {
+    emptyFollow_.asked = keptSize(s);
+  } else {
+    static_cast<void>(emptyFollow_.choose(s.windowSize, kShortHeight, aspect(), 0u));
+  }
+}
+
 void App::openEmptyState() {
-  const player::WindowSize size = player::windowSize(kWidth, kShortHeight, shown().windowSize);
   if (window_ == nullptr) {
-    window_ = SDL_CreateWindow("Snaggles", static_cast<int>(size.width), static_cast<int>(size.height), 0);
+    window_ = SDL_CreateWindow("Snaggles", static_cast<int>(emptyFollow_.asked.width),
+                               static_cast<int>(emptyFollow_.asked.height), kGameWindow);
     if (window_ == nullptr) {
       std::cerr << "a window can't be opened: " << SDL_GetError() << "\n";
       quit_ = true;
       return;
     }
     attachMenuBar(window_);
+    minimum_.reset();
+    limitWindow();
   }
   SDL_SetWindowTitle(window_, "Snaggles");
   if (emptyRenderer_ == nullptr) emptyRenderer_ = SDL_CreateRenderer(window_, nullptr);
@@ -1055,9 +1173,10 @@ void App::openEmptyState() {
       std::cerr << "the window's menus and buttons can't be drawn: " << e.what() << "\n";
       return;
     }
+    // The window draws at the display's density, so the text is sized in points.
+    emptyHost_->sizeInPoints();
   }
-  emptyHost_->scaleText(player::panelTextScale(shown().windowSize));
-  sizeEmptyWindow();
+  emptyHost_->scaleText(interfaceFactor(shown().interfaceSize));
 }
 
 void App::closeEmptyState() {
@@ -1066,22 +1185,15 @@ void App::closeEmptyState() {
   emptyRenderer_ = nullptr;
 }
 
-void App::sizeEmptyWindow() {
-  if (window_ == nullptr || session_) return;
-  const player::WindowSize size = player::windowSize(kWidth, kShortHeight, shown().windowSize);
-  SDL_SetWindowSize(window_, static_cast<int>(size.width),
-                    static_cast<int>(size.height) + static_cast<int>(emptyTop_ + 0.5f));
-  if (emptyHost_ != nullptr) emptyHost_->scaleText(player::panelTextScale(shown().windowSize));
-}
-
 void App::paintEmptyState() {
   if (emptyHost_ == nullptr || emptyRenderer_ == nullptr) return;
   emptyHost_->begin();
   float top = 0.0f;
-  if (thisPlatform() == Platform::Linux) {
+  if (thisPlatform() == Platform::Linux && !fullScreen()) {
     const DrawnBar bar = drawMenuBar(drawnBar_);
     if (bar.chosen) pushCommand(bar.chosen->command, bar.chosen->value);
     top = bar.height;
+    barPoints_ = bar.height;
   }
   const std::optional<MenuCommand> chosen = drawEmptyState(recentTitles(saved_.recent), top);
   if (chosen) pushCommand(chosen->command, chosen->value);
@@ -1091,8 +1203,133 @@ void App::paintEmptyState() {
   SDL_RenderPresent(emptyRenderer_);
   if (top != emptyTop_) {
     emptyTop_ = top;
-    sizeEmptyWindow();
+    // A window at a preset grows by the menu bar, and shrinks by it in full screen.
+    if (const std::optional<player::WindowSize> size = emptyFollow_.shaped(kShortHeight, aspect(), bandPoints())) {
+      SDL_SetWindowSize(window_, static_cast<int>(size->width), static_cast<int>(size->height));
+    }
   }
+}
+
+// ---- the game's window: its size, full screen and the picture's shape ---------------
+
+player::PixelAspect App::aspect() const {
+  const Settings s = shown();
+  return player::pixelAspect(s.pixelShape, s.region == "pal" ? Region::Pal : Region::Ntsc);
+}
+
+bool App::fullScreen() const {
+  return window_ != nullptr && (SDL_GetWindowFlags(window_) & SDL_WINDOW_FULLSCREEN) != 0u;
+}
+
+std::optional<unsigned> App::currentPreset() const {
+  if (session_) return session_->preset();
+  if (thisPlatform() != Platform::Mac) return emptyFollow_.preset;
+  const Settings s = shown();
+  if (s.windowWidth && s.windowHeight) return std::nullopt;
+  return s.windowSize;
+}
+
+unsigned App::bandPoints() const {
+  if (thisPlatform() != Platform::Linux || fullScreen()) return 0u;
+  return static_cast<unsigned>(std::lround(barPoints_));
+}
+
+void App::limitWindow() {
+  if (window_ == nullptr || fullScreen()) return;
+  // The narrowest picture the shape gives is NTSC's, whichever region a game turns
+  // out to be, so no preset is ever under the smallest size.
+  const player::PixelAspect narrowest = player::pixelAspect(shown().pixelShape, Region::Ntsc);
+  player::WindowSize least = player::presetSize(1u, kShortHeight, narrowest);
+  least.height += bandPoints();
+  if (minimum_ == least) return;
+  minimum_ = least;
+  SDL_SetWindowMinimumSize(window_, static_cast<int>(least.width), static_cast<int>(least.height));
+}
+
+void App::watchWindow(const SDL_Event& event) {
+  if (event.type == SDL_EVENT_WINDOW_ENTER_FULLSCREEN || event.type == SDL_EVENT_WINDOW_LEAVE_FULLSCREEN) {
+    const bool entered = event.type == SDL_EVENT_WINDOW_ENTER_FULLSCREEN;
+    // On Windows the menu comes off the window once it is the monitor's, so the
+    // picture has the whole screen; it was put back before full screen was left.
+    if (entered) showMenuBar(window_, false);
+    saved_.fullScreen = entered;
+    save();
+    shownMenus_.reset();
+  }
+  if (session_) return;
+  // With no game the empty window follows its preset as a game's window does.
+  if (event.type == SDL_EVENT_WINDOW_RESIZED) {
+    if (!fullScreen() && event.window.data1 > 0 && event.window.data2 > 0) {
+      emptyFollow_.resized(player::WindowSize{.width = static_cast<unsigned>(event.window.data1),
+                                              .height = static_cast<unsigned>(event.window.data2)});
+    }
+  } else if (event.type == SDL_EVENT_WINDOW_ENTER_FULLSCREEN) {
+    emptyFollow_.entered();
+  } else if (event.type == SDL_EVENT_WINDOW_LEAVE_FULLSCREEN) {
+    if (const std::optional<player::WindowSize> size = emptyFollow_.left(kShortHeight, aspect(), bandPoints())) {
+      SDL_SetWindowSize(window_, static_cast<int>(size->width), static_cast<int>(size->height));
+    }
+  }
+}
+
+void App::toggleFullScreen() {
+  if (window_ == nullptr) return;
+  const bool on = fullScreen();
+  // Windows works out the window's size out of full screen with its menu on it.
+  if (on) showMenuBar(window_, true);
+  SDL_SetWindowFullscreen(window_, !on);
+}
+
+void App::applyPreset(unsigned scale) {
+  seen_.reset();
+  if (session_) {
+    session_->setScale(scale);
+    return;
+  }
+  if (window_ == nullptr) return;
+  const player::WindowSize size = emptyFollow_.choose(scale, kShortHeight, aspect(), bandPoints());
+  if (!emptyFollow_.fullScreen) SDL_SetWindowSize(window_, static_cast<int>(size.width), static_cast<int>(size.height));
+}
+
+void App::keepWindowSize(bool now) {
+  if (window_ == nullptr || fullScreen()) return;
+  if (currentPreset()) {
+    seen_.reset();
+    // A `--scale` the launch gave is never written, nor does it clear a kept size.
+    const bool launched =
+        launchApplies_ && std::find(launchSettings_.given.begin(), launchSettings_.given.end(), Setting::WindowSize) !=
+                              launchSettings_.given.end();
+    if (!launched && (saved_.windowWidth || saved_.windowHeight)) {
+      saved_.windowWidth.reset();
+      saved_.windowHeight.reset();
+      save();
+    }
+    return;
+  }
+  int width = 0;
+  int height = 0;
+  if (!SDL_GetWindowSize(window_, &width, &height) || width <= 0 || height <= 0) return;
+  const player::WindowSize size{.width = static_cast<unsigned>(width), .height = static_cast<unsigned>(height)};
+  if (saved_.windowWidth && saved_.windowHeight && keptSize(saved_) == size) {
+    seen_.reset();
+    return;
+  }
+  const std::uint64_t at = SDL_GetTicksNS();
+  if (!now) {
+    if (seen_ != size) {
+      seen_ = size;
+      seenAt_ = at;
+      return;
+    }
+    if (at - seenAt_ < kKeepSizeNanos) return;
+  }
+  seen_.reset();
+  // The size is the person's from now on, over a `--scale` the launch gave.
+  saved_.windowWidth = static_cast<float>(width);
+  saved_.windowHeight = static_cast<float>(height);
+  std::erase(launchSettings_.given, Setting::WindowSize);
+  save();
+  shownMenus_.reset();
 }
 
 }  // namespace snaggletooth::snaggles

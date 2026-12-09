@@ -57,7 +57,8 @@ void askForNewFolder(Ask ask, SDL_Window* parent);
 void askForGame(Ask ask, SDL_Window* parent);
 void dismissFreeChooser();
 // `window` floats over Snaggles's other windows while Snaggles is the active
-// application and hides while it is not, as the Mac's inspector windows do.
+// application and hides while it is not, as the Mac's inspector windows do, and
+// shows over a game's window in full screen.
 void floatOverSnaggles(SDL_Window* window);
 #endif
 

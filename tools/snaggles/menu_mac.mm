@@ -143,7 +143,7 @@ NSMenuItem* make(const snaggles::MenuItem& item, NSInteger& tag) {
       break;
   }
   if (item.keys && snaggles::menuCarries(*item.keys, snaggles::Platform::Mac)) {
-    std::string key = item.keys->key;
+    std::string key = item.keys->key == "Return" ? std::string("\r") : item.keys->key;
     for (char& c : key) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     made.keyEquivalent = text(key);
     made.keyEquivalentModifierMask = maskOf(item.keys->modifiers);
@@ -178,6 +178,8 @@ namespace snaggletooth::snaggles {
 void installMenuBar() {
   // The application menu's title is the process's name.
   [[NSProcessInfo processInfo] setProcessName:@"Snaggles"];
+  // View carries the full-screen item, so AppKit adds none of its own to the bar.
+  [[NSUserDefaults standardUserDefaults] registerDefaults:@{@"NSFullScreenMenuItemEverywhere" : @NO}];
   target = [[SnagglesMenuTarget alloc] init];
   [[NSAppleEventManager sharedAppleEventManager] setEventHandler:target
                                                      andSelector:@selector(reopen:withReplyEvent:)
@@ -187,6 +189,11 @@ void installMenuBar() {
 }
 
 void attachMenuBar(SDL_Window* window) { (void)window; }
+
+void showMenuBar(SDL_Window* window, bool shown) {
+  (void)window;
+  (void)shown;
+}
 
 bool applicationActive() { return NSApp.active ? true : false; }
 

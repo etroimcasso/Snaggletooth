@@ -1,6 +1,7 @@
 // Snaggles's views, drawn and clicked in a Dear ImGui context with no backend:
 // the Settings window — each tab's copy, the line a next-game setting carries
-// while a game is open, the boxes and buttons answered, the thread boxes while a
+// while a game is open, the boxes, buttons and pop-up menus answered, the window's
+// size, the pixel shape and the interface size, the thread boxes while a
 // disassembly is open, and a size field that does not read; Linux's drawn menu
 // bar and the window's empty state; the New Disassembly window; the
 // disassembly's stats in their own window and attached to the game's, with the
@@ -10,6 +11,7 @@
 #include <filesystem>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "gtest/gtest.h"
@@ -61,6 +63,19 @@ class Context {
 
   // The mouse placed on the middle of `rect`, pressed and let go over three frames,
   // and what the drawing answered across them.
+  // The pop-up menu labelled `label` opened with a click and its `choice` clicked,
+  // on the General tab, and what the drawing answered.
+  SettingsActions pick(const Settings& shown, SettingsEdits& edits, const SettingsView& view, const std::string& label,
+                       const std::string& choice) {
+    SettingsLayout layout = tab(SettingsTab::General, shown, edits, view);
+    EXPECT_TRUE(layout.controls[label].drawn()) << label;
+    static_cast<void>(click(shown, edits, view, layout.controls[label]));
+    for (int i = 0; i < 2; ++i) static_cast<void>(frame(shown, edits, view, &layout));
+    const std::string key = label + " " + choice;
+    EXPECT_TRUE(layout.controls[key].drawn()) << key;
+    return click(shown, edits, view, layout.controls[key]);
+  }
+
   SettingsActions click(const Settings& shown, SettingsEdits& edits, const SettingsView& view,
                         const player::PanelRect& rect) {
     ImGuiIO& io = ImGui::GetIO();
@@ -77,6 +92,7 @@ class Context {
   static void merge(SettingsActions& into, const SettingsActions& from) {
     if (from.changed) into.changed = from.changed;
     if (from.choose) into.choose = from.choose;
+    if (from.preset) into.preset = from.preset;
   }
 
   ImGuiContext* context_;
@@ -92,7 +108,7 @@ TEST(SnagglesSettingsView, EachTabDrawsItsCopy) {
   Context context;
   SettingsEdits edits;
   const Settings shown;
-  const SettingsView view{.gameOpen = false, .disassembling = false, .cores = 8};
+  const SettingsView view{.gameOpen = false, .disassembling = false, .cores = 8, .customSize = false};
   struct Tab {
     SettingsTab tab;
     std::vector<std::string> copy;
@@ -142,7 +158,7 @@ TEST(SnagglesSettingsView, TheNextGameLineShowsWhileAGameIsOpen) {
   Context context;
   SettingsEdits edits;
   const Settings shown;
-  const SettingsView view{.gameOpen = true, .disassembling = false, .cores = 8};
+  const SettingsView view{.gameOpen = true, .disassembling = false, .cores = 8, .customSize = false};
   for (const SettingsTab tab : {SettingsTab::General, SettingsTab::Controls, SettingsTab::Recording,
                                 SettingsTab::Performance, SettingsTab::Disassembly, SettingsTab::Diagnostics}) {
     const SettingsLayout layout = context.tab(tab, shown, edits, view);
@@ -161,7 +177,7 @@ TEST(SnagglesSettingsView, ABoxClickedChangesItsSetting) {
   Context context;
   SettingsEdits edits;
   const Settings shown;
-  const SettingsView view{.gameOpen = true, .disassembling = false, .cores = 8};
+  const SettingsView view{.gameOpen = true, .disassembling = false, .cores = 8, .customSize = false};
   SettingsLayout layout = context.tab(SettingsTab::General, shown, edits, view);
   ASSERT_TRUE(layout.controls["Play Sound"].drawn());
   SettingsActions did = context.click(shown, edits, view, layout.controls["Play Sound"]);
@@ -178,12 +194,97 @@ TEST(SnagglesSettingsView, ABoxClickedChangesItsSetting) {
   EXPECT_TRUE(did.changed->commitEachSession);
 }
 
+TEST(SnagglesSettingsView, GeneralShowsThePixelShapeAndTheInterfaceSize) {
+  Context context;
+  SettingsEdits edits;
+  const Settings shown;
+  const SettingsView view{.gameOpen = true, .disassembling = false, .cores = 8, .customSize = false};
+  const SettingsLayout layout = context.tab(SettingsTab::General, shown, edits, view);
+  const auto at = [&](const std::string& text) {
+    return std::find(layout.said.begin(), layout.said.end(), text) - layout.said.begin();
+  };
+  const std::string tv = "TV shows the picture at the width a television gave it.";
+  const std::string panels = thisPlatform() == Platform::Linux
+                                 ? "The size of the menu bar and the panels Snaggles draws over the game."
+                                 : "The size of the panels Snaggles draws over the game.";
+  for (const std::string& text : {std::string("Pixel Shape:"), std::string("Square"), tv,
+                                  std::string("Interface Size:"), std::string("Medium"), panels}) {
+    EXPECT_TRUE(says(layout, text)) << text;
+  }
+  // After Window Size and before Pause When Snaggles Is in the Background, and
+  // under the next-game line, since both apply at once.
+  EXPECT_LT(at("Window Size:"), at("Pixel Shape:"));
+  EXPECT_LT(at("Pixel Shape:"), at(tv));
+  EXPECT_LT(at(tv), at("Interface Size:"));
+  EXPECT_LT(at("Interface Size:"), at(panels));
+  EXPECT_LT(at(panels), at("Pause When Snaggles Is in the Background"));
+  EXPECT_LT(at(kNextGame), at("Pixel Shape:"));
+
+  // Each choice changes its own setting and nothing else.
+  SettingsActions did = context.pick(shown, edits, view, "Pixel Shape:", "TV");
+  ASSERT_TRUE(did.changed.has_value());
+  Settings expected = shown;
+  expected.pixelShape = player::PixelShape::Television;
+  EXPECT_EQ(*did.changed, expected);
+  EXPECT_FALSE(did.preset.has_value());
+  const std::vector<std::pair<std::string, InterfaceSize>> sizes{{"Small", InterfaceSize::Small},
+                                                                 {"Large", InterfaceSize::Large},
+                                                                 {"Extra Large", InterfaceSize::ExtraLarge}};
+  for (const auto& [name, size] : sizes) {
+    did = context.pick(shown, edits, view, "Interface Size:", name);
+    ASSERT_TRUE(did.changed.has_value()) << name;
+    expected = shown;
+    expected.interfaceSize = size;
+    EXPECT_EQ(*did.changed, expected) << name;
+  }
+  // The settings' own values are what the two menus show.
+  Settings other;
+  other.pixelShape = player::PixelShape::Television;
+  other.interfaceSize = InterfaceSize::ExtraLarge;
+  const SettingsLayout shownOther = context.tab(SettingsTab::General, other, edits, view);
+  EXPECT_TRUE(says(shownOther, "TV"));
+  EXPECT_TRUE(says(shownOther, "Extra Large"));
+  EXPECT_FALSE(says(shownOther, "Square"));
+}
+
+TEST(SnagglesSettingsView, WindowSizeReadsCustomAtASizeOfThePersons) {
+  Context context;
+  SettingsEdits edits;
+  Settings shown;
+  shown.windowWidth = 900.0f;
+  shown.windowHeight = 700.0f;
+  const SettingsView custom{.gameOpen = true, .disassembling = false, .cores = 8, .customSize = true};
+  SettingsLayout layout = context.tab(SettingsTab::General, shown, edits, custom);
+  EXPECT_TRUE(says(layout, "Custom"));
+  EXPECT_FALSE(says(layout, "3×"));
+  // The preset the setting already names is chosen again: the window takes it, and
+  // the person's size is gone.
+  SettingsActions did = context.pick(shown, edits, custom, "Window Size:", "3×");
+  ASSERT_TRUE(did.preset.has_value());
+  EXPECT_EQ(*did.preset, 3u);
+  ASSERT_TRUE(did.changed.has_value());
+  Settings expected = shown;
+  expected.windowWidth.reset();
+  expected.windowHeight.reset();
+  EXPECT_EQ(*did.changed, expected);
+  // At a preset the menu shows it.
+  const SettingsView preset{.gameOpen = true, .disassembling = false, .cores = 8, .customSize = false};
+  layout = context.tab(SettingsTab::General, Settings{}, edits, preset);
+  EXPECT_TRUE(says(layout, "3×"));
+  EXPECT_FALSE(says(layout, "Custom"));
+  did = context.pick(Settings{}, edits, preset, "Window Size:", "5×");
+  ASSERT_TRUE(did.preset.has_value());
+  EXPECT_EQ(*did.preset, 5u);
+  ASSERT_TRUE(did.changed.has_value());
+  EXPECT_EQ(did.changed->windowSize, 5u);
+}
+
 TEST(SnagglesSettingsView, ChooseAsksForTheRecordingFolder) {
   Context context;
   SettingsEdits edits;
   Settings shown;
   shown.recordFolder = "/recordings";
-  const SettingsView view{.gameOpen = false, .disassembling = false, .cores = 8};
+  const SettingsView view{.gameOpen = false, .disassembling = false, .cores = 8, .customSize = false};
   SettingsLayout layout = context.tab(SettingsTab::Recording, shown, edits, view);
   EXPECT_TRUE(says(layout, "/recordings"));
   EXPECT_FALSE(says(layout, "None chosen"));
@@ -197,14 +298,14 @@ TEST(SnagglesSettingsView, TheThreadBoxesAreOnWhileDisassembling) {
   Context context;
   SettingsEdits edits;
   const Settings shown;  // both threads off
-  const SettingsView view{.gameOpen = true, .disassembling = true, .cores = 8};
+  const SettingsView view{.gameOpen = true, .disassembling = true, .cores = 8, .customSize = false};
   SettingsLayout layout = context.tab(SettingsTab::Performance, shown, edits, view);
   EXPECT_EQ(std::count(layout.said.begin(), layout.said.end(), "On while disassembling."), 2);
   // Dimmed, so a click changes nothing.
   const SettingsActions did = context.click(shown, edits, view, layout.controls["Draw the Picture on Its Own Thread"]);
   EXPECT_FALSE(did.changed.has_value());
   // Without a disassembly neither line shows and the box answers.
-  const SettingsView plain{.gameOpen = true, .disassembling = false, .cores = 8};
+  const SettingsView plain{.gameOpen = true, .disassembling = false, .cores = 8, .customSize = false};
   layout = context.tab(SettingsTab::Performance, shown, edits, plain);
   EXPECT_FALSE(says(layout, "On while disassembling."));
   const SettingsActions clicked =
@@ -217,7 +318,7 @@ TEST(SnagglesSettingsView, ASizeThatDoesNotReadIsRedAndChangesNothing) {
   Context context;
   SettingsEdits edits;
   const Settings shown;
-  const SettingsView view{.gameOpen = false, .disassembling = false, .cores = 8};
+  const SettingsView view{.gameOpen = false, .disassembling = false, .cores = 8, .customSize = false};
   SettingsLayout layout = context.tab(SettingsTab::Disassembly, shown, edits, view);
   EXPECT_TRUE(edits.seeded);
   EXPECT_EQ(edits.ram, "1");

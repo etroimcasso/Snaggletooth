@@ -17,8 +17,14 @@
 // Window. Windows and Linux have File, Emulation, View and Window, Settings… and
 // Exit (Quit on Linux) at the end of File, and on Windows `&` marks each item's
 // mnemonic. Open Recent lists the recent games, then the recent disassemblies,
-// each newest first, a separator between the two, and Clear Menu last. Nothing
-// here opens a window or reads a key.
+// each newest first, a separator between the two, and Clear Menu last.
+//
+// View holds Window Size, 1× to 6×, the preset standing checked, none checked
+// while the window is at a size of the person's, and every one dimmed in full
+// screen; then the full-screen item: on the Mac Enter Full Screen, Exit Full
+// Screen while in it, ⌘Return; on Windows and Linux Full Screen, checked while in
+// it, F11, and Alt+Return beside it (`isFullScreenKey`).
+// Nothing here opens a window or reads a key.
 
 #include <cstdint>
 #include <optional>
@@ -57,6 +63,7 @@ enum class Command : std::uint8_t {
   Reset,
   Speed,       // `MenuItem::value` is the percent, or 0 for Unlimited
   WindowSize,  // `MenuItem::value` is the multiple, 1 to 6
+  FullScreen,  // the game's window into or out of full screen
   Services,
   Hide,
   HideOthers,
@@ -74,15 +81,21 @@ struct MenuChord {
   friend bool operator==(const MenuChord&, const MenuChord&) = default;
 };
 
-// A chord as the platform's menus show it: `⌘P` and `⌥⌘H` on the Mac, the
-// modifiers in the order Control, Option, Shift, Command; `Ctrl+P` elsewhere, in
+// A chord as the platform's menus show it: `⌘P`, `⌥⌘H` and `⌘↩` on the Mac, the
+// modifiers in the order Control, Option, Shift, Command, and Return as `↩`; `Ctrl+P` elsewhere, in
 // the order Ctrl, Alt, Shift, then Win on Windows and Super on Linux.
 [[nodiscard]] std::string chordLabel(const MenuChord& chord, Platform platform);
 
 // Whether the platform's menu carries `chord` as a key equivalent and acts on it
-// itself: on the Mac, where its key is a single printable character; never on
-// Windows or Linux, where the keys stay with the game's window.
+// itself: on the Mac, where its key is a single printable character or Return;
+// never on Windows or Linux, where the keys stay with the game's window.
 [[nodiscard]] bool menuCarries(const MenuChord& chord, Platform platform);
+
+// Whether a key pressed in the game's window is the full-screen key: Return or
+// Keypad Enter with Command alone held on the Mac, and on Windows and Linux with
+// Alt alone held, and F11 with no modifier held. `pressed.key` is the key as SDL
+// names it: `Return`, `Keypad Enter`, `F11`.
+[[nodiscard]] bool isFullScreenKey(const MenuChord& pressed, Platform platform);
 
 struct MenuItem {
   std::string title;   // empty for a separator
@@ -119,6 +132,8 @@ struct RecentEntry {
 // What the menus are drawn from.
 struct MenuState {
   bool hasGame = false;
+  bool hasWindow = false;   // the game's window is there: with a game on the Mac, always elsewhere
+  bool fullScreen = false;  // that window is in full screen
   bool running = false;    // the game runs: Pause answers
   bool resumable = false;  // the game is stopped and Resume answers (`player::SessionStatus`)
   bool closing = false;    // the game is ending: Stop and Reset are dimmed
@@ -129,7 +144,7 @@ struct MenuState {
   // Close Window closes it, game or no game.
   bool ownWindowFocused = false;
   player::Speed speed;
-  unsigned scale = 3;
+  std::optional<unsigned> scale = 3u;  // the preset standing; nothing at a size of the person's
   std::vector<RecentEntry> recent;  // the recent list, newest first (`recentEntries`)
   std::optional<MenuChord> pauseChord;  // the mapping's first pause chord, which Resume and Pause carry
   std::optional<MenuChord> resetChord;  // and its first reset chord, which Reset carries
