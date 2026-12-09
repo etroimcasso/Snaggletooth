@@ -31,6 +31,11 @@
 //   interlaced games = weave
 //   sound = on
 //   window size = 3
+//   window width = automatic
+//   window height = automatic
+//   full screen = off
+//   pixel shape = square
+//   interface size = medium
 //   pause in background = off
 //   [controls]
 //   mapping = automatic
@@ -68,6 +73,14 @@
 //   game = /path/one.sfc
 //   disassembly = /path/to/a disassembly
 //
+// `window size` is the preset a game's window opens at, the picture times a whole
+// multiple. `window width` and `window height` are a size the person gave the
+// window by hand, in points, which the window opens at in the preset's place; the
+// two stand together or not at all, and choosing a preset sets both back to
+// `automatic`. `full screen` is whether the last game was left in full screen.
+// `pixel shape` is `square` or `tv`, and `interface size` one of `small`,
+// `medium`, `large` and `extra large`.
+//
 // Sizes are in GB of a billion bytes, as the `--disasm-*` options take them; a
 // path is the rest of its line, its spaces at either end dropped. Nothing here
 // opens a file or a window.
@@ -80,6 +93,7 @@
 #include <vector>
 
 #include "player/display.h"
+#include "player/fit.h"
 #include "player/interlace.h"
 #include "player/run_options.h"
 
@@ -110,6 +124,20 @@ enum class Ask : std::uint8_t {
 // recorded script, named outright or found in a folder of them by the game's name.
 enum class Replay : std::uint8_t { Off, Script, Folder };
 
+// The size of what Snaggles draws over the game in its window.
+enum class InterfaceSize : std::uint8_t { Small, Medium, Large, ExtraLarge };
+
+// `size` as a factor of Dear ImGui's own size: 0.8, 1, 1.25 and 1.5.
+[[nodiscard]] constexpr float interfaceFactor(InterfaceSize size) noexcept {
+  switch (size) {
+    case InterfaceSize::Small: return 0.8f;
+    case InterfaceSize::Medium: return 1.0f;
+    case InterfaceSize::Large: return 1.25f;
+    case InterfaceSize::ExtraLarge: return 1.5f;
+  }
+  return 1.0f;
+}
+
 // A game or a disassembly opened recently.
 struct Recent {
   enum class Kind : std::uint8_t { Game, Disassembly };
@@ -135,7 +163,12 @@ struct Settings {
   player::Vsync vsync = player::Vsync::Auto;
   player::Interlace interlace = player::Interlace::Weave;
   bool sound = true;
-  unsigned windowSize = 3;  // the window, in multiples of the picture, 1 to 6
+  unsigned windowSize = 3;  // the window's preset, in multiples of the picture, 1 to 6
+  std::optional<float> windowWidth;   // a size the person gave the window, in points; nothing for the preset
+  std::optional<float> windowHeight;
+  bool fullScreen = false;  // the last game was left in full screen
+  player::PixelShape pixelShape = player::PixelShape::Square;
+  InterfaceSize interfaceSize = InterfaceSize::Medium;
   bool pauseInBackground = false;  // the game pauses while Snaggles is not the active application
   // [controls]
   std::string mapping;  // the controller mapping's file; empty takes the user files' or the built-in one
@@ -179,7 +212,10 @@ enum class Setting : std::uint8_t {
   Vsync,
   Interlace,
   Sound,
-  WindowSize,
+  WindowSize,  // the preset and the person's size together
+  FullScreen,
+  PixelShape,
+  InterfaceSize,
   PauseInBackground,
   Mapping,
   Replay,  // the mode and its path together

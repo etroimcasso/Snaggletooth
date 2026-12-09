@@ -169,6 +169,19 @@ struct KeyboardMap {
 // The twelve buttons the keys held down hold under this mapping.
 [[nodiscard]] Joypad padFromKeyboard(std::span<const KeyId> down, const KeyboardMap& map);
 
+// The same for a keyboard whose modifier keys the application names, where a key
+// held with a modifier is another key than the key alone: while a key of
+// `modifiers` is down that the mapping gives to no button, the keyboard holds no
+// button at all, so Alt+Return is not Return. A modifier key the mapping gives to a
+// button is that button and makes no chord. The answer is worked from the keys
+// down at the moment of the call, and nothing is held back or remembered.
+//
+//   const player::KeyId modifiers[] = {leftControl, rightControl, leftShift, rightShift,
+//                                      leftAlt, rightAlt, leftCommand, rightCommand};
+//   machine.setJoypad(JoypadPort::One, player::padFromKeyboard(down, map, modifiers));
+[[nodiscard]] Joypad padFromKeyboard(std::span<const KeyId> down, const KeyboardMap& map,
+                                     std::span<const KeyId> modifiers);
+
 // Every button either of them holds. A person with a pad in hand and a hand on the
 // keyboard is one player, so the two sources on a port are added rather than one
 // replacing the other.

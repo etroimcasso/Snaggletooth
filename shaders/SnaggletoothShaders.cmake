@@ -1,7 +1,9 @@
 # The shader tools for the platform's GPU shader format, and a compile of one HLSL
 # shader into a header a target includes. A consumer that builds Snaggletooth
-# through add_subdirectory gets the library's own shader compiled this way; one
-# that builds the core another way includes this file and calls:
+# through add_subdirectory gets the GPU PPU's shaders and the player's compiled
+# this way: the library's three passes under SNAGGLETOOTH_GPU_PPU, and the fitted
+# picture's three stages wherever the player or Snaggles is built, whatever that
+# option says. One that builds the core another way includes this file and calls:
 #
 #   snaggletooth_find_shader_tools()
 #   snaggletooth_compile_shader(<target> STEM <name> SRC <shader.hlsl> STAGE <vert|frag|comp>
@@ -11,7 +13,9 @@
 # The format is the platform's: metallib on Apple systems, dxil on Windows, spirv
 # elsewhere. snaggletooth_find_shader_tools finds glslang, spirv-cross, the Metal
 # toolchain and dxc as the format needs them, each a cache entry a build may set,
-# and stops the configure naming the install when one is missing.
+# and stops the configure naming the install when one is missing, and the build
+# that needs none of them: without the GPU PPU's shaders and without the player
+# and Snaggles.
 # snaggletooth_compile_shader adds a command producing
 # <binary dir>/snaggletooth-shaders/snaggletooth/gpu/shaders/<stem>.h from the
 # source through gen_shader.cmake, run again whenever the source or the generator
@@ -22,6 +26,10 @@
 # declares, which the Metal compile needs (gen_shader.cmake says why).
 
 set(SNAGGLETOOTH_SHADERS_DIR "${CMAKE_CURRENT_LIST_DIR}")
+
+# The options of a build that compiles no shader, as each refusal names them.
+set(SNAGGLETOOTH_WITHOUT_SHADERS
+    "-DSNAGGLETOOTH_GPU_PPU=OFF -DSNAGGLETOOTH_BUILD_PLAYER=OFF -DSNAGGLETOOTH_BUILD_SNAGGLES=OFF")
 
 if(APPLE)
   set(SNAGGLETOOTH_SHADER_FORMAT "metallib")
@@ -38,9 +46,9 @@ function(snaggletooth_find_shader_tools)
     list(REVERSE kits)
     find_program(SNAGGLETOOTH_DXC dxc HINTS ${kits})
     if(NOT SNAGGLETOOTH_DXC)
-      message(FATAL_ERROR "dxc was not found: the GPU PPU's shader is compiled with it on Windows. "
-                          "Install the Windows SDK, or set SNAGGLETOOTH_DXC to dxc.exe, or build "
-                          "with -DSNAGGLETOOTH_GPU_PPU=OFF.")
+      message(FATAL_ERROR "dxc was not found: the GPU PPU's shaders and the player's are compiled with it on "
+                          "Windows. Install the Windows SDK, or set SNAGGLETOOTH_DXC to dxc.exe, or build "
+                          "without them: ${SNAGGLETOOTH_WITHOUT_SHADERS}.")
     endif()
     execute_process(COMMAND "${SNAGGLETOOTH_DXC}" --version RESULT_VARIABLE code OUTPUT_QUIET ERROR_QUIET)
     if(NOT code EQUAL 0)
@@ -50,22 +58,23 @@ function(snaggletooth_find_shader_tools)
   endif()
   find_program(SNAGGLETOOTH_GLSLANG NAMES glslang glslangValidator HINTS /opt/homebrew/bin /usr/local/bin)
   if(NOT SNAGGLETOOTH_GLSLANG)
-    message(FATAL_ERROR "glslang was not found: the GPU PPU's shader is compiled with it. "
+    message(FATAL_ERROR "glslang was not found: the GPU PPU's shaders and the player's are compiled with it. "
                         "Install it (brew install glslang; apt install glslang-tools), or set "
-                        "SNAGGLETOOTH_GLSLANG, or build with -DSNAGGLETOOTH_GPU_PPU=OFF.")
+                        "SNAGGLETOOTH_GLSLANG, or build without them: ${SNAGGLETOOTH_WITHOUT_SHADERS}.")
   endif()
   if(SNAGGLETOOTH_SHADER_FORMAT STREQUAL "metallib")
     find_program(SNAGGLETOOTH_SPIRV_CROSS spirv-cross HINTS /opt/homebrew/bin /usr/local/bin)
     if(NOT SNAGGLETOOTH_SPIRV_CROSS)
-      message(FATAL_ERROR "spirv-cross was not found: the GPU PPU's shader reaches Metal through it. "
-                          "Install it (brew install spirv-cross), or set SNAGGLETOOTH_SPIRV_CROSS, or "
-                          "build with -DSNAGGLETOOTH_GPU_PPU=OFF.")
+      message(FATAL_ERROR "spirv-cross was not found: the GPU PPU's shaders and the player's reach Metal "
+                          "through it. Install it (brew install spirv-cross), or set SNAGGLETOOTH_SPIRV_CROSS, "
+                          "or build without them: ${SNAGGLETOOTH_WITHOUT_SHADERS}.")
     endif()
     execute_process(COMMAND xcrun -sdk macosx metal --version RESULT_VARIABLE code OUTPUT_QUIET ERROR_QUIET)
     if(NOT code EQUAL 0)
       message(FATAL_ERROR "The Metal toolchain does not run (xcrun -sdk macosx metal --version exited "
-                          "${code}). Install it with xcodebuild -downloadComponent MetalToolchain, or "
-                          "build with -DSNAGGLETOOTH_GPU_PPU=OFF.")
+                          "${code}): the GPU PPU's shaders and the player's are compiled with it. Install it "
+                          "with xcodebuild -downloadComponent MetalToolchain, or build without them: "
+                          "${SNAGGLETOOTH_WITHOUT_SHADERS}.")
     endif()
   endif()
 endfunction()

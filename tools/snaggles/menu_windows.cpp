@@ -28,6 +28,7 @@ namespace {
 std::vector<snaggles::MenuItem> modelItems;
 HWND attached = nullptr;
 HMENU current = nullptr;
+bool hidden = false;  // the menu is off the window, which is in full screen
 constexpr UINT_PTR kSubclass = 1;
 
 std::wstring wide(const std::string& utf8) {
@@ -91,11 +92,21 @@ void attachMenuBar(SDL_Window* window) {
       SDL_GetPointerProperty(SDL_GetWindowProperties(window), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr));
   if (hwnd == nullptr) return;
   attached = hwnd;
+  hidden = false;
   SetWindowSubclass(hwnd, commands, kSubclass, 0);
   if (current != nullptr) {
     SetMenu(hwnd, current);
     DrawMenuBar(hwnd);
   }
+}
+
+void showMenuBar(SDL_Window* window, bool shown) {
+  const auto hwnd = static_cast<HWND>(
+      SDL_GetPointerProperty(SDL_GetWindowProperties(window), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr));
+  if (hwnd == nullptr || hwnd != attached || hidden == !shown) return;
+  hidden = !shown;
+  SetMenu(hwnd, shown ? current : nullptr);
+  DrawMenuBar(hwnd);
 }
 
 bool applicationActive() {
@@ -108,7 +119,7 @@ bool applicationActive() {
 
 void updateMenuBar(const std::vector<Menu>& bar) {
   const HMENU made = build(bar);
-  if (attached != nullptr) {
+  if (attached != nullptr && !hidden) {
     SetMenu(attached, made);
     DrawMenuBar(attached);
   }

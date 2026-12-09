@@ -10,6 +10,7 @@
 
 #include "imgui.h"
 #include "player/pause.h"
+#include "snaggles/menu.h"
 
 namespace snaggletooth::snaggles {
 namespace {
@@ -20,6 +21,7 @@ struct Drawing {
   Settings after;
   bool changed = false;
   std::optional<Ask> choose;
+  std::optional<unsigned> preset;
   SettingsLayout* layout = nullptr;
   float labels = 0.0f;  // where a labelled control begins, past its label
 };
@@ -71,18 +73,22 @@ void label(Drawing& d, const char* text) {
 
 void gap() { ImGui::Dummy(ImVec2(0.0f, ImGui::GetStyle().ItemSpacing.y)); }
 
-// A pop-up menu of `choices`, showing `shown`; answers the index chosen.
+// A pop-up menu of `choices`, showing `shown`; answers the index chosen. While it
+// is open each choice is recorded as its label, a space and the choice.
 std::optional<int> choice(Drawing& d, const char* text, const char* id, const std::string& shown,
                           const std::vector<std::string>& choices) {
   label(d, text);
   std::optional<int> picked;
-  if (ImGui::BeginCombo(id, shown.c_str())) {
+  const bool open = ImGui::BeginCombo(id, shown.c_str());
+  record(d, text);
+  said(d, shown.c_str());
+  if (open) {
     for (std::size_t i = 0; i < choices.size(); ++i) {
       if (ImGui::Selectable(choices[i].c_str(), choices[i] == shown)) picked = static_cast<int>(i);
+      record(d, std::string(text) + " " + choices[i]);
     }
     ImGui::EndCombo();
   }
-  record(d, text);
   return picked;
 }
 
@@ -163,11 +169,31 @@ void general(Drawing& d, const Settings& s, const SettingsView& view) {
   gap();
   std::vector<std::string> sizes;
   for (unsigned scale = 1u; scale <= 6u; ++scale) sizes.push_back(std::to_string(scale) + "×");
-  const std::string size = std::to_string(s.windowSize) + "×";
+  const std::string size = view.customSize ? std::string("Custom") : std::to_string(s.windowSize) + "×";
   if (const auto picked = choice(d, "Window Size:", "##size", size, sizes)) {
     a.windowSize = static_cast<unsigned>(*picked) + 1u;
+    a.windowWidth.reset();
+    a.windowHeight.reset();
+    d.preset = a.windowSize;
     d.changed = true;
   }
+  gap();
+  const std::vector<std::string> shapes{"Square", "TV"};
+  const bool tv = s.pixelShape == player::PixelShape::Television;
+  if (const auto picked = choice(d, "Pixel Shape:", "##shape", shapes[tv ? 1u : 0u], shapes)) {
+    a.pixelShape = *picked == 1 ? player::PixelShape::Television : player::PixelShape::Square;
+    d.changed = true;
+  }
+  hint(d, "TV shows the picture at the width a television gave it.");
+  gap();
+  const std::vector<std::string> interfaces{"Small", "Medium", "Large", "Extra Large"};
+  if (const auto picked = choice(d, "Interface Size:", "##interface",
+                                 interfaces[static_cast<std::size_t>(s.interfaceSize)], interfaces)) {
+    a.interfaceSize = static_cast<InterfaceSize>(*picked);
+    d.changed = true;
+  }
+  hint(d, thisPlatform() == Platform::Linux ? "The size of the menu bar and the panels Snaggles draws over the game."
+                                            : "The size of the panels Snaggles draws over the game.");
   gap();
   checkbox(d, "Pause When Snaggles Is in the Background", s.pauseInBackground, a.pauseInBackground);
   hint(d, "The game pauses when you switch to another app, and resumes when you come back.");
@@ -328,7 +354,12 @@ SettingsActions drawSettings(const Settings& shown, SettingsEdits& edits, const 
     edits.stopAfter = std::to_string(shown.stopAfter);
     edits.seeded = true;
   }
-  Drawing d{.after = shown, .changed = false, .choose = std::nullopt, .layout = layout, .labels = 0.0f};
+  Drawing d{.after = shown,
+            .changed = false,
+            .choose = std::nullopt,
+            .preset = std::nullopt,
+            .layout = layout,
+            .labels = 0.0f};
   if (layout != nullptr) *layout = SettingsLayout{};
   d.labels = ImGui::GetFontSize() * 11.0f;
 
@@ -366,6 +397,7 @@ SettingsActions drawSettings(const Settings& shown, SettingsEdits& edits, const 
   SettingsActions did;
   if (d.changed && d.after != shown) did.changed = d.after;
   did.choose = d.choose;
+  did.preset = d.preset;
   return did;
 }
 

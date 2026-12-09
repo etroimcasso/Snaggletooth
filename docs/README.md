@@ -27,6 +27,7 @@ The [project README](../README.md) carries the status table — what is live, wh
 | Disassemble a cartridge by playing it | [tools/player/README.md §Disassembling as you play](../tools/player/README.md#disassembling-as-you-play) |
 | Play a game from a menu bar with settings kept between launches, and keep disassemblies as projects with a Git history | [tools/snaggles/README.md](../tools/snaggles/README.md) |
 | Keep a game playing while a menu is open, its window is dragged or an alert is up, in the player, in Snaggles or in a host of your own | [tools/player/README.md §The machine on its own thread](../tools/player/README.md#the-machine-on-its-own-thread) |
+| Show a game in a window of any size or in full screen, the picture fitted by area at square pixels or a television's, in Snaggles or in a host of your own | [tools/player/README.md §A window of any size](../tools/player/README.md#a-window-of-any-size) |
 | Plug in a controller and play a cartridge, or write an input mapping of your own | [pad-config.md](pad-config.md) |
 | Find where your configs and saves are kept, or keep them somewhere else | [user-files.md](user-files.md) |
 | Keep a cartridge's battery save from a program of your own | [snes-machine.md §The save observer](snes-machine.md#the-save-observer) |

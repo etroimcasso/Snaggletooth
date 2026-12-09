@@ -68,7 +68,7 @@ std::string chordLabel(const MenuChord& keys, Platform platform) {
     if ((keys.modifiers & kModifierAlt) != 0u) text += "⌥";
     if ((keys.modifiers & kModifierShift) != 0u) text += "⇧";
     if ((keys.modifiers & kModifierCmd) != 0u) text += "⌘";
-    return text + keys.key;
+    return text + (keys.key == "Return" ? std::string("↩") : keys.key);
   }
   if ((keys.modifiers & kModifierCtrl) != 0u) text += "Ctrl+";
   if ((keys.modifiers & kModifierAlt) != 0u) text += "Alt+";
@@ -78,9 +78,19 @@ std::string chordLabel(const MenuChord& keys, Platform platform) {
 }
 
 bool menuCarries(const MenuChord& keys, Platform platform) {
-  if (platform != Platform::Mac || keys.key.size() != 1u) return false;
+  if (platform != Platform::Mac) return false;
+  if (keys.key == "Return") return true;
+  if (keys.key.size() != 1u) return false;
   const char c = keys.key.front();
   return c > ' ' && c <= '~';
+}
+
+bool isFullScreenKey(const MenuChord& pressed, Platform platform) {
+  const bool mac = platform == Platform::Mac;
+  if (pressed.key == "Return" || pressed.key == "Keypad Enter") {
+    return pressed.modifiers == (mac ? kModifierCmd : kModifierAlt);
+  }
+  return !mac && pressed.key == "F11" && pressed.modifiers == 0u;
 }
 
 std::vector<Menu> menuBar(const MenuState& state, Platform platform) {
@@ -175,12 +185,21 @@ std::vector<Menu> menuBar(const MenuState& state, Platform platform) {
   Menu view{.title = titled("&View", platform), .items = {}};
   MenuItem size = made("&Window Size", Command::None);
   for (unsigned scale = 1u; scale <= kMostScale; ++scale) {
-    MenuItem choice = item(std::to_string(scale) + "×", Command::WindowSize);
+    MenuItem choice = item(std::to_string(scale) + "×", Command::WindowSize, !state.fullScreen);
     choice.value = static_cast<int>(scale);
     choice.checked = state.scale == scale;
     size.submenu.push_back(std::move(choice));
   }
   view.items.push_back(std::move(size));
+  view.items.push_back(separator());
+  if (mac) {
+    view.items.push_back(made(state.fullScreen ? "Exit Full Screen" : "Enter Full Screen", Command::FullScreen,
+                              state.hasWindow, chord(kModifierCmd, "Return")));
+  } else {
+    MenuItem full = made("&Full Screen", Command::FullScreen, state.hasWindow, chord(0u, "F11"));
+    full.checked = state.fullScreen;
+    view.items.push_back(std::move(full));
+  }
   bar.push_back(std::move(view));
 
   // Window.

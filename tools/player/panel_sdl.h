@@ -25,7 +25,14 @@
 // (`stylePanel`) and the platform's UI font (`usePlatformFont`), scaled by the
 // window's pixel density (`SDL_GetWindowPixelDensity`) and by `scaleText`. Each
 // frame draws in the window's points onto its pixels, as many to a point as the
-// window has.
+// window has. A window made with `SDL_WINDOW_HIGH_PIXEL_DENSITY` has more than one
+// pixel to a point, which the frame's drawing already carries, so its host calls
+// `sizeInPoints` once and the text keeps its size in points:
+//
+//   player::PanelHost host{window, renderer, nullptr, SDL_GPU_TEXTUREFORMAT_INVALID};
+//   host.sizeInPoints();   // the window draws at the display's own pixels
+//   host.scaleText(1.25f); // a quarter larger than Dear ImGui's own size, in points
+//
 // Every call makes the host's own context current first, so hosts over two
 // windows live side by side, each taking the events of its own window; every
 // call is made on the thread that made the window.
@@ -52,6 +59,10 @@ class PanelHost {
   // The panel's text and spacing drawn `factor` times Dear ImGui's own size
   // (`panelTextScale`), from the next frame; each call replaces the last.
   void scaleText(float factor);
+  // The text and spacing sized in the window's points whatever its pixel density:
+  // the scale by the density is put to one, from the next frame, and every later
+  // `scaleText` keeps it there.
+  void sizeInPoints();
   void event(const SDL_Event& polled);  // every event the player polls while the panel is up
   void begin();                         // a frame: the caller draws the panel after it
   void end(SDL_Renderer* renderer);     // the renderer's present: the draw data over what was just drawn

@@ -29,7 +29,35 @@
 // destroyed, so the window outlives the session. A window handed over hidden is
 // shown once the renderer is made, which is how a host keeps the window from
 // flashing while the renderer settles; `windowFlags` answers the flags that do
-// so. The window is resized to each frame's shape times the scale.
+// so.
+//
+// The window's size is one of two things. With no `SessionHooks::fit` the window
+// is each frame's own texels times the scale, resized as the frame's shape
+// changes, and the picture is copied to the whole of it. With a fit the picture is
+// fitted to the window, whatever size the window is: it keeps the console's shape,
+// 256 pixels to the picture's lines at the pixel shape asked for, centered, black
+// around it, each output pixel showing the texels it covers by area (`fit.h`). The
+// window then follows a preset, the picture times a whole multiple, until the
+// person gives it a size of their own, and full screen is the same fit to the
+// screen. A host that lets the person size the window makes it resizable and at
+// the display's own pixels, and sets a fit:
+//
+//   player::SessionHooks hooks;
+//   hooks.fit = player::Fit{
+//       .shape = player::PixelShape::Television, .interfaceScale = 1.0f, .followsScale = true, .follow = std::nullopt};
+//   player::GameSession session(options, hooks);
+//   ...
+//   SDL_Window* window = SDL_CreateWindow(title, width, height, session.windowFlags() | SDL_WINDOW_RESIZABLE |
+//                                                                   SDL_WINDOW_HIGH_PIXEL_DENSITY);
+//   if (auto refused = session.open(window)) return refuse(*refused);
+//   session.setScale(4u);                                   // the preset 4x
+//   session.setPixelShape(player::PixelShape::Square);      // from the next present
+//   if (!session.preset()) { /* the person sized the window */ }
+//
+// The fitted picture is drawn on the GPU: under `--gpu-ppu` in the GPU device's
+// present, and otherwise through SDL's `gpu` renderer over a device the session
+// opens for it. Where no such device opens, the picture is drawn through SDL's
+// default renderer with its pixel-art filter, and the run says so.
 //
 // Every call is made on the thread that made the window.
 //
@@ -61,6 +89,7 @@
 #include "SDL3/SDL_init.h"
 #include "SDL3/SDL_video.h"
 #include "player/close_requests.h"
+#include "player/fit.h"
 #include "player/live_disasm.h"
 #include "player/pad_config.h"
 #include "player/run_options.h"
@@ -80,6 +109,25 @@ class PostedPort;
 class EmulationThread;
 struct PostedPicture;
 class FramePort;
+
+// The picture fitted to the window (`SessionHooks::fit`): what the session opens
+// with.
+struct Fit {
+  // The shape a pixel is shown at, until `GameSession::setPixelShape`.
+  PixelShape shape = PixelShape::Square;
+  // The size of what is drawn over the game in its window, the disassembly's
+  // panel and the host's overlay, as a factor of Dear ImGui's own size in the
+  // window's points, until `GameSession::setInterfaceScale`.
+  float interfaceScale = 1.0f;
+  // The window opens held to `RunOptions::scale` as a preset. Off, it is left at
+  // the size the host made it, as a size of the person's.
+  bool followsScale = true;
+  // What the window is held to as the session opens, in `followsScale`'s place: a
+  // window that carries on from a session before (`GameSession::windowFollow`) or
+  // from the host's own drawing keeps its preset, its size of the person's and its
+  // full screen. The window is in full screen where this says it is.
+  std::optional<WindowFollow> follow;
+};
 
 // What a host adds to a session; every member is optional, and a session with
 // none runs as snes_player runs.
@@ -119,6 +167,10 @@ struct SessionHooks {
   // The close panel's last line, what happens once the disassembly's close is
   // done; empty keeps `The application will exit when done.`
   std::string closingNote;
+  // The picture fitted to the window, whatever size the window is, and the window
+  // held to a preset until the person sizes it. Empty, the window is each frame's
+  // own texels times the scale and the picture fills it.
+  std::optional<Fit> fit;
 };
 
 // Where a session's game stands, for a host's menu.
@@ -191,10 +243,13 @@ class GameSession {
   // For a host to call on the window's thread from inside a loop of the system's
   // that holds it. No event is polled. The gamepads are read from their devices
   // (`SDL_UpdateGamepads`), the pads are answered as they stand, and the game's
-  // newest picture is presented where one is new. The keyboard is read as SDL
-  // last heard it, so a host resets it (`SDL_ResetKeyboard`) as such a loop
-  // begins where SDL does not: a key held then drives the game again once it is
-  // pressed again. Nothing where the machine has no thread of its own.
+  // newest picture is presented where one is new. With a fit, where none is new
+  // and the window's pixels are not the size of the last present, the last
+  // picture is presented again, so a stopped game's picture follows a dragged
+  // edge. The keyboard is read as SDL last heard it, so a host resets it
+  // (`SDL_ResetKeyboard`) as such a loop begins where SDL does not: a key held
+  // then drives the game again once it is pressed again. Nothing where the
+  // machine has no thread of its own.
   void whileHeld();
   // The save's last write, the sound's file, the disassembly's close and the
   // run's closing lines; the renderer, the panel and the sound device are
@@ -242,7 +297,25 @@ class GameSession {
   // The sound stopped at once, its device closed, or opened again.
   void setMute(bool mute);
   // The window at `scale` times the frame's own shape, at once; 0 reads as 1.
+  // With a fit, the preset `scale` chosen: the window at the picture times
+  // `scale` at the pixel shape, held to it from then on, and in full screen at
+  // that size once full screen ends.
   void setScale(unsigned scale);
+  // With a fit, the pixel shape from the next present; a window at a preset takes
+  // the new shape's size at once. Nothing without a fit.
+  void setPixelShape(PixelShape shape);
+  // With a fit, the size of what is drawn over the game as `factor` times Dear
+  // ImGui's own (`Fit::interfaceScale`), from the next frame drawn. Nothing
+  // without a fit.
+  void setInterfaceScale(float factor);
+  // The multiple the window is held to: with a fit the preset standing, or
+  // nothing once the person sized the window; without one the scale. Nothing
+  // before `open`.
+  [[nodiscard]] std::optional<unsigned> preset() const;
+  // With a fit, what the window is held to as it stands, for a host that keeps the
+  // window past the session and hands it to the next (`Fit::follow`). Nothing
+  // without a fit or before `open`.
+  [[nodiscard]] std::optional<WindowFollow> windowFollow() const;
   [[nodiscard]] SessionStatus status() const;
   // The resolved reset and pause chords of the run's mapping; empty before `build`.
   [[nodiscard]] HotkeyMap hotkeys() const;
@@ -260,8 +333,8 @@ class GameSession {
   [[nodiscard]] bool closeAsked();
   // With the machine on its own thread: the shape, the newest picture and the
   // device's newest frame the game posted, each taken, shown in the window and
-  // reported presented.
-  void showPosted();
+  // reported presented. True where a picture or a device's frame was shown.
+  bool showPosted();
   // The port the game's side was made over: the window, or the port that posts.
   [[nodiscard]] FramePort& port() const;
 

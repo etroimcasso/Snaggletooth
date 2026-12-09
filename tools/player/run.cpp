@@ -39,6 +39,8 @@
 #include "player/default_snagpad.h"
 #include "player/display.h"
 #include "player/emulation_thread.h"
+#include "player/fit.h"
+#include "player/fit_gpu.h"
 #include "player/frame_port.h"
 #include "player/game_loop.h"
 #include "player/interlace.h"
@@ -392,7 +394,13 @@ class Devices {
     return static_cast<std::uint8_t>(modifiers);
   }
 
+  // The buttons the keyboard holds now. A key held with Control, Shift, Alt or
+  // Command is another key than the key alone and holds no button, unless the
+  // mapping gives that modifier key to a button itself (`padFromKeyboard`).
   [[nodiscard]] snaggletooth::Joypad keysDown() const {
+    static constexpr KeyId kModifiers[] = {SDL_SCANCODE_LCTRL, SDL_SCANCODE_RCTRL, SDL_SCANCODE_LSHIFT,
+                                           SDL_SCANCODE_RSHIFT, SDL_SCANCODE_LALT, SDL_SCANCODE_RALT,
+                                           SDL_SCANCODE_LGUI, SDL_SCANCODE_RGUI};
     std::vector<KeyId> down;
     if (focus_ == nullptr || SDL_GetKeyboardFocus() == focus_) {
       int count = 0;
@@ -401,7 +409,7 @@ class Devices {
         if (state[code]) down.push_back(static_cast<KeyId>(code));
       }
     }
-    return padFromKeyboard(down, keyboard_);
+    return padFromKeyboard(down, keyboard_, kModifiers);
   }
 
   PadConfig config_;
@@ -519,14 +527,19 @@ class Sound {
 // its own is given a `PostedPort` (`emulation_thread.h`), and the session makes
 // these calls from the window's thread with what that port holds. Under --gpu-ppu
 // the window is the GPU device's, and a frame is presented from the device's
-// texture.
+// texture. With a fit (`SessionHooks::fit`) the picture is fitted to the window at
+// each present and the window follows a `WindowFollow`.
 class Player final : public FramePort {
  public:
   // `recorded` is a run read from a script or written to one.
   Player(snaggletooth::Region region, bool recorded, Devices& devices, unsigned scale, Vsync vsync, bool unthrottled,
          SdlGpuDevice* gpu, const std::string& title, const SessionHooks& hooks)
       : hooks_(hooks),
+        region_(region),
         clock_(snaggletooth::consoleClock(region)),
+        fitted_(hooks.fit.has_value()),
+        shape_(hooks.fit ? hooks.fit->shape : PixelShape::Square),
+        interfaceScale_(hooks.fit ? hooks.fit->interfaceScale : 1.0f),
         recorded_(recorded),
         devices_(devices),
         scale_(scale),
@@ -536,13 +549,21 @@ class Player final : public FramePort {
         title_(title) {}
 
   // The renderer and the texture are destroyed and the GPU device gives the window
-  // back; the window itself is the host's.
+  // back; the window itself is the host's. With a fit the fitted draw goes before
+  // what it draws through, and a device the session opened for the renderer goes
+  // after the renderer.
   ~Player() override {
     // The panel first: it draws through the renderer or the device's window.
     panelHost_.reset();
+    fitState_.reset();
     if (texture_ != nullptr) SDL_DestroyTexture(texture_);
     if (renderer_ != nullptr) SDL_DestroyRenderer(renderer_);
-    if (gpu_ != nullptr) gpu_->releaseWindow();
+    if (fitDevice_ != nullptr) SDL_DestroyGPUDevice(fitDevice_);
+    if (gpu_ != nullptr) {
+      gpu_->setPicture({});
+      fitPipeline_.reset();
+      gpu_->releaseWindow();
+    }
   }
 
   Player(const Player&) = delete;
@@ -557,10 +578,19 @@ class Player final : public FramePort {
   // --gpu-ppu the window is the GPU device's, claimed for its presents, and there is no
   // renderer or texture here. False, with `error` the line the run prints, where the
   // window cannot be drawn into.
+  //
+  // With a fit the window is the host's size or the preset's (`Fit::followsScale`),
+  // or held as `Fit::follow` holds it, and stays whatever size it is given; each present fits the picture to it. The
+  // renderer is SDL's `gpu` renderer over a device opened here, drawing through the
+  // fitted draw's render state, or under --gpu-ppu the device's present draws
+  // through the fitted draw's pipeline. Where the device, that renderer or the
+  // state is not made, the renderer is SDL's default one with its pixel-art filter
+  // on the texture, and the run says so.
   [[nodiscard]] bool open(SDL_Window* window, std::string& error) {
     window_ = window;
     if (gpu_ == nullptr) {
-      renderer_ = SDL_CreateRenderer(window_, nullptr);
+      if (fitted_) openFitRenderer();
+      if (renderer_ == nullptr) renderer_ = SDL_CreateRenderer(window_, nullptr);
       if (renderer_ == nullptr) {
         error = std::string("cannot open a window: ") + SDL_GetError();
         return false;
@@ -581,7 +611,9 @@ class Player final : public FramePort {
         error = std::string("cannot make a texture: ") + SDL_GetError();
         return false;
       }
-      SDL_SetTextureScaleMode(texture_, SDL_SCALEMODE_NEAREST);
+      SDL_SetTextureScaleMode(texture_, fitted_ && !fitState_ ? SDL_SCALEMODE_PIXELART : SDL_SCALEMODE_NEAREST);
+      // A fitted picture is drawn whole and opaque, with nothing mixed under it.
+      if (fitted_) SDL_SetTextureBlendMode(texture_, SDL_BLENDMODE_NONE);
     }
     if (unthrottled_) {
       // Vsync off explicitly, since the SDL_RENDER_VSYNC hint can open a renderer with
@@ -607,6 +639,34 @@ class Player final : public FramePort {
         error = "the GPU device cannot present to the window: " + refused;
         return false;
       }
+      if (fitted_) {
+        // The device's present draws the picture through the fitted draw's pipeline,
+        // at the pixel shape as it stands at that present.
+        fitPipeline_ = std::make_unique<FitPipeline>(gpu_->device());
+        gpu_->setPicture([this](const PresentPicture& present) {
+          const bool drawn = fitPipeline_->draw(present.command, present.swapchain, present.format,
+                                                present.swapchainWidth, present.swapchainHeight, present.texture,
+                                                present.width, present.rows, present.top, aspect());
+          if (!drawn && !fitRefused_) {
+            std::cerr << "the GPU device cannot draw the fitted picture: " << fitPipeline_->error() << "\n";
+            fitRefused_ = true;
+          }
+          return drawn;
+        });
+      }
+    }
+    if (fitted_) {
+      if (hooks_.fit->follow) {
+        follow_ = *hooks_.fit->follow;
+      } else if (hooks_.fit->followsScale) {
+        setWindowSize(follow_.choose(scale_, lines_, aspect(), 0u));
+      } else {
+        int width = 0;
+        int height = 0;
+        if (SDL_GetWindowSize(window_, &width, &height) && width > 0 && height > 0) {
+          follow_.asked = WindowSize{.width = static_cast<unsigned>(width), .height = static_cast<unsigned>(height)};
+        }
+      }
     }
     // A host that draws over the picture has the window's context from the start.
     if (hooks_.overlay && !makeHost(error)) return false;
@@ -618,14 +678,72 @@ class Player final : public FramePort {
   [[nodiscard]] const SpeedPlan& opened() const noexcept { return opened_; }
 
   // The window at `scale` times the frame's shape now, and the panel's text with it.
+  // With a fit, the preset `scale` chosen: the window at the picture times `scale`
+  // now, or once full screen ends, and the panel's text left as it is.
   void setScale(unsigned scale) {
     scale = std::max(scale, 1u);
+    if (fitted_) {
+      scale_ = scale;
+      const WindowSize size = follow_.choose(scale_, lines_, aspect(), bandInPoints());
+      if (!follow_.fullScreen) setWindowSize(size);
+      return;
+    }
     if (scale == scale_) return;
     const unsigned width = windowSize_.width / scale_;
     const unsigned height = windowSize_.height / scale_;
     scale_ = scale;
     sizeWindow(windowSize(width, height, scale_));
     if (panelHost_ != nullptr) panelHost_->scaleText(panelTextScale(scale_));
+  }
+
+  // With a fit: the pixel shape from the next present, a window at a preset given
+  // the new shape's size, and a stop's next pass told to present the picture again.
+  void setPixelShape(PixelShape shape) {
+    if (!fitted_ || shape == shape_) return;
+    shape_ = shape;
+    follow();
+    exposed_ = true;
+  }
+
+  // With a fit: what is drawn over the game sized `factor` times Dear ImGui's own.
+  void setInterfaceScale(float factor) {
+    if (!fitted_) return;
+    interfaceScale_ = factor;
+    if (panelHost_ != nullptr) panelHost_->scaleText(interfaceScale_);
+  }
+
+  // The multiple the window is held to: with a fit the preset standing, or nothing
+  // once the person sized the window; without one the scale.
+  [[nodiscard]] std::optional<unsigned> preset() const noexcept {
+    return fitted_ ? follow_.preset : std::optional<unsigned>(scale_);
+  }
+
+  // With a fit, what the window is held to.
+  [[nodiscard]] std::optional<WindowFollow> windowFollow() const noexcept {
+    return fitted_ ? std::optional<WindowFollow>(follow_) : std::nullopt;
+  }
+
+  // With a fit, from inside a loop of the system's that holds the window's thread:
+  // the last picture presented again where the window's pixels are not the size of
+  // the last present, with the host's overlay and a stop's panel over it as a
+  // stop's pass draws them. No event reaches that drawing, and what it answers is
+  // dropped. SDL's `gpu` renderer draws into a buffer the size of the present
+  // before, so a new size is presented twice, the second time into a buffer of
+  // that size.
+  void presentIfResized() {
+    if (!fitted_) return;
+    int width = 0;
+    int height = 0;
+    if (!SDL_GetWindowSizeInPixels(window_, &width, &height)) return;
+    if (width == presentedWidth_ && height == presentedHeight_ && presentedSettled_) return;
+    const bool overlaid = beginOverlay();
+    if (panelUp_ && panelLook_) {
+      if (!overlaid) panelHost_->begin();
+      static_cast<void>(drawPanel(panelLook_(), panelEdits_));
+      presentAgain(true);
+    } else {
+      presentAgain(overlaid);
+    }
   }
 
   // The reset button. A run that is read from a script or written to one has no
@@ -699,21 +817,34 @@ class Player final : public FramePort {
   void show(const Shown& picture) override {
     // The window is this frame's own pixels times the scale, so a nearest-neighbor present
     // makes each source pixel a scale-by-scale block. A frame of a new shape — interlace
-    // turned on, hi-res entered — resizes the window to fit before it is shown.
+    // turned on, hi-res entered — resizes the window to fit before it is shown. With a
+    // fit the window keeps its size and the picture is fitted to it.
     shape(picture.width, picture.height);
     const SDL_Rect rows{0, 0, static_cast<int>(picture.width), static_cast<int>(picture.height)};
     SDL_UpdateTexture(texture_, &rows, picture.pixels, static_cast<int>(picture.width * 4u));
     const SDL_FRect source{0.0f, 0.0f, static_cast<float>(picture.width),
                            static_cast<float>(picture.height)};
     const bool overlaid = beginOverlay();
-    SDL_RenderClear(renderer_);
-    SDL_RenderTexture(renderer_, texture_, &source, pictureRect());
+    if (fitted_) {
+      drawFitted(source);
+    } else {
+      SDL_RenderClear(renderer_);
+      SDL_RenderTexture(renderer_, texture_, &source, pictureRect());
+    }
     if (overlaid) panelHost_->end(renderer_);
     SDL_RenderPresent(renderer_);
     lastSource_ = source;
+    notePresented();
   }
 
+  // With a fit the frame's lines are taken, and a window at a preset is given the
+  // size they ask for.
   void shape(unsigned width, unsigned rows) override {
+    if (fitted_) {
+      if (rows != 0u) lines_ = pictureLines(rows);
+      follow();
+      return;
+    }
     const WindowSize want = windowSize(width, rows, scale_);
     if (want != windowSize_) sizeWindow(want);
   }
@@ -728,6 +859,7 @@ class Player final : public FramePort {
     if (overlaid) gpu_->setOverlay({}, {});
     lastShownWidth_ = width;
     lastShownRows_ = rows;
+    notePresented();
   }
 
   // The pacing, the present's wait for the refresh and the show interval set for
@@ -916,8 +1048,117 @@ class Player final : public FramePort {
     return &pictureRect_;
   }
 
+  // ---- with a fit ----
+
+  // The pixel's aspect at the shape as it stands.
+  [[nodiscard]] PixelAspect aspect() const noexcept { return pixelAspect(shape_, region_); }
+
+  // The host's band in the window's own coordinates: its rows in pixels over the
+  // pixels the window has to a coordinate.
+  [[nodiscard]] unsigned bandInPoints() const {
+    if (top_ == 0u) return 0u;
+    const float density = SDL_GetWindowPixelDensity(window_);
+    if (density <= 0.0f) return top_;
+    return static_cast<unsigned>(std::lround(static_cast<float>(top_) / density));
+  }
+
+  void setWindowSize(WindowSize size) {
+    SDL_SetWindowSize(window_, static_cast<int>(size.width), static_cast<int>(size.height));
+  }
+
+  // A window at a preset given the size the picture's lines, the pixel shape and
+  // the band ask for now, where that is not the size it was last given.
+  void follow() {
+    if (const std::optional<WindowSize> size = follow_.shaped(lines_, aspect(), bandInPoints())) setWindowSize(*size);
+  }
+
+  // A resize, a change of the window's pixels, and full screen begun or ended, each
+  // of the game's window, taken into what the window follows; a stop's next pass
+  // presents the picture again at the new size. A resize reported while the window
+  // system has the window in full screen is the screen's size and is left alone.
+  void followWindow(const SDL_Event& event) {
+    if (event.type < SDL_EVENT_WINDOW_FIRST || event.type > SDL_EVENT_WINDOW_LAST) return;
+    if (event.window.windowID != SDL_GetWindowID(window_)) return;
+    if (event.type == SDL_EVENT_WINDOW_RESIZED) {
+      if ((SDL_GetWindowFlags(window_) & SDL_WINDOW_FULLSCREEN) == 0u && event.window.data1 > 0 &&
+          event.window.data2 > 0) {
+        follow_.resized(WindowSize{.width = static_cast<unsigned>(event.window.data1),
+                                   .height = static_cast<unsigned>(event.window.data2)});
+      }
+    } else if (event.type == SDL_EVENT_WINDOW_ENTER_FULLSCREEN) {
+      follow_.entered();
+    } else if (event.type == SDL_EVENT_WINDOW_LEAVE_FULLSCREEN) {
+      if (const std::optional<WindowSize> size = follow_.left(lines_, aspect(), bandInPoints())) setWindowSize(*size);
+    } else if (event.type != SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) {
+      return;
+    }
+    exposed_ = true;
+  }
+
+  // The picture drawn on the CPU has a GPU device opened for it, SDL's `gpu`
+  // renderer made over the device, and the fitted draw's render state made over
+  // the renderer. Where any of the three is not made, each is released, and the
+  // caller makes SDL's default renderer; the run says why, whatever --quiet says.
+  void openFitRenderer() {
+    std::string reason;
+    fitDevice_ = SDL_CreateGPUDevice(
+        SDL_GPU_SHADERFORMAT_SPIRV | SDL_GPU_SHADERFORMAT_DXIL | SDL_GPU_SHADERFORMAT_METALLIB, false, nullptr);
+    if (fitDevice_ == nullptr) {
+      reason = SDL_GetError();
+    } else {
+      renderer_ = SDL_CreateGPURenderer(fitDevice_, window_);
+      if (renderer_ == nullptr) reason = SDL_GetError();
+    }
+    if (renderer_ != nullptr) fitState_ = FitState::make(renderer_, reason);
+    if (fitState_) return;
+    if (renderer_ != nullptr) SDL_DestroyRenderer(renderer_);
+    renderer_ = nullptr;
+    if (fitDevice_ != nullptr) SDL_DestroyGPUDevice(fitDevice_);
+    fitDevice_ = nullptr;
+    std::cerr << "no GPU device for the picture: " << reason << "; drawn with SDL's pixel-art filter\n";
+  }
+
+  // The renderer's output cleared to black and the texture's part `source` drawn
+  // in the fit rectangle under the host's band: through the fitted draw's render
+  // state, or with the texture's pixel-art filter where there is none.
+  void drawFitted(const SDL_FRect& source) {
+    SDL_SetRenderDrawColor(renderer_, 0, 0, 0, SDL_ALPHA_OPAQUE);
+    SDL_RenderClear(renderer_);
+    int width = 0;
+    int height = 0;
+    if (!SDL_GetCurrentRenderOutputSize(renderer_, &width, &height) || width <= 0 || height <= 0) return;
+    const unsigned pictureWidth = static_cast<unsigned>(source.w);
+    const unsigned pictureRows = static_cast<unsigned>(source.h);
+    if (pictureWidth == 0u || pictureRows == 0u) return;
+    const unsigned outputWidth = static_cast<unsigned>(width);
+    const unsigned outputHeight = static_cast<unsigned>(height);
+    if (fitState_) {
+      fitState_->draw(texture_, pictureWidth, pictureRows, outputWidth, outputHeight, top_, aspect());
+      return;
+    }
+    const FitRect rect = fitRect(outputWidth, outputHeight, top_, pictureLines(pictureRows), aspect());
+    if (rect.width == 0u || rect.height == 0u) return;
+    const SDL_FRect to{static_cast<float>(rect.x), static_cast<float>(rect.y), static_cast<float>(rect.width),
+                       static_cast<float>(rect.height)};
+    SDL_RenderTexture(renderer_, texture_, &source, &to);
+  }
+
+  // With a fit: the window's pixels as a present was made, and whether the present
+  // before it was made at the same size.
+  void notePresented() {
+    if (!fitted_) return;
+    int width = 0;
+    int height = 0;
+    if (!SDL_GetWindowSizeInPixels(window_, &width, &height)) return;
+    presentedSettled_ = width == presentedWidth_ && height == presentedHeight_;
+    presentedWidth_ = width;
+    presentedHeight_ = height;
+  }
+
   // The context over the window, for the disassembly's panel and the host's
-  // overlay. False with `error` set where Dear ImGui's backends do not start.
+  // overlay. False with `error` set where Dear ImGui's backends do not start. With
+  // a fit its text is sized in the window's points at the interface's scale, and
+  // otherwise by the window's scale.
   [[nodiscard]] bool makeHost(std::string& error) {
     try {
       panelHost_ = std::make_unique<PanelHost>(
@@ -927,7 +1168,12 @@ class Player final : public FramePort {
       error = e.what();
       return false;
     }
-    panelHost_->scaleText(panelTextScale(scale_));
+    if (fitted_) {
+      panelHost_->sizeInPoints();
+      panelHost_->scaleText(interfaceScale_);
+    } else {
+      panelHost_->scaleText(panelTextScale(scale_));
+    }
     return true;
   }
 
@@ -941,7 +1187,11 @@ class Player final : public FramePort {
     const unsigned top = band > 0.0f ? static_cast<unsigned>(std::lround(band)) : 0u;
     if (top != top_) {
       top_ = top;
-      sizeWindow(windowSize_);
+      if (fitted_) {
+        follow();
+      } else {
+        sizeWindow(windowSize_);
+      }
     }
     return true;
   }
@@ -963,12 +1213,18 @@ class Player final : public FramePort {
       if (drawn) overlayOnDevice();
       static_cast<void>(gpu_->present(lastShownWidth_, lastShownRows_, top_));
       gpu_->setOverlay({}, {});
+      notePresented();
       return;
     }
-    SDL_RenderClear(renderer_);
-    SDL_RenderTexture(renderer_, texture_, &lastSource_, pictureRect());
+    if (fitted_) {
+      drawFitted(lastSource_);
+    } else {
+      SDL_RenderClear(renderer_);
+      SDL_RenderTexture(renderer_, texture_, &lastSource_, pictureRect());
+    }
     if (drawn) panelHost_->end(renderer_);
     SDL_RenderPresent(renderer_);
+    notePresented();
   }
 
   // Every event waiting, the host's first: one the host takes goes no further.
@@ -978,6 +1234,7 @@ class Player final : public FramePort {
       if (dropped_ != 0u && event.type == dropped_) continue;
       if (hooks_.event && hooks_.event(event)) continue;
       if (panelHost_ != nullptr && (panelUp_ || hooks_.overlay)) panelHost_->event(event);
+      if (fitted_) followWindow(event);
       if (event.type == SDL_EVENT_QUIT || event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
         closed_ = true;
         ++closeAsks_;
@@ -998,7 +1255,21 @@ class Player final : public FramePort {
   }
 
   const SessionHooks& hooks_;
+  snaggletooth::Region region_;
   snaggletooth::ConsoleClock clock_;
+  // With a fit (`SessionHooks::fit`): the picture is fitted to the window.
+  bool fitted_;
+  PixelShape shape_;                // the pixel shape the picture is fitted at
+  float interfaceScale_;            // what is drawn over the game, as a factor of Dear ImGui's own size
+  WindowFollow follow_;             // what the window is held to
+  unsigned lines_ = kShortHeight;   // the picture's lines at the last frame shaped
+  SDL_GPUDevice* fitDevice_ = nullptr;        // the device the `gpu` renderer draws through, opened here
+  std::unique_ptr<FitState> fitState_;        // the fitted draw through that renderer
+  std::unique_ptr<FitPipeline> fitPipeline_;  // under --gpu-ppu, the fitted draw in the device's present
+  bool fitRefused_ = false;         // the pipeline was refused and the run said so
+  int presentedWidth_ = 0;          // the window's pixels at the last present
+  int presentedHeight_ = 0;
+  bool presentedSettled_ = false;   // and the present before it was at that size too
   bool recorded_;                   // the run is read from a script or written to one
   Devices& devices_;
   unsigned scale_;
@@ -1461,7 +1732,7 @@ bool GameSession::step() {
   posted.beginPass();
   player.takeEvents();
   if (posted.padsAsked()) posted.answerPads(scripted_ ? PadPair{} : player.portsHeld());
-  showPosted();
+  static_cast<void>(showPosted());
   // The rate is posted from a frame's end and a stop from after the frame's run, so
   // the title a stop sets is set after the rate's.
   if (const std::optional<PostedRate> told = posted.takeRate()) player.rate(told->text, told->nanos);
@@ -1481,18 +1752,22 @@ bool GameSession::step() {
   return !posted.ended();
 }
 
-void GameSession::showPosted() {
+bool GameSession::showPosted() {
   Player& player = *player_;
   PostedPort& posted = *posted_;
+  bool shown = false;
   if (const std::optional<PostedShape> shape = posted.takeShape()) player.shape(shape->width, shape->rows);
   if (posted.takePicture(*picture_)) {
     player.show(Shown{.pixels = picture_->pixels.data(), .width = picture_->width, .height = picture_->height});
     posted.presented(picture_->sequence);
+    shown = true;
   }
   if (const std::optional<PostedDevice> device = posted.takeDevice()) {
     player.showDevice(device->width, device->rows);
     posted.presented(device->sequence);
+    shown = true;
   }
+  return shown;
 }
 
 void GameSession::whileHeld() {
@@ -1501,7 +1776,9 @@ void GameSession::whileHeld() {
   // read from their devices, and the keyboard is as SDL last heard it.
   if (!scripted_) SDL_UpdateGamepads();
   posted_->answerPads(scripted_ ? PadPair{} : player_->portsHeld());
-  showPosted();
+  // With a fit, a window resized with no new picture has its last one presented
+  // again at the new size.
+  if (!showPosted()) player_->presentIfResized();
 }
 
 void GameSession::requestStop() {
@@ -1567,6 +1844,22 @@ void GameSession::setScale(unsigned scale) {
   if (player_) player_->setScale(options_.scale);
 }
 
+void GameSession::setPixelShape(PixelShape shape) {
+  if (player_) player_->setPixelShape(shape);
+}
+
+void GameSession::setInterfaceScale(float factor) {
+  if (player_) player_->setInterfaceScale(factor);
+}
+
+std::optional<unsigned> GameSession::preset() const {
+  return player_ ? player_->preset() : std::nullopt;
+}
+
+std::optional<WindowFollow> GameSession::windowFollow() const {
+  return player_ ? player_->windowFollow() : std::nullopt;
+}
+
 SessionStatus GameSession::status() const {
   SessionStatus status{.disassembling = live_.has_value(), .running = false, .resumable = false, .closing = closing_};
   if (live_) {
@@ -1607,7 +1900,7 @@ int GameSession::close() {
     thread_->stop();
     thread_->join();
     thread_.reset();
-    showPosted();
+    static_cast<void>(showPosted());
     if (const std::optional<std::uint64_t> held = posted_->takeResumed()) player.resumed(*held);
   }
   machine.setFrameObserver(nullptr);

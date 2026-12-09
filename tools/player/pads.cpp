@@ -211,6 +211,23 @@ Joypad padFromKeyboard(std::span<const KeyId> down, const KeyboardMap& map) {
   return pad;
 }
 
+Joypad padFromKeyboard(std::span<const KeyId> down, const KeyboardMap& map, std::span<const KeyId> modifiers) {
+  for (const KeyId modifier : modifiers) {
+    if (std::find(down.begin(), down.end(), modifier) == down.end()) continue;
+    bool mapped = false;
+    for (const Button button : buttons()) {
+      const std::span<const KeyId> keys = map.keysFor(button);
+      if (std::find(keys.begin(), keys.end(), modifier) != keys.end()) {
+        mapped = true;
+        break;
+      }
+    }
+    // A modifier that is no button makes every key held with it another key.
+    if (!mapped) return Joypad{};
+  }
+  return padFromKeyboard(down, map);
+}
+
 Joypad either(const Joypad& a, const Joypad& b) noexcept {
   Joypad both;
   for (const Button button : buttons()) {

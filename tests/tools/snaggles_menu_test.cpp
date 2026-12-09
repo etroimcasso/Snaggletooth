@@ -1,7 +1,7 @@
 // Snaggles's menus: each platform's menus item for item, what is enabled and
-// checked in each state a game is in, the chords as each platform shows them,
-// which chords the menu takes from the game's window, and the recent list's
-// titles.
+// checked in each state a game is in, full screen and the window's size, the
+// chords as each platform shows them, which chords the menu takes from the game's
+// window, the full-screen key, and the recent list's titles.
 
 #include <string>
 #include <utility>
@@ -91,7 +91,8 @@ TEST(SnagglesMenu, TheMacsMenusItemForItem) {
   EXPECT_EQ(lines(bar[2]), (std::vector<std::string>{"Resume\t⌘P", "Pause\t⌘P", "Stop", "─", "Reset\t⌘R", "─",
                                                       "Speed ▸ 50% 75% 100% 150% 200% 300% ─ Unlimited"}));
   EXPECT_EQ(bar[3].title, "View");
-  EXPECT_EQ(lines(bar[3]), (std::vector<std::string>{"Window Size ▸ 1× 2× 3× 4× 5× 6×"}));
+  EXPECT_EQ(lines(bar[3]),
+            (std::vector<std::string>{"Window Size ▸ 1× 2× 3× 4× 5× 6×", "─", "Enter Full Screen\t⌘↩"}));
   EXPECT_EQ(bar[4].title, "Window");
   EXPECT_EQ(lines(bar[4]), (std::vector<std::string>{"Minimize\t⌘M", "Zoom", "─", "Show Disassembly Stats\t⌘D",
                                                       "Attach Stats to Game Window", "─", "Bring All to Front"}));
@@ -110,7 +111,8 @@ TEST(SnagglesMenu, WindowsAndLinuxMenusItemForItem) {
             (std::vector<std::string>{"&Resume\tCtrl+P", "&Pause\tCtrl+P", "&Stop", "─", "R&eset\tCtrl+R", "─",
                                       "Spee&d ▸ 50% 75% 100% 150% 200% 300% ─ Unlimited"}));
   EXPECT_EQ(windows[2].title, "&View");
-  EXPECT_EQ(lines(windows[2]), (std::vector<std::string>{"&Window Size ▸ 1× 2× 3× 4× 5× 6×"}));
+  EXPECT_EQ(lines(windows[2]),
+            (std::vector<std::string>{"&Window Size ▸ 1× 2× 3× 4× 5× 6×", "─", "&Full Screen\tF11"}));
   EXPECT_EQ(windows[3].title, "&Window");
   EXPECT_EQ(lines(windows[3]), (std::vector<std::string>{"Show Disassembly &Stats\tCtrl+D", "&Attach Stats to Game Window"}));
 
@@ -122,6 +124,8 @@ TEST(SnagglesMenu, WindowsAndLinuxMenusItemForItem) {
                                                         "Close Game\tCtrl+W", "─", "Settings…\tCtrl+,", "─",
                                                         "Quit\tCtrl+Q"}));
   EXPECT_EQ(drawn[1].title, "Emulation");
+  EXPECT_EQ(drawn[2].title, "View");
+  EXPECT_EQ(lines(drawn[2]), (std::vector<std::string>{"Window Size ▸ 1× 2× 3× 4× 5× 6×", "─", "Full Screen\tF11"}));
   EXPECT_EQ(drawn[3].title, "Window");
   EXPECT_EQ(lines(drawn[3]), (std::vector<std::string>{"Show Disassembly Stats\tCtrl+D", "Attach Stats to Game Window"}));
 }
@@ -190,6 +194,91 @@ TEST(SnagglesMenu, TheSpeedAndTheSizeInUseAreChecked) {
   EXPECT_EQ(find(bar, Command::Speed, 0).title, "Unlimited");
   EXPECT_EQ(find(bar, Command::Speed, 75).title, "75%");
   EXPECT_EQ(find(bar, Command::WindowSize, 2).title, "2×");
+}
+
+TEST(SnagglesMenu, ViewCarriesFullScreenWithEachPlatformsKey) {
+  MenuState state;
+  // No window to put in full screen: the Mac with no game.
+  for (const Platform platform : {Platform::Mac, Platform::Windows, Platform::Linux}) {
+    EXPECT_FALSE(find(menuBar(state, platform), Command::FullScreen).enabled) << static_cast<int>(platform);
+  }
+  state.hasWindow = true;
+  const std::vector<Menu> mac = menuBar(state, Platform::Mac);
+  const MenuItem& enter = find(mac, Command::FullScreen);
+  EXPECT_TRUE(enter.enabled);
+  EXPECT_EQ(enter.title, "Enter Full Screen");
+  EXPECT_EQ(enter.chord, "⌘↩");
+  ASSERT_TRUE(enter.keys.has_value());
+  EXPECT_EQ(*enter.keys, (MenuChord{.modifiers = kModifierCmd, .key = "Return"}));
+  EXPECT_TRUE(menuCarries(*enter.keys, Platform::Mac)) << "AppKit carries it as the item's key equivalent";
+  EXPECT_FALSE(enter.checked);
+  for (const Platform platform : {Platform::Windows, Platform::Linux}) {
+    const std::vector<Menu> bar = menuBar(state, platform);
+    const MenuItem& full = find(bar, Command::FullScreen);
+    EXPECT_TRUE(full.enabled);
+    EXPECT_EQ(full.title, platform == Platform::Windows ? "&Full Screen" : "Full Screen");
+    EXPECT_EQ(full.chord, "F11");
+    EXPECT_FALSE(full.checked);
+    ASSERT_TRUE(full.keys.has_value());
+    EXPECT_FALSE(menuCarries(*full.keys, platform)) << "the key stays the game window's";
+  }
+  state.fullScreen = true;
+  const std::vector<Menu> inFullScreen = menuBar(state, Platform::Mac);
+  const MenuItem& exit = find(inFullScreen, Command::FullScreen);
+  EXPECT_EQ(exit.title, "Exit Full Screen");
+  EXPECT_EQ(exit.chord, "⌘↩");
+  EXPECT_FALSE(exit.checked);
+  EXPECT_TRUE(find(menuBar(state, Platform::Windows), Command::FullScreen).checked);
+  EXPECT_TRUE(find(menuBar(state, Platform::Linux), Command::FullScreen).checked);
+}
+
+TEST(SnagglesMenu, CommandReturnOnTheMacAltReturnAndF11Elsewhere) {
+  for (const Platform platform : {Platform::Mac, Platform::Windows, Platform::Linux}) {
+    const int which = static_cast<int>(platform);
+    const bool mac = platform == Platform::Mac;
+    const std::uint8_t held = mac ? kModifierCmd : kModifierAlt;
+    const std::uint8_t other = mac ? kModifierAlt : kModifierCmd;
+    EXPECT_TRUE(isFullScreenKey(MenuChord{.modifiers = held, .key = "Return"}, platform)) << which;
+    EXPECT_TRUE(isFullScreenKey(MenuChord{.modifiers = held, .key = "Keypad Enter"}, platform)) << which;
+    // The other platforms' modifier is another chord, Return alone is the game's,
+    // and the modifier beside another is another chord.
+    EXPECT_FALSE(isFullScreenKey(MenuChord{.modifiers = other, .key = "Return"}, platform)) << which;
+    EXPECT_FALSE(isFullScreenKey(MenuChord{.modifiers = 0, .key = "Return"}, platform)) << which;
+    const std::uint8_t shifted = static_cast<std::uint8_t>(held | kModifierShift);
+    EXPECT_FALSE(isFullScreenKey(MenuChord{.modifiers = shifted, .key = "Return"}, platform)) << which;
+    EXPECT_FALSE(isFullScreenKey(MenuChord{.modifiers = kModifierCtrl, .key = "Return"}, platform)) << which;
+    EXPECT_FALSE(isFullScreenKey(MenuChord{.modifiers = held, .key = "F"}, platform)) << which;
+    EXPECT_FALSE(isFullScreenKey(MenuChord{.modifiers = held, .key = "F11"}, platform)) << which;
+    EXPECT_FALSE(isFullScreenKey(MenuChord{.modifiers = kModifierCtrl, .key = "F11"}, platform)) << which;
+    EXPECT_FALSE(isFullScreenKey(MenuChord{.modifiers = 0, .key = "F10"}, platform)) << which;
+  }
+  EXPECT_TRUE(isFullScreenKey(MenuChord{.modifiers = 0, .key = "F11"}, Platform::Windows));
+  EXPECT_TRUE(isFullScreenKey(MenuChord{.modifiers = 0, .key = "F11"}, Platform::Linux));
+  EXPECT_FALSE(isFullScreenKey(MenuChord{.modifiers = 0, .key = "F11"}, Platform::Mac));
+}
+
+TEST(SnagglesMenu, WindowSizeIsUncheckedAtASizeOfThePersonsAndDimmedInFullScreen) {
+  MenuState state;
+  state.hasGame = true;
+  state.hasWindow = true;
+  state.scale = std::nullopt;
+  for (const Platform platform : {Platform::Mac, Platform::Windows, Platform::Linux}) {
+    const std::vector<Menu> bar = menuBar(state, platform);
+    for (int scale = 1; scale <= 6; ++scale) {
+      EXPECT_FALSE(find(bar, Command::WindowSize, scale).checked) << scale;
+      EXPECT_TRUE(find(bar, Command::WindowSize, scale).enabled) << scale;
+    }
+  }
+  state.scale = 2u;
+  state.fullScreen = true;
+  for (const Platform platform : {Platform::Mac, Platform::Windows, Platform::Linux}) {
+    const std::vector<Menu> bar = menuBar(state, platform);
+    for (int scale = 1; scale <= 6; ++scale) {
+      EXPECT_FALSE(find(bar, Command::WindowSize, scale).enabled) << scale;
+      EXPECT_EQ(find(bar, Command::WindowSize, scale).checked, scale == 2) << scale;
+    }
+    EXPECT_TRUE(find(bar, Command::FullScreen).enabled) << "full screen is left the way it was entered";
+  }
 }
 
 TEST(SnagglesMenu, TheStatsItemFollowsTheDisassembly) {
@@ -305,6 +394,10 @@ TEST(SnagglesMenu, TheChordsTheMenuTakesFromTheGame) {
   EXPECT_FALSE(menuCarries(MenuChord{.modifiers = kModifierCmd, .key = "F5"}, Platform::Mac));
   EXPECT_FALSE(menuCarries(MenuChord{.modifiers = kModifierCmd, .key = "Space"}, Platform::Mac));
   EXPECT_FALSE(menuCarries(MenuChord{.modifiers = kModifierCmd, .key = ""}, Platform::Mac));
+  EXPECT_TRUE(menuCarries(MenuChord{.modifiers = kModifierCmd, .key = "Return"}, Platform::Mac));
+  EXPECT_FALSE(menuCarries(MenuChord{.modifiers = kModifierAlt, .key = "Return"}, Platform::Windows));
+  EXPECT_EQ(chordLabel(MenuChord{.modifiers = kModifierCmd, .key = "Return"}, Platform::Mac), "⌘↩");
+  EXPECT_EQ(chordLabel(MenuChord{.modifiers = kModifierAlt, .key = "Return"}, Platform::Windows), "Alt+Return");
   EXPECT_FALSE(menuCarries(MenuChord{.modifiers = kModifierCtrl, .key = "P"}, Platform::Windows));
   EXPECT_FALSE(menuCarries(MenuChord{.modifiers = kModifierCtrl, .key = "P"}, Platform::Linux));
 }

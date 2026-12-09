@@ -58,7 +58,14 @@ void visitSetting(Setting setting, Visit&& visit) {
     case Setting::Vsync: visit(&Settings::vsync); break;
     case Setting::Interlace: visit(&Settings::interlace); break;
     case Setting::Sound: visit(&Settings::sound); break;
-    case Setting::WindowSize: visit(&Settings::windowSize); break;
+    case Setting::WindowSize:
+      visit(&Settings::windowSize);
+      visit(&Settings::windowWidth);
+      visit(&Settings::windowHeight);
+      break;
+    case Setting::FullScreen: visit(&Settings::fullScreen); break;
+    case Setting::PixelShape: visit(&Settings::pixelShape); break;
+    case Setting::InterfaceSize: visit(&Settings::interfaceSize); break;
     case Setting::PauseInBackground: visit(&Settings::pauseInBackground); break;
     case Setting::Mapping: visit(&Settings::mapping); break;
     case Setting::Replay:
@@ -122,6 +129,23 @@ void readLine(Settings& s, std::string_view section, std::string_view name, std:
       if (const auto size = readWhole(value); size && *size >= 1u && *size <= 6u) {
         s.windowSize = static_cast<unsigned>(*size);
       }
+    } else if (name == "window width" || name == "window height") {
+      std::optional<float>& side = name == "window width" ? s.windowWidth : s.windowHeight;
+      if (value == "automatic") {
+        side.reset();
+      } else if (const auto points = readPoints(value); points && *points >= 1.0f) {
+        side = *points;
+      }
+    } else if (name == "full screen") {
+      if (const auto on = readSwitch(value)) s.fullScreen = *on;
+    } else if (name == "pixel shape") {
+      if (value == "square") s.pixelShape = player::PixelShape::Square;
+      if (value == "tv") s.pixelShape = player::PixelShape::Television;
+    } else if (name == "interface size") {
+      if (value == "small") s.interfaceSize = InterfaceSize::Small;
+      if (value == "medium") s.interfaceSize = InterfaceSize::Medium;
+      if (value == "large") s.interfaceSize = InterfaceSize::Large;
+      if (value == "extra large") s.interfaceSize = InterfaceSize::ExtraLarge;
     } else if (name == "pause in background") {
       if (const auto on = readSwitch(value)) s.pauseInBackground = *on;
     }
@@ -206,7 +230,8 @@ void readLine(Settings& s, std::string_view section, std::string_view name, std:
 const std::vector<Setting>& allSettings() {
   static const std::vector<Setting> every = {
       Setting::Region,        Setting::Vsync,        Setting::Interlace,   Setting::Sound,
-      Setting::WindowSize,    Setting::PauseInBackground, Setting::Mapping,      Setting::Replay,      Setting::Record,
+      Setting::WindowSize,    Setting::FullScreen,   Setting::PixelShape,  Setting::InterfaceSize,
+      Setting::PauseInBackground, Setting::Mapping,  Setting::Replay,      Setting::Record,
       Setting::RecordFolder,  Setting::PictureThread, Setting::SoundThread, Setting::Gpu,
       Setting::GitRepository, Setting::CommitEachSession, Setting::Ram,   Setting::Files,
       Setting::Snapshots,     Setting::BufferFolder, Setting::Threads,     Setting::ResumeAt,
@@ -231,6 +256,11 @@ Settings parseSettings(std::string_view text) {
     const std::size_t equals = line.find('=');
     if (equals == std::string_view::npos) continue;
     readLine(settings, section, trim(line.substr(0, equals)), trim(line.substr(equals + 1u)));
+  }
+  // The person's size is both sides or neither.
+  if (!settings.windowWidth || !settings.windowHeight) {
+    settings.windowWidth.reset();
+    settings.windowHeight.reset();
   }
   return settings;
 }
@@ -262,6 +292,15 @@ std::string writeSettings(const Settings& s) {
                                                                    : "off");
   line("sound", switchText(s.sound));
   line("window size", std::to_string(s.windowSize));
+  const bool sized = s.windowWidth && s.windowHeight;
+  line("window width", pointsText(sized ? s.windowWidth : std::nullopt));
+  line("window height", pointsText(sized ? s.windowHeight : std::nullopt));
+  line("full screen", switchText(s.fullScreen));
+  line("pixel shape", s.pixelShape == player::PixelShape::Television ? "tv" : "square");
+  line("interface size", s.interfaceSize == InterfaceSize::Small    ? "small"
+                         : s.interfaceSize == InterfaceSize::Large  ? "large"
+                         : s.interfaceSize == InterfaceSize::ExtraLarge ? "extra large"
+                                                                        : "medium");
   line("pause in background", switchText(s.pauseInBackground));
   out += "[controls]\n";
   line("mapping", s.mapping.empty() ? "automatic" : s.mapping);
