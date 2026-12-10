@@ -22,7 +22,7 @@ extern "C" {
 
 /* The version of this header's declarations: 1 for the first, one more each time a function or
  * a struct field is added. snag_api_version() answers the one the library was built with. */
-#define SNAG_API_VERSION 2u
+#define SNAG_API_VERSION 3u
 
 #if defined(_WIN32)
 #  if defined(SNAG_BUILD)
@@ -222,19 +222,57 @@ SNAG_API uint32_t snag_snes_step(snag_snes* snes);
 SNAG_API snag_status snag_snes_beam(const snag_snes* snes, uint16_t* hpos, uint16_t* vpos,
                                     uint8_t* field);
 
-/* Puts a controller in a port, or with a NULL `pad` takes it out, which is how the machine starts.
- * The program sees it as it sees a real one, through the auto-read once a frame and through the
- * serial ports whenever it clocks them, so a pad presented before a frame's vertical blank is what
- * that frame's auto-read returns. The pad is part of the machine's state: the state's bytes carry
- * it and a restore puts it back. SNAG_BAD_ARGUMENT, changing nothing, for a port past the second or
- * a button byte other than 0 or 1. */
+/* Puts a controller in a port, or with a NULL `pad` takes out whatever is there, which is how the
+ * machine starts; either replaces a multitap. The program sees it as it sees a real one, through
+ * the auto-read once a frame and through the serial ports whenever it clocks them, so a pad
+ * presented before a frame's vertical blank is what that frame's auto-read returns. What a port
+ * holds is part of the machine's state: the state's bytes carry it and a restore puts it back.
+ * SNAG_BAD_ARGUMENT, changing nothing, for a port past the second or a button byte other than 0
+ * or 1. */
 SNAG_API snag_status snag_snes_set_joypad(snag_snes* snes, snag_port port, const snag_joypad* pad);
 
 /* Writes the controller in a port: `present` 1 and the pad's twelve bytes, or `present` 0 and
- * twelve zeros for an empty port. `out` and `present` may each be NULL. SNAG_BAD_ARGUMENT for a
- * port past the second. */
+ * twelve zeros for a port that is empty or holds a multitap. `out` and `present` may each be NULL.
+ * SNAG_BAD_ARGUMENT for a port past the second. */
 SNAG_API snag_status snag_snes_joypad(const snag_snes* snes, snag_port port, snag_joypad* out,
                                       uint8_t* present);
+
+/* What sits in a controller port: nothing, a standard pad, or a multitap. */
+typedef enum snag_port_kind {
+  SNAG_PORT_EMPTY = 0,
+  SNAG_PORT_PAD = 1,
+  SNAG_PORT_MULTITAP = 2
+} snag_port_kind;
+
+/* A multitap: Nintendo's Multiplayer 5, four sockets A to D. `present[i]` is 1 with a pad in socket
+ * i and 0 without; `pads[i]` is that pad, read only where `present[i]` is 1. In port 2 beside a pad
+ * in port 1, the sockets are the ones the device's face labels players 2 to 5.
+ *
+ * A program finds a multitap by holding the strobe high and reading the port's second data line,
+ * bit 1 of $4016 or $4017, as 1; it reads sockets A and B on the two lines while the port's I/O bit
+ * ($4201 bit 6 for port 1, bit 7 for port 2) is 1 and C and D while it is 0, and the auto-read fills
+ * $421C-$421F from the second lines. */
+typedef struct snag_multitap {
+  snag_joypad pads[4];
+  uint8_t present[4];
+} snag_multitap;
+
+/* Puts a multitap in a port with its four sockets as `tap` gives them, replacing a pad; what is
+ * put in is sampled at the next strobe, as a controller plugged in is. SNAG_NULL_ARGUMENT for a
+ * NULL handle or `tap`; SNAG_BAD_ARGUMENT, changing nothing, for a port past the second or any byte
+ * of `tap` other than 0 or 1, the buttons of a socket whose `present` is 0 included. */
+SNAG_API snag_status snag_snes_set_multitap(snag_snes* snes, snag_port port,
+                                            const snag_multitap* tap);
+
+/* Writes what is in a port. SNAG_NULL_ARGUMENT for a NULL handle or `out`; SNAG_BAD_ARGUMENT for a
+ * port past the second. */
+SNAG_API snag_status snag_snes_port_kind(const snag_snes* snes, snag_port port,
+                                         snag_port_kind* out);
+
+/* Writes a port's multitap: each socket's `present` and pad, or four empty sockets, `present` 0 and
+ * twelve zeros each, where the port holds no multitap. SNAG_NULL_ARGUMENT for a NULL handle or
+ * `out`; SNAG_BAD_ARGUMENT for a port past the second. */
+SNAG_API snag_status snag_snes_multitap(const snag_snes* snes, snag_port port, snag_multitap* out);
 
 /* Drains the 32 kHz stereo frames the audio unit has produced since the last drain into `out`, at
  * most `max_frames` of them, each two int16_t, left then right, and answers how many it wrote.
@@ -243,7 +281,7 @@ SNAG_API snag_status snag_snes_joypad(const snag_snes* snes, snag_port port, sna
  * the queue: one NTSC frame produces about 532. 0 for a NULL handle or a NULL `out`. */
 SNAG_API size_t snag_snes_take_audio(snag_snes* snes, int16_t* out, size_t max_frames);
 
-/* The length of the machine's state as bytes: 268858 plus the save's size. 0 for NULL. */
+/* The length of the machine's state as bytes: 268956 plus the save's size. 0 for NULL. */
 SNAG_API size_t snag_snes_state_size(const snag_snes* snes);
 
 /* Writes the whole machine as bytes into `out` and answers how many it wrote, which is
@@ -257,7 +295,9 @@ SNAG_API size_t snag_snes_state_bytes(const snag_snes* snes, uint8_t* out, size_
 /* Puts the machine in the state `bytes` holds and resumes exactly there, the cartridge and clock
  * rate kept. SNAG_REFUSED_BYTES for bytes snag_snes_state_bytes could not have written: another
  * layout version, a length that disagrees with the save's, a flag byte other than 0 or 1, an enum
- * byte past its last, or an empty port with a button pressed. SNAG_SAVE_SIZE_DIFFERS for a state
+ * byte past its last, an empty socket with a button pressed, or a port whose kind disagrees with
+ * its sockets (an empty port holding a pad, a pad's port without one in its first socket or with
+ * one in another). SNAG_SAVE_SIZE_DIFFERS for a state
  * whose save is another size than this machine's, which is not a state of this machine.
  * SNAG_OUT_OF_MEMORY when the state the bytes are read into cannot be allocated. Each refusal
  * leaves the machine as it was. A restore replaces the save window, so the save callback,

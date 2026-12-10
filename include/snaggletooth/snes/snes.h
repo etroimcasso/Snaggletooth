@@ -245,6 +245,26 @@ struct Joypad {
 // The two controller ports on the console's front.
 enum class JoypadPort : std::uint8_t { One, Two };
 
+// What sits in a controller port: nothing, a standard pad, or a multitap holding
+// up to four pads. Snes::setJoypad puts in a pad or takes everything out;
+// Snes::setMultitap puts in a multitap; Snes::portKind says which stands.
+enum class PortKind : std::uint8_t { Empty, Pad, Multitap };
+
+// A multitap in a port: Nintendo's Multiplayer 5, four sockets A to D, each a
+// standard pad or nothing. Sitting in port 2 beside a pad in port 1, the sockets
+// are the ones its face labels players 2 to 5. Each pad behind it is a standard
+// pad, latched by the console's strobe like the one in a port.
+//
+//   Multitap tap;
+//   tap.pads[0] = Joypad{};             // socket A, nothing pressed
+//   tap.pads[3] = Joypad{.start = true}; // socket D
+//   machine.setMultitap(JoypadPort::Two, tap);  // sockets B and C stay empty
+struct Multitap {
+  std::array<std::optional<Joypad>, 4> pads{};
+
+  [[nodiscard]] bool operator==(const Multitap&) const noexcept = default;
+};
+
 // Who made a bus access. The CPU narrates every cycle of its own; the two
 // transfer engines make their accesses while the CPU is held off the bus; the
 // work-RAM port reaches work RAM on its own behalf when a program or a transfer
@@ -634,21 +654,36 @@ struct SnesState {
   std::uint8_t mathRight = 0;   // the running job's multiplier or divisor, the same
 
   // ---- the controller ports -------------------------------------------------
-  // The pads presented to the two ports (none by default, which reads as no
-  // controller: every bit zero), the strobe line the program drives through
-  // $4016, and each port's shift register — the sixteen bits latched at the
-  // strobe's fall and how many of them have been clocked out. The auto-read uses
-  // the same strobe and clock lines, so its sixteen clocks leave a port's register
-  // at its padding until the program strobes again. When enabled, the auto-read
-  // begins on the first line of vertical blank at a point on a 256-cycle grid
-  // carried from one read to the next, strobes the pads, and clocks one bit out
-  // of every port at a time into $4218-$421F, each register shifting as its bit
+  // What each port holds (nothing by default, which reads as no controller: every
+  // bit zero), the strobe line the program drives through $4016, and a shift
+  // register for each of a port's four sockets — the sixteen bits latched at the
+  // strobe's fall and how many of them have been clocked out. A pad in the port
+  // sits in socket 0; a multitap's sockets A to D are 0 to 3; a socket with no pad
+  // latches nothing.
+  //
+  // A port has two data lines, bit 0 and bit 1 of $4016 (port 1) or $4017 (port
+  // 2). A pad drives the first and leaves the second at 0. A multitap drives both
+  // from a pair of its sockets, chosen by the port's I/O bit — $4201 bit 6 for port
+  // 1, bit 7 for port 2: A on the first line and B on the second while the bit is
+  // 1, C and D while it is 0. The strobe reaches all four sockets, the clock only
+  // the selected pair, and while the strobe is high the second line reads 1, which
+  // is how a program finds the multitap.
+  //
+  // The auto-read uses the same strobe and clock lines, so its sixteen clocks leave
+  // a socket's register at its padding until the program strobes again. When
+  // enabled, it begins on the first line of vertical blank at a point on a
+  // 256-cycle grid carried from one read to the next, strobes the pads, and clocks
+  // one bit out of both lines of every port at a time — port 1's into $4218 and
+  // $421C, port 2's into $421A and $421E — each register shifting as its bit
   // arrives; the busy flag holds from the start until the sixteenth bit lands,
   // 4224 master cycles later.
-  std::array<std::optional<Joypad>, 2> pads{};  // what is plugged into each port
+  std::array<PortKind, 2> portKind{};  // what is in each port
+  // Per port, per socket: the pad. Under PortKind::Pad socket 0 holds the port's
+  // pad and sockets 1-3 are empty; under PortKind::Empty all four are empty.
+  std::array<std::array<std::optional<Joypad>, 4>, 2> pads{};
   bool joyStrobe = false;               // $4016 bit 0 as last written: the latch line held high
-  std::array<std::uint16_t, 2> joyLatch{};  // per port: the bits latched at the strobe's fall
-  std::array<std::uint8_t, 2> joyClocks{};  // per port: bits clocked out since the latch (16 = at the padding)
+  std::array<std::array<std::uint16_t, 4>, 2> joyLatch{};  // per port, per socket: the bits latched at the strobe's fall
+  std::array<std::array<std::uint8_t, 4>, 2> joyClocks{};  // per port, per socket: bits clocked out since the latch (16 = at the padding)
   std::uint64_t autoJoyStart = 0;       // the master cycle the latest auto-read began (0 = none yet); the next begins on its 256-cycle grid
   std::uint8_t autoJoyClocked = 0;      // bits the auto-read has clocked into the registers so far (16 = the read is done)
   std::array<std::uint8_t, 8> joy{};    // $4218-$421F: the four 16-bit pad reads, shifting as the auto-read clocks them
@@ -699,7 +734,7 @@ struct SnesState {
   // or of any of its parts — a field added, removed, moved or widened — takes the
   // next value, and fromBytes() refuses every value but this one. A field added to
   // this struct joins the byte form in the same change.
-  static constexpr std::uint16_t kBytesVersion = 1u;
+  static constexpr std::uint16_t kBytesVersion = 2u;
 
   [[nodiscard]] std::size_t byteSize() const noexcept;
   [[nodiscard]] std::vector<std::uint8_t> asBytes() const;
@@ -826,14 +861,38 @@ class Snes {
   // periodically to bound the queue. Frames are output, not state.
   [[nodiscard]] std::vector<StereoFrame> takeFrames();
 
-  // The controller in a port: a pad, or nothing, which is how the machine starts.
-  // The program sees it the way it sees a real one — through the auto-read at
-  // $4218-$421F once a frame when $4200 bit 0 enables it, and through the serial
-  // ports at $4016/$4017 whenever it strobes and clocks them — so a pad presented
-  // before a frame's vertical blank is what that frame's read returns. The pad is
-  // part of the machine's state: a snapshot carries it and restore() puts it back.
+  // What is in a controller port: a pad, a multitap, or nothing, which is how the
+  // machine starts. The program sees it the way it sees a real one — through the
+  // auto-read at $4218-$421F once a frame when $4200 bit 0 enables it, and through
+  // the serial ports at $4016/$4017 whenever it strobes and clocks them — so what
+  // is presented before a frame's vertical blank is what that frame's read
+  // returns. What a port holds is part of the machine's state: a snapshot carries
+  // it and restore() puts it back.
+  //
+  // setJoypad puts a pad in the port, or with nothing takes out whatever is there;
+  // either replaces a multitap. setMultitap puts in a multitap with its four
+  // sockets as given, replacing a pad. portKind says which stands. joypad answers
+  // the port's pad, and nothing where the port is empty or holds a multitap;
+  // multitap answers the four sockets, and four empty ones where no multitap
+  // stands. None of the five touches a latch or a clock count: what is put in is
+  // sampled at the next strobe's fall, as a controller plugged in is.
+  //
+  //   machine.setJoypad(JoypadPort::One, Joypad{.start = true});
+  //   Multitap tap;
+  //   tap.pads[0] = Joypad{};
+  //   tap.pads[1] = Joypad{.a = true};
+  //   machine.setMultitap(JoypadPort::Two, tap);
+  //   machine.portKind(JoypadPort::Two);  // PortKind::Multitap
+  //   machine.joypad(JoypadPort::Two);    // nothing: port 2 holds a multitap
+  //
+  // A program finds a multitap in port 2 by holding the strobe high and reading
+  // $4017 bit 1 (1 with a multitap, 0 with a pad or nothing), and reads sockets C
+  // and D after clearing $4201 bit 7; see `docs/snes-machine.md`.
   void setJoypad(JoypadPort port, std::optional<Joypad> pad) noexcept;
-  [[nodiscard]] const std::optional<Joypad>& joypad(JoypadPort port) const noexcept;
+  void setMultitap(JoypadPort port, const Multitap& tap) noexcept;
+  [[nodiscard]] PortKind portKind(JoypadPort port) const noexcept;
+  [[nodiscard]] std::optional<Joypad> joypad(JoypadPort port) const noexcept;
+  [[nodiscard]] Multitap multitap(JoypadPort port) const noexcept;
 
   // The video memory a host reads to see what the program put there. The PPU's
   // ports fill it the way the console does (`ppu.h`), and these faces hand the
@@ -1709,18 +1768,25 @@ class Snes {
   void writeCpuReg(std::uint16_t offset, std::uint8_t value);
 
   // The serial controller ports: a write to $4016 drives the strobe line, and a
-  // read of $4016 or $4017 returns a port's next bit and clocks its register.
-  // joypadPortValue is the byte that read answers, with the register left
-  // unclocked.
+  // read of $4016 or $4017 returns a port's next bits and clocks it.
+  // joypadPortValue is the byte that read answers, with nothing clocked.
   std::uint8_t readJoypadPort(std::uint16_t offset);
   [[nodiscard]] std::uint8_t joypadPortValue(std::uint16_t offset) const noexcept;
   void writeJoypadStrobe(std::uint8_t value) noexcept;
-  // Latches every port's sixteen bits — the strobe pulse a program or the
-  // auto-read gives — and one bit clocked out of a port's register. joypadBit
+  // A port's two data lines as bits 1-0: portLines reads them without a clock,
+  // clockPort reads them and gives the port one clock, which reaches the pad in
+  // socket 0 or a multitap's selected pair. firstSelected is the socket on a
+  // multitap's first line: 0 (A) while the port's I/O bit is 1, 2 (C) while it is
+  // 0.
+  [[nodiscard]] std::uint8_t portLines(std::size_t port) const noexcept;
+  std::uint8_t clockPort(std::size_t port) noexcept;
+  [[nodiscard]] std::size_t firstSelected(std::size_t port) const noexcept;
+  // Latches every socket's sixteen bits — the strobe pulse a program or the
+  // auto-read gives — and one bit clocked out of a socket's register. joypadBit
   // is the bit the next clock gives, without the clock.
   void latchJoypads() noexcept;
-  [[nodiscard]] std::uint8_t clockJoypad(std::size_t port) noexcept;
-  [[nodiscard]] std::uint8_t joypadBit(std::size_t port) const noexcept;
+  [[nodiscard]] std::uint8_t clockJoypad(std::size_t port, std::size_t socket) noexcept;
+  [[nodiscard]] std::uint8_t joypadBit(std::size_t port, std::size_t socket) const noexcept;
 
   // Takes the beam to the line beginning at `lineStart`, wrapping the frame, and runs
   // the events that line's start carries: the frame's own — the overflow flags and

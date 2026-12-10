@@ -188,12 +188,13 @@ SnesState seeded(const SnesState& parked) {
   Joypad pressed;
   pressed.b = true;
   pressed.a = true;
-  s.pads[0] = pressed;
-  s.pads[1] = Joypad{};
-  s.joyLatch[0] = 0xA5A5u;
-  s.joyLatch[1] = 0x8001u;
-  s.joyClocks[0] = 3u;
-  s.joyClocks[1] = 0u;
+  s.portKind = {PortKind::Pad, PortKind::Pad};
+  s.pads[0][0] = pressed;
+  s.pads[1][0] = Joypad{};
+  s.joyLatch[0][0] = 0xA5A5u;
+  s.joyLatch[1][0] = 0x8001u;
+  s.joyClocks[0][0] = 3u;
+  s.joyClocks[1][0] = 0u;
   DmaChannel& ch = s.dma[0];
   ch.dmap = 0x41u;
   ch.bbad = 0x18u;
@@ -334,7 +335,7 @@ TEST(SnesHostMemory, PeekRegisterLeavesEachEffectTheReadMakes) {
   expectTheLoadAloneMoves(m, start, 0x213Cu, [](const SnesState& s) { return s.ppu.ophctHigh; });
   expectTheLoadAloneMoves(m, start, 0x213Du, [](const SnesState& s) { return s.ppu.opvctHigh; });
   expectTheLoadAloneMoves(m, start, 0x2180u, [](const SnesState& s) { return s.wmadd; });
-  expectTheLoadAloneMoves(m, start, 0x4016u, [](const SnesState& s) { return s.joyClocks[0]; });
+  expectTheLoadAloneMoves(m, start, 0x4016u, [](const SnesState& s) { return s.joyClocks[0][0]; });
 
   // The latch through $2137 shows on a flag that stands clear; the latch line
   // ($4201 bit 7) is high, as reset leaves it.

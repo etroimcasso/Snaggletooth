@@ -287,6 +287,95 @@ TEST(SnagConsole, AControllerIsPresentedAndPulled) {
   EXPECT_EQ(bytes, twin.cpp->state().asBytes());
 }
 
+TEST(SnagConsole, AMultitapIsPresentedReadAndPulled) {
+  const std::vector<std::uint8_t> rom = litCartridge();
+  Twin twin(litOptions(rom));
+  snag_port_kind kind = SNAG_PORT_MULTITAP;
+  ASSERT_EQ(snag_snes_port_kind(twin.c, SNAG_PORT_TWO, &kind), SNAG_OK);
+  EXPECT_EQ(kind, SNAG_PORT_EMPTY);
+
+  // Sockets A, C and D hold pads; B is empty, its buttons set and disregarded.
+  snag_multitap tap{};
+  tap.pads[0] = padHolding({SNAG_BUTTON_B, SNAG_BUTTON_START});
+  tap.pads[1] = padHolding({SNAG_BUTTON_X});
+  tap.pads[2] = padHolding({SNAG_BUTTON_Y, SNAG_BUTTON_L});
+  tap.pads[3] = padHolding({SNAG_BUTTON_A, SNAG_BUTTON_R});
+  tap.present[0] = 1u;
+  tap.present[2] = 1u;
+  tap.present[3] = 1u;
+  const snag_joypad one = padHolding({SNAG_BUTTON_SELECT});
+  twin.pads(&one, nullptr);
+  twin.multitap(SNAG_PORT_TWO, tap);
+
+  ASSERT_EQ(snag_snes_port_kind(twin.c, SNAG_PORT_TWO, &kind), SNAG_OK);
+  EXPECT_EQ(kind, SNAG_PORT_MULTITAP);
+  EXPECT_EQ(twin.cpp->portKind(JoypadPort::Two), PortKind::Multitap);
+  ASSERT_EQ(snag_snes_port_kind(twin.c, SNAG_PORT_ONE, &kind), SNAG_OK);
+  EXPECT_EQ(kind, SNAG_PORT_PAD);
+  snag_multitap out;
+  std::memset(&out, 0xA5, sizeof out);
+  ASSERT_EQ(snag_snes_multitap(twin.c, SNAG_PORT_TWO, &out), SNAG_OK);
+  const Multitap machine = twin.cpp->multitap(JoypadPort::Two);
+  const std::array<std::uint8_t, kButtonCount> zeros{};
+  for (std::size_t s = 0; s < 4; ++s) {
+    EXPECT_EQ(out.present[s], machine.pads[s].has_value() ? 1u : 0u) << s;
+    EXPECT_EQ(out.present[s], tap.present[s]) << s;
+    EXPECT_EQ(bytesOf(out.pads[s]), tap.present[s] == 1u ? bytesOf(tap.pads[s]) : zeros) << s;
+  }
+  // A port holding a multitap holds no pad.
+  snag_joypad pad;
+  std::memset(&pad, 0xA5, sizeof pad);
+  std::uint8_t present = 0xA5u;
+  ASSERT_EQ(snag_snes_joypad(twin.c, SNAG_PORT_TWO, &pad, &present), SNAG_OK);
+  EXPECT_EQ(present, 0u);
+  EXPECT_EQ(bytesOf(pad), zeros);
+  // A port holding a pad answers four empty sockets.
+  std::memset(&out, 0xA5, sizeof out);
+  ASSERT_EQ(snag_snes_multitap(twin.c, SNAG_PORT_ONE, &out), SNAG_OK);
+  for (std::size_t s = 0; s < 4; ++s) {
+    EXPECT_EQ(out.present[s], 0u) << s;
+    EXPECT_EQ(bytesOf(out.pads[s]), zeros) << s;
+  }
+
+  // The two machines run as one for sixty frames, the sockets changing as they go.
+  for (int n = 0; n < 60; ++n) {
+    tap.pads[0] = padHolding({static_cast<snag_button>(n % 12)});
+    tap.present[1] = static_cast<std::uint8_t>(n % 2);
+    twin.multitap(SNAG_PORT_TWO, tap);
+    twin.frame();
+    twin.same(n);
+  }
+
+  // A byte other than 0 or 1 is refused and changes nothing: a presence byte, and a button of a
+  // socket whose presence is 0.
+  const std::vector<std::uint8_t> before = bytesOf(twin.c);
+  snag_multitap bad = tap;
+  bad.present[2] = 2u;
+  EXPECT_EQ(snag_snes_set_multitap(twin.c, SNAG_PORT_TWO, &bad), SNAG_BAD_ARGUMENT);
+  bad = tap;
+  bad.present[1] = 0u;
+  bad.pads[1].l = 2u;
+  EXPECT_EQ(snag_snes_set_multitap(twin.c, SNAG_PORT_TWO, &bad), SNAG_BAD_ARGUMENT);
+  EXPECT_EQ(snag_snes_set_multitap(twin.c, outOfRange<snag_port>(2), &tap), SNAG_BAD_ARGUMENT);
+  EXPECT_EQ(snag_snes_port_kind(twin.c, outOfRange<snag_port>(2), &kind), SNAG_BAD_ARGUMENT);
+  EXPECT_EQ(snag_snes_multitap(twin.c, outOfRange<snag_port>(2), &out), SNAG_BAD_ARGUMENT);
+  EXPECT_EQ(bytesOf(twin.c), before);
+
+  // snag_snes_set_joypad replaces it, with a pad or with nothing.
+  const snag_joypad held = padHolding({SNAG_BUTTON_UP});
+  twin.pads(&one, &held);
+  ASSERT_EQ(snag_snes_port_kind(twin.c, SNAG_PORT_TWO, &kind), SNAG_OK);
+  EXPECT_EQ(kind, SNAG_PORT_PAD);
+  ASSERT_EQ(snag_snes_multitap(twin.c, SNAG_PORT_TWO, &out), SNAG_OK);
+  for (std::size_t s = 0; s < 4; ++s) EXPECT_EQ(out.present[s], 0u) << s;
+  twin.multitap(SNAG_PORT_TWO, tap);
+  twin.pads(&one, nullptr);
+  ASSERT_EQ(snag_snes_port_kind(twin.c, SNAG_PORT_TWO, &kind), SNAG_OK);
+  EXPECT_EQ(kind, SNAG_PORT_EMPTY);
+  twin.frame();
+  twin.same(60);
+}
+
 TEST(SnagConsole, TheButtonVocabularyIsTheCores) {
   for (std::size_t i = 0; i < kButtonCount; ++i) {
     const char* name = snag_button_name(static_cast<snag_button>(i));
@@ -551,6 +640,11 @@ TEST(SnagConsole, NullsAndShortStructsAreRefused) {
   EXPECT_EQ(snag_snes_beam(nullptr, &hpos, nullptr, nullptr), SNAG_NULL_ARGUMENT);
   EXPECT_EQ(snag_snes_set_joypad(nullptr, SNAG_PORT_ONE, &pad), SNAG_NULL_ARGUMENT);
   EXPECT_EQ(snag_snes_joypad(nullptr, SNAG_PORT_ONE, &pad, &present), SNAG_NULL_ARGUMENT);
+  snag_multitap tap{};
+  snag_port_kind kind = SNAG_PORT_EMPTY;
+  EXPECT_EQ(snag_snes_set_multitap(nullptr, SNAG_PORT_ONE, &tap), SNAG_NULL_ARGUMENT);
+  EXPECT_EQ(snag_snes_port_kind(nullptr, SNAG_PORT_ONE, &kind), SNAG_NULL_ARGUMENT);
+  EXPECT_EQ(snag_snes_multitap(nullptr, SNAG_PORT_ONE, &tap), SNAG_NULL_ARGUMENT);
   EXPECT_EQ(snag_snes_restore_bytes(nullptr, &byte, 1u), SNAG_NULL_ARGUMENT);
   EXPECT_EQ(snag_snes_set_frame_callback(nullptr, keepFrame, nullptr), SNAG_NULL_ARGUMENT);
   EXPECT_EQ(snag_snes_set_save_callback(nullptr, keepSave, nullptr), SNAG_NULL_ARGUMENT);
@@ -570,6 +664,13 @@ TEST(SnagConsole, NullsAndShortStructsAreRefused) {
   EXPECT_EQ(snag_snes_restore_bytes(twin.c, nullptr, 0u), SNAG_NULL_ARGUMENT);
   EXPECT_EQ(snag_snes_take_audio(twin.c, nullptr, 4u), 0u);
   EXPECT_EQ(snag_snes_state_bytes(twin.c, nullptr, 1u << 20), 0u);
+  EXPECT_EQ(snag_snes_set_multitap(twin.c, SNAG_PORT_ONE, nullptr), SNAG_NULL_ARGUMENT);
+  EXPECT_EQ(snag_snes_port_kind(twin.c, SNAG_PORT_ONE, nullptr), SNAG_NULL_ARGUMENT);
+  EXPECT_EQ(snag_snes_multitap(twin.c, SNAG_PORT_ONE, nullptr), SNAG_NULL_ARGUMENT);
+  tap.present[0] = 2u;
+  EXPECT_EQ(snag_snes_set_multitap(twin.c, SNAG_PORT_ONE, &tap), SNAG_BAD_ARGUMENT) << "a byte of 2";
+  ASSERT_EQ(snag_snes_port_kind(twin.c, SNAG_PORT_ONE, &kind), SNAG_OK);
+  EXPECT_EQ(kind, SNAG_PORT_EMPTY) << "and nothing changed";
 
   std::vector<std::string> texts;
   for (int status = 0; status <= 6; ++status) {
@@ -587,7 +688,7 @@ TEST(SnagConsole, TheVersionsAreTheLibrarys) {
   ASSERT_NE(snag_version(), nullptr);
   EXPECT_EQ(std::string(snag_version()), std::string(version()));
   EXPECT_EQ(snag_api_version(), SNAG_API_VERSION);
-  EXPECT_EQ(snag_api_version(), 2u);
+  EXPECT_EQ(snag_api_version(), 3u);
 }
 
 TEST(SnagConsole, AnEmptyImageAndABootRomAreTaken) {

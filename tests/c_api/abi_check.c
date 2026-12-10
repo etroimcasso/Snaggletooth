@@ -18,7 +18,7 @@
 
 #define IMAGE_BYTES 32768u
 #define NTSC_FRAME 357366u
-#define STATE_BYTES_NO_SAVE 268858u
+#define STATE_BYTES_NO_SAVE 268956u
 
 /*
  * A one-bank LoROM image with no header, run in emulation mode.
@@ -160,6 +160,25 @@ int main(void) {
              "a pad presented and read back")) {
     result = step_number;
     goto done;
+  }
+
+  {
+    snag_multitap tap;
+    snag_multitap tap_back;
+    snag_port_kind kind = SNAG_PORT_EMPTY;
+    memset(&tap, 0, sizeof tap);
+    memset(&tap_back, 0xA5, sizeof tap_back);
+    tap.pads[3].a = 1u;
+    tap.present[0] = 1u;
+    tap.present[3] = 1u;
+    if (!check(snag_snes_set_multitap(snes, SNAG_PORT_TWO, &tap) == SNAG_OK &&
+                   snag_snes_port_kind(snes, SNAG_PORT_TWO, &kind) == SNAG_OK && kind == SNAG_PORT_MULTITAP &&
+                   snag_snes_multitap(snes, SNAG_PORT_TWO, &tap_back) == SNAG_OK &&
+                   memcmp(&tap, &tap_back, sizeof tap) == 0,
+               "a multitap presented and read back")) {
+      result = step_number;
+      goto done;
+    }
   }
 
   if (!check(snag_snes_run(snes, NTSC_FRAME) == NTSC_FRAME, "one frame run")) {

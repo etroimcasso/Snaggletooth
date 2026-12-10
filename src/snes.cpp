@@ -2663,11 +2663,11 @@ namespace {
 
 // The version and the save's length.
 constexpr std::size_t kHeaderBytes = 6u;
-// Every byte before the save: the header, the state's own 131194 and its parts.
-constexpr std::size_t kBytesBeforeSave = 268858u;
+// Every byte before the save: the header, the state's own 131212 and its parts.
+constexpr std::size_t kBytesBeforeSave = 268956u;
 
-// A port: 1 and the pad's twelve bytes, or 0 and twelve zeros.
-void putPort(std::uint8_t*& at, const std::optional<Joypad>& pad) noexcept {
+// A socket: 1 and the pad's twelve bytes, or 0 and twelve zeros.
+void putSocket(std::uint8_t*& at, const std::optional<Joypad>& pad) noexcept {
   putBool(at, pad.has_value());
   if (pad.has_value()) {
     putPart(at, *pad);
@@ -2676,25 +2676,52 @@ void putPort(std::uint8_t*& at, const std::optional<Joypad>& pad) noexcept {
   for (std::size_t i = 0u; i < Joypad::byteSize(); ++i) put8(at, 0u);
 }
 
-void readPort(Reader& in, std::optional<Joypad>& pad) noexcept {
+// Reads a socket and answers whether its presence byte said a pad is there.
+bool readSocket(Reader& in, std::optional<Joypad>& pad) noexcept {
   const std::uint8_t present = in.take();
   if (!checkBool(present)) {
     in.refuse();
     in.zeros(Joypad::byteSize());
-    return;
+    return false;
   }
   if (present == 0u) {
     in.zeros(Joypad::byteSize());
     if (in.fills()) pad.reset();
-    return;
+    return false;
   }
   if (!in.fills()) {
     Joypad checked;
     readPart(in, checked);
-    return;
+    return true;
   }
   if (!pad.has_value()) pad.emplace();
   readPart(in, *pad);
+  return true;
+}
+
+// A port: what it holds as one byte, then its four sockets.
+void putPort(std::uint8_t*& at, PortKind kind,
+             const std::array<std::optional<Joypad>, 4>& sockets) noexcept {
+  putEnum(at, kind);
+  for (const std::optional<Joypad>& pad : sockets) putSocket(at, pad);
+}
+
+// The kind bounds the sockets: an empty port has none, a pad sits in socket 0
+// alone, and a multitap's four may each hold a pad or not.
+void readPort(Reader& in, PortKind& kind, std::array<std::optional<Joypad>, 4>& sockets) noexcept {
+  const std::uint8_t byte = in.take();
+  PortKind read = PortKind::Empty;
+  if (checkEnum(byte, static_cast<std::uint8_t>(PortKind::Multitap))) {
+    read = static_cast<PortKind>(byte);
+  } else {
+    in.refuse();
+  }
+  if (in.fills()) kind = read;
+  for (std::size_t socket = 0u; socket < sockets.size(); ++socket) {
+    const bool present = readSocket(in, sockets[socket]);
+    if (read == PortKind::Empty && present) in.refuse();
+    if (read == PortKind::Pad && present != (socket == 0u)) in.refuse();
+  }
 }
 
 void putMachine(std::uint8_t*& at, const SnesState& state) noexcept {
@@ -2729,8 +2756,10 @@ void putMachine(std::uint8_t*& at, const SnesState& state) noexcept {
   put16(at, state.mathLeft);
   put8(at, state.mathRight);
   putBool(at, state.joyStrobe);
-  for (const std::uint16_t latched : state.joyLatch) put16(at, latched);
-  putBytes(at, state.joyClocks);
+  for (const std::array<std::uint16_t, 4>& port : state.joyLatch) {
+    for (const std::uint16_t latched : port) put16(at, latched);
+  }
+  for (const std::array<std::uint8_t, 4>& port : state.joyClocks) putBytes(at, port);
   put64(at, state.autoJoyStart);
   put8(at, state.autoJoyClocked);
   putBytes(at, state.joy);
@@ -2754,7 +2783,9 @@ void putMachine(std::uint8_t*& at, const SnesState& state) noexcept {
   putBool(at, state.hdmaIniting);
   putPart(at, state.cpu);
   putPart(at, state.apu);
-  for (const std::optional<Joypad>& pad : state.pads) putPort(at, pad);
+  for (std::size_t port = 0u; port < state.pads.size(); ++port) {
+    putPort(at, state.portKind[port], state.pads[port]);
+  }
   putPart(at, state.ppu);
   for (const DmaChannel& channel : state.dma) putPart(at, channel);
 }
@@ -2791,8 +2822,10 @@ void readMachine(Reader& in, SnesState& state) noexcept {
   in.u16(state.mathLeft);
   in.u8(state.mathRight);
   in.boolean(state.joyStrobe);
-  for (std::uint16_t& latched : state.joyLatch) in.u16(latched);
-  in.bytes(state.joyClocks);
+  for (std::array<std::uint16_t, 4>& port : state.joyLatch) {
+    for (std::uint16_t& latched : port) in.u16(latched);
+  }
+  for (std::array<std::uint8_t, 4>& port : state.joyClocks) in.bytes(port);
   in.u64(state.autoJoyStart);
   in.u8(state.autoJoyClocked);
   in.bytes(state.joy);
@@ -2816,7 +2849,9 @@ void readMachine(Reader& in, SnesState& state) noexcept {
   in.boolean(state.hdmaIniting);
   readPart(in, state.cpu);
   readPart(in, state.apu);
-  for (std::optional<Joypad>& pad : state.pads) readPort(in, pad);
+  for (std::size_t port = 0u; port < state.pads.size(); ++port) {
+    readPort(in, state.portKind[port], state.pads[port]);
+  }
   readPart(in, state.ppu);
   for (DmaChannel& channel : state.dma) readPart(in, channel);
 }
@@ -2868,41 +2903,112 @@ std::optional<SnesState> SnesState::fromBytes(std::span<const std::uint8_t> byte
 }
 
 void Snes::setJoypad(JoypadPort port, std::optional<Joypad> pad) noexcept {
-  state_.pads[static_cast<std::size_t>(port)] = pad;
+  const auto p = static_cast<std::size_t>(port);
+  state_.portKind[p] = pad.has_value() ? PortKind::Pad : PortKind::Empty;
+  state_.pads[p] = {pad, std::nullopt, std::nullopt, std::nullopt};
 }
 
-const std::optional<Joypad>& Snes::joypad(JoypadPort port) const noexcept {
-  return state_.pads[static_cast<std::size_t>(port)];
+void Snes::setMultitap(JoypadPort port, const Multitap& tap) noexcept {
+  const auto p = static_cast<std::size_t>(port);
+  state_.portKind[p] = PortKind::Multitap;
+  state_.pads[p] = tap.pads;
+}
+
+PortKind Snes::portKind(JoypadPort port) const noexcept {
+  return state_.portKind[static_cast<std::size_t>(port)];
+}
+
+std::optional<Joypad> Snes::joypad(JoypadPort port) const noexcept {
+  const auto p = static_cast<std::size_t>(port);
+  if (state_.portKind[p] != PortKind::Pad) return std::nullopt;
+  return state_.pads[p][0];
+}
+
+Multitap Snes::multitap(JoypadPort port) const noexcept {
+  const auto p = static_cast<std::size_t>(port);
+  if (state_.portKind[p] != PortKind::Multitap) return Multitap{};
+  return Multitap{.pads = state_.pads[p]};
 }
 
 void Snes::latchJoypads() noexcept {
-  // The strobe pulse: every port's pad loads its sixteen bits and the clock count
-  // starts over. A port with nothing in it latches nothing.
+  // The strobe pulse reaches every socket, a multitap's four included: each pad
+  // loads its sixteen bits and its clock count starts over. A socket with nothing
+  // in it latches nothing.
   for (std::size_t p = 0; p < 2; ++p) {
-    state_.joyLatch[p] = state_.pads[p] ? state_.pads[p]->bits() : std::uint16_t{0u};
-    state_.joyClocks[p] = 0u;
+    for (std::size_t s = 0; s < 4; ++s) {
+      const std::optional<Joypad>& pad = state_.pads[p][s];
+      state_.joyLatch[p][s] = pad ? pad->bits() : std::uint16_t{0u};
+      state_.joyClocks[p][s] = 0u;
+    }
   }
 }
 
-std::uint8_t Snes::joypadBit(std::size_t port) const noexcept {
-  const std::optional<Joypad>& pad = state_.pads[port];
-  if (!pad) return 0u;  // an empty port's data line stays high, which reads as zero
+std::uint8_t Snes::joypadBit(std::size_t port, std::size_t socket) const noexcept {
+  const std::optional<Joypad>& pad = state_.pads[port][socket];
+  if (!pad) return 0u;  // an empty socket's data line stays high, which reads as zero
   // While the strobe is held high the pad keeps reloading its register, so every
   // clock returns the first bit — B.
   if (state_.joyStrobe) return static_cast<std::uint8_t>((pad->bits() >> 15) & 1u);
-  if (state_.joyClocks[port] >= 16u) return 1u;  // past the sixteenth bit a pad returns its padding, low
-  return static_cast<std::uint8_t>((state_.joyLatch[port] >> (15u - state_.joyClocks[port])) & 1u);
+  const std::uint8_t clocked = state_.joyClocks[port][socket];
+  if (clocked >= 16u) return 1u;  // past the sixteenth bit a pad returns its padding, low
+  return static_cast<std::uint8_t>((state_.joyLatch[port][socket] >> (15u - clocked)) & 1u);
 }
 
-std::uint8_t Snes::clockJoypad(std::size_t port) noexcept {
-  const std::uint8_t bit = joypadBit(port);
+std::uint8_t Snes::clockJoypad(std::size_t port, std::size_t socket) noexcept {
+  const std::uint8_t bit = joypadBit(port, socket);
   // The count advances only while a pad is shifting out the bits it latched: an
-  // empty port has none, a held strobe keeps reloading them, and past the
+  // empty socket has none, a held strobe keeps reloading them, and past the
   // sixteenth the pad has none left.
-  if (state_.pads[port] && !state_.joyStrobe && state_.joyClocks[port] < 16u) {
-    ++state_.joyClocks[port];
+  if (state_.pads[port][socket] && !state_.joyStrobe && state_.joyClocks[port][socket] < 16u) {
+    ++state_.joyClocks[port][socket];
   }
   return bit;
+}
+
+std::size_t Snes::firstSelected(std::size_t port) const noexcept {
+  // $4201 bit 6 is port 1's I/O line and bit 7 port 2's: high selects A and B,
+  // low C and D.
+  return ((state_.wrio >> (6u + port)) & 1u) != 0u ? 0u : 2u;
+}
+
+std::uint8_t Snes::portLines(std::size_t port) const noexcept {
+  switch (state_.portKind[port]) {
+    case PortKind::Pad:
+      // A pad drives the first line alone; nothing drives the second.
+      return joypadBit(port, 0u);
+    case PortKind::Multitap: {
+      const std::size_t first = firstSelected(port);
+      // With the strobe high the multitap drives its second line to 1 whatever
+      // the pair holds, and its first line is the selected socket's B as a pad's
+      // is.
+      const std::uint8_t second = state_.joyStrobe ? std::uint8_t{1u} : joypadBit(port, first + 1u);
+      return static_cast<std::uint8_t>((second << 1) | joypadBit(port, first));
+    }
+    case PortKind::Empty:
+    default:
+      return 0u;
+  }
+}
+
+std::uint8_t Snes::clockPort(std::size_t port) noexcept {
+  const std::uint8_t lines = portLines(port);
+  // The clock reaches only the pads whose lines are passed through: the pad in
+  // the port, or the multitap's selected pair.
+  switch (state_.portKind[port]) {
+    case PortKind::Pad:
+      static_cast<void>(clockJoypad(port, 0u));
+      break;
+    case PortKind::Multitap: {
+      const std::size_t first = firstSelected(port);
+      static_cast<void>(clockJoypad(port, first));
+      static_cast<void>(clockJoypad(port, first + 1u));
+      break;
+    }
+    case PortKind::Empty:
+    default:
+      break;
+  }
+  return lines;
 }
 
 std::uint64_t Snes::autoJoypadStart(std::uint64_t lineStart) const noexcept {
@@ -2927,19 +3033,25 @@ void Snes::clockAutoJoypad(std::uint64_t now) noexcept {
   const std::uint64_t landed =
       elapsed <= kAutoJoyStrobe ? 0u : (elapsed - kAutoJoyStrobe) / kAutoJoyBit;
   const auto reached = static_cast<std::uint8_t>(landed < kAutoJoyBits ? landed : kAutoJoyBits);
-  // Each clock shifts every port's register up one and puts the bit it read at the
+  // Each clock shifts every register up one and puts the bit its line gave at the
   // bottom, so the first bit read — B — is at bit 15 once all sixteen are in, and a
   // register read before then holds the previous read's bits shifted part-way out
-  // above this one's shifted part-way in. The low byte is at $4218/$421A and the
-  // high at $4219/$421B; the ports' second data lines — a multitap's — carry
-  // nothing here, so $421C-$421F stay zero.
+  // above this one's shifted part-way in. A port's first line fills $4218 (port 1)
+  // or $421A (port 2) and its second $421C or $421E, low byte first; a pad leaves
+  // its second line at 0, and a multitap fills both from the pair the port's I/O
+  // bit selects as each clock lands.
+  const auto shiftIn = [this](std::size_t low, std::uint8_t bit) {
+    const auto word = static_cast<std::uint16_t>(
+        state_.joy[low] | (static_cast<std::uint16_t>(state_.joy[low + 1u]) << 8));
+    const auto shifted = static_cast<std::uint16_t>((word << 1) | bit);
+    state_.joy[low] = static_cast<std::uint8_t>(shifted & 0xFFu);
+    state_.joy[low + 1u] = static_cast<std::uint8_t>(shifted >> 8);
+  };
   while (state_.autoJoyClocked < reached) {
     for (std::size_t p = 0; p < 2; ++p) {
-      const auto word = static_cast<std::uint16_t>(
-          state_.joy[p * 2u] | (static_cast<std::uint16_t>(state_.joy[p * 2u + 1u]) << 8));
-      const auto shifted = static_cast<std::uint16_t>((word << 1) | clockJoypad(p));
-      state_.joy[p * 2u] = static_cast<std::uint8_t>(shifted & 0xFFu);
-      state_.joy[p * 2u + 1u] = static_cast<std::uint8_t>(shifted >> 8);
+      const std::uint8_t lines = clockPort(p);
+      shiftIn(p * 2u, static_cast<std::uint8_t>(lines & 1u));
+      shiftIn(4u + p * 2u, static_cast<std::uint8_t>((lines >> 1) & 1u));
     }
     ++state_.autoJoyClocked;
   }
@@ -2947,25 +3059,25 @@ void Snes::clockAutoJoypad(std::uint64_t now) noexcept {
 
 std::uint8_t Snes::joypadPortValue(std::uint16_t offset) const noexcept {
   if (offset == 0x4016) {
-    // JOYSER0: bit 0 is port 1's data line, bit 1 its second line (nothing is on
-    // it); the rest is open bus.
-    return static_cast<std::uint8_t>((state_.mdr & 0xFCu) | joypadBit(0));
+    // JOYSER0: bits 1-0 are port 1's two data lines; the rest is open bus.
+    return static_cast<std::uint8_t>((state_.mdr & 0xFCu) | portLines(0));
   }
-  // JOYSER1: bit 0 is port 2's data line, bit 1 its second line; bits 4-2 are
-  // wired low and read as ones; the rest is open bus.
-  return static_cast<std::uint8_t>((state_.mdr & 0xE0u) | 0x1Cu | joypadBit(1));
+  // JOYSER1: bits 1-0 are port 2's two data lines; bits 4-2 are wired low and read
+  // as ones; the rest is open bus.
+  return static_cast<std::uint8_t>((state_.mdr & 0xE0u) | 0x1Cu | portLines(1));
 }
 
 std::uint8_t Snes::readJoypadPort(std::uint16_t offset) {
   const std::uint8_t v = joypadPortValue(offset);
-  // The read clocks the port's register; the bit it clocks out is v's bit 0.
-  static_cast<void>(clockJoypad(offset == 0x4016 ? 0u : 1u));
+  // The read clocks the port; the bits it clocks out are v's bits 1-0.
+  static_cast<void>(clockPort(offset == 0x4016 ? 0u : 1u));
   return latch(v);
 }
 
 void Snes::writeJoypadStrobe(std::uint8_t value) noexcept {
-  // Bit 0 is the strobe line to both ports. Its fall latches the pads; while it
-  // is high the pads reload continuously, which clockJoypad reads as B every time.
+  // Bit 0 is the strobe line to both ports and every socket behind them. Its fall
+  // latches the pads; while it is high the pads reload continuously, which
+  // joypadBit reads as B every time.
   const bool high = (value & 1u) != 0u;
   if (state_.joyStrobe && !high) latchJoypads();
   state_.joyStrobe = high;

@@ -190,12 +190,8 @@ snag_status snag_snes_set_joypad(snag_snes* snes, snag_port port, const snag_joy
     snes->machine.setJoypad(*p, std::nullopt);
     return SNAG_OK;
   }
-  const std::array<std::uint8_t, st::kButtonCount> bytes = bytesOf(*pad);
-  st::Joypad joypad;
-  for (std::size_t i = 0; i < st::kButtonCount; ++i) {
-    if (!isFlag(bytes[i])) return SNAG_BAD_ARGUMENT;
-    joypad.hold(st::buttons()[i], bytes[i] == 1u);
-  }
+  const std::optional<st::Joypad> joypad = joypadOf(*pad);
+  if (!joypad) return SNAG_BAD_ARGUMENT;
   snes->machine.setJoypad(*p, joypad);
   return SNAG_OK;
 }
@@ -205,15 +201,35 @@ snag_status snag_snes_joypad(const snag_snes* snes, snag_port port, snag_joypad*
   if (snes == nullptr) return SNAG_NULL_ARGUMENT;
   const std::optional<st::JoypadPort> p = portOf(port);
   if (!p) return SNAG_BAD_ARGUMENT;
-  const std::optional<st::Joypad>& pad = snes->machine.joypad(*p);
-  std::array<std::uint8_t, st::kButtonCount> bytes{};
-  if (pad) {
-    for (std::size_t i = 0; i < st::kButtonCount; ++i) {
-      bytes[i] = flagOf(pad->holds(st::buttons()[i]));
-    }
-  }
-  if (out != nullptr) *out = padOf(bytes);
+  const std::optional<st::Joypad> pad = snes->machine.joypad(*p);
+  if (out != nullptr) *out = padOf(pad);
   if (present != nullptr) *present = flagOf(pad.has_value());
+  return SNAG_OK;
+}
+
+snag_status snag_snes_set_multitap(snag_snes* snes, snag_port port, const snag_multitap* tap) {
+  if (snes == nullptr || tap == nullptr) return SNAG_NULL_ARGUMENT;
+  const std::optional<st::JoypadPort> p = portOf(port);
+  if (!p) return SNAG_BAD_ARGUMENT;
+  const std::optional<st::Multitap> machine = multitapOf(*tap);
+  if (!machine) return SNAG_BAD_ARGUMENT;
+  snes->machine.setMultitap(*p, *machine);
+  return SNAG_OK;
+}
+
+snag_status snag_snes_port_kind(const snag_snes* snes, snag_port port, snag_port_kind* out) {
+  if (snes == nullptr || out == nullptr) return SNAG_NULL_ARGUMENT;
+  const std::optional<st::JoypadPort> p = portOf(port);
+  if (!p) return SNAG_BAD_ARGUMENT;
+  *out = portKindOf(snes->machine.portKind(*p));
+  return SNAG_OK;
+}
+
+snag_status snag_snes_multitap(const snag_snes* snes, snag_port port, snag_multitap* out) {
+  if (snes == nullptr || out == nullptr) return SNAG_NULL_ARGUMENT;
+  const std::optional<st::JoypadPort> p = portOf(port);
+  if (!p) return SNAG_BAD_ARGUMENT;
+  *out = multitapOf(snes->machine.multitap(*p));
   return SNAG_OK;
 }
 

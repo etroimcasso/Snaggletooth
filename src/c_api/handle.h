@@ -84,6 +84,60 @@ template <class E>
                      bytes[6], bytes[7], bytes[8], bytes[9], bytes[10], bytes[11]};
 }
 
+// A C pad as the machine's, or nothing where a button byte is other than 0 or 1.
+[[nodiscard]] inline std::optional<st::Joypad> joypadOf(const snag_joypad& pad) noexcept {
+  const std::array<std::uint8_t, st::kButtonCount> bytes = bytesOf(pad);
+  st::Joypad joypad;
+  for (std::size_t i = 0; i < st::kButtonCount; ++i) {
+    if (!isFlag(bytes[i])) return std::nullopt;
+    joypad.hold(st::buttons()[i], bytes[i] == 1u);
+  }
+  return joypad;
+}
+
+// The machine's pad as a C one; twelve zeros for none.
+[[nodiscard]] inline snag_joypad padOf(const std::optional<st::Joypad>& pad) noexcept {
+  std::array<std::uint8_t, st::kButtonCount> bytes{};
+  if (pad) {
+    for (std::size_t i = 0; i < st::kButtonCount; ++i) {
+      bytes[i] = flagOf(pad->holds(st::buttons()[i]));
+    }
+  }
+  return padOf(bytes);
+}
+
+// A C multitap as the machine's, or nothing where any byte is other than 0 or 1. A socket whose
+// `present` is 0 is empty, its buttons checked and then disregarded.
+[[nodiscard]] inline std::optional<st::Multitap> multitapOf(const snag_multitap& tap) noexcept {
+  st::Multitap machine;
+  for (std::size_t s = 0; s < machine.pads.size(); ++s) {
+    if (!isFlag(tap.present[s])) return std::nullopt;
+    const std::optional<st::Joypad> pad = joypadOf(tap.pads[s]);
+    if (!pad) return std::nullopt;
+    if (tap.present[s] == 1u) machine.pads[s] = pad;
+  }
+  return machine;
+}
+
+// The machine's multitap as a C one.
+[[nodiscard]] inline snag_multitap multitapOf(const st::Multitap& machine) noexcept {
+  snag_multitap tap{};
+  for (std::size_t s = 0; s < machine.pads.size(); ++s) {
+    tap.pads[s] = padOf(machine.pads[s]);
+    tap.present[s] = flagOf(machine.pads[s].has_value());
+  }
+  return tap;
+}
+
+[[nodiscard]] inline snag_port_kind portKindOf(st::PortKind kind) noexcept {
+  switch (kind) {
+    case st::PortKind::Pad: return SNAG_PORT_PAD;
+    case st::PortKind::Multitap: return SNAG_PORT_MULTITAP;
+    case st::PortKind::Empty: break;
+  }
+  return SNAG_PORT_EMPTY;
+}
+
 // The CPU's register file crosses as its byte form, whose length the header names.
 static_assert(st::Cpu65816State::byteSize() == SNAG_CPU_STATE_BYTES);
 static_assert(st::kCopierHeaderBytes == SNAG_COPIER_HEADER_BYTES);
