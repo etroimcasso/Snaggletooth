@@ -25,7 +25,7 @@ The [project README](../README.md) carries the status table — what is live, wh
 | Add the sub screen or the fixed color to the picture, and shape where that happens | [ppu.md §The sub screen and color math](ppu.md#the-sub-screen-and-color-math), [ppu-behavior.md §Color math](ppu-behavior.md#color-math) |
 | Watch a cartridge run, play it with a controller, and record the run | [tools/player/README.md](../tools/player/README.md) |
 | Disassemble a cartridge by playing it | [tools/player/README.md §Disassembling as you play](../tools/player/README.md#disassembling-as-you-play) |
-| Play a game from a menu bar with settings kept between launches, and keep disassemblies as projects with a Git history | [tools/snaggles/README.md](../tools/snaggles/README.md) |
+| Play a game from a menu bar with settings kept between launches, choose what is in each controller port — a controller, a multitap or nothing — and keep disassemblies as projects with a Git history | [tools/snaggles/README.md](../tools/snaggles/README.md) |
 | Keep a game playing while a menu is open, its window is dragged or an alert is up, in the player, in Snaggles or in a host of your own | [tools/player/README.md §The machine on its own thread](../tools/player/README.md#the-machine-on-its-own-thread) |
 | Show a game in a window of any size or in full screen, the picture fitted by area at square pixels or a television's, in Snaggles or in a host of your own | [tools/player/README.md §A window of any size](../tools/player/README.md#a-window-of-any-size) |
 | Plug in a controller and play a cartridge, or write an input mapping of your own | [pad-config.md](pad-config.md) |

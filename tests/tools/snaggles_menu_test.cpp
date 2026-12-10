@@ -1,6 +1,6 @@
 // Snaggles's menus: each platform's menus item for item, what is enabled and
-// checked in each state a game is in, full screen and the window's size, the
-// chords as each platform shows them, which chords the menu takes from the game's
+// checked in each state a game is in, what is in each controller port, full
+// screen and the window's size, the chords as each platform shows them, which chords the menu takes from the game's
 // window, the full-screen key, and the recent list's titles.
 
 #include <string>
@@ -77,7 +77,7 @@ TEST(SnagglesMenu, TheMacsMenusItemForItem) {
   state.recent = {RecentEntry{.title = "one.sfc", .disassembly = false},
                   RecentEntry{.title = "Two Disasm — Disassembly", .disassembly = true}};
   const std::vector<Menu> bar = menuBar(state, Platform::Mac);
-  ASSERT_EQ(bar.size(), 5u);
+  ASSERT_EQ(bar.size(), 6u);
   EXPECT_EQ(bar[0].title, "Snaggles");
   EXPECT_EQ(lines(bar[0]), (std::vector<std::string>{"About Snaggles", "─", "Settings…\t⌘,", "─", "Services", "─",
                                                       "Hide Snaggles\t⌘H", "Hide Others\t⌥⌘H", "Show All", "─",
@@ -90,17 +90,20 @@ TEST(SnagglesMenu, TheMacsMenusItemForItem) {
   EXPECT_EQ(bar[2].title, "Emulation");
   EXPECT_EQ(lines(bar[2]), (std::vector<std::string>{"Resume\t⌘P", "Pause\t⌘P", "Stop", "─", "Reset\t⌘R", "─",
                                                       "Speed ▸ 50% 75% 100% 150% 200% 300% ─ Unlimited"}));
-  EXPECT_EQ(bar[3].title, "View");
-  EXPECT_EQ(lines(bar[3]),
+  EXPECT_EQ(bar[3].title, "Input");
+  EXPECT_EQ(lines(bar[3]), (std::vector<std::string>{"Port 1 ▸ Automatic Controller Multitap None",
+                                                      "Port 2 ▸ Automatic Controller Multitap None"}));
+  EXPECT_EQ(bar[4].title, "View");
+  EXPECT_EQ(lines(bar[4]),
             (std::vector<std::string>{"Window Size ▸ 1× 2× 3× 4× 5× 6×", "─", "Enter Full Screen\t⌘↩"}));
-  EXPECT_EQ(bar[4].title, "Window");
-  EXPECT_EQ(lines(bar[4]), (std::vector<std::string>{"Minimize\t⌘M", "Zoom", "─", "Show Disassembly Stats\t⌘D",
+  EXPECT_EQ(bar[5].title, "Window");
+  EXPECT_EQ(lines(bar[5]), (std::vector<std::string>{"Minimize\t⌘M", "Zoom", "─", "Show Disassembly Stats\t⌘D",
                                                       "Attach Stats to Game Window", "─", "Bring All to Front"}));
 }
 
 TEST(SnagglesMenu, WindowsAndLinuxMenusItemForItem) {
   const std::vector<Menu> windows = menuBar(withChords(Platform::Windows), Platform::Windows);
-  ASSERT_EQ(windows.size(), 4u);
+  ASSERT_EQ(windows.size(), 5u);
   EXPECT_EQ(windows[0].title, "&File");
   EXPECT_EQ(lines(windows[0]),
             (std::vector<std::string>{"&Open Game…\tCtrl+O", "─", "&New Disassembly…", "Open &Disassembly…", "─",
@@ -110,24 +113,30 @@ TEST(SnagglesMenu, WindowsAndLinuxMenusItemForItem) {
   EXPECT_EQ(lines(windows[1]),
             (std::vector<std::string>{"&Resume\tCtrl+P", "&Pause\tCtrl+P", "&Stop", "─", "R&eset\tCtrl+R", "─",
                                       "Spee&d ▸ 50% 75% 100% 150% 200% 300% ─ Unlimited"}));
-  EXPECT_EQ(windows[2].title, "&View");
-  EXPECT_EQ(lines(windows[2]),
+  EXPECT_EQ(windows[2].title, "&Input");
+  EXPECT_EQ(lines(windows[2]), (std::vector<std::string>{"Port &1 ▸ &Automatic &Controller &Multitap &None",
+                                                          "Port &2 ▸ &Automatic &Controller &Multitap &None"}));
+  EXPECT_EQ(windows[3].title, "&View");
+  EXPECT_EQ(lines(windows[3]),
             (std::vector<std::string>{"&Window Size ▸ 1× 2× 3× 4× 5× 6×", "─", "&Full Screen\tF11"}));
-  EXPECT_EQ(windows[3].title, "&Window");
-  EXPECT_EQ(lines(windows[3]), (std::vector<std::string>{"Show Disassembly &Stats\tCtrl+D", "&Attach Stats to Game Window"}));
+  EXPECT_EQ(windows[4].title, "&Window");
+  EXPECT_EQ(lines(windows[4]), (std::vector<std::string>{"Show Disassembly &Stats\tCtrl+D", "&Attach Stats to Game Window"}));
 
   const std::vector<Menu> drawn = menuBar(withChords(Platform::Linux), Platform::Linux);
-  ASSERT_EQ(drawn.size(), 4u);
+  ASSERT_EQ(drawn.size(), 5u);
   EXPECT_EQ(drawn[0].title, "File");
   EXPECT_EQ(lines(drawn[0]), (std::vector<std::string>{"Open Game…\tCtrl+O", "─", "New Disassembly…",
                                                         "Open Disassembly…", "─", "Open Recent ▸ Clear Menu",
                                                         "Close Game\tCtrl+W", "─", "Settings…\tCtrl+,", "─",
                                                         "Quit\tCtrl+Q"}));
   EXPECT_EQ(drawn[1].title, "Emulation");
-  EXPECT_EQ(drawn[2].title, "View");
-  EXPECT_EQ(lines(drawn[2]), (std::vector<std::string>{"Window Size ▸ 1× 2× 3× 4× 5× 6×", "─", "Full Screen\tF11"}));
-  EXPECT_EQ(drawn[3].title, "Window");
-  EXPECT_EQ(lines(drawn[3]), (std::vector<std::string>{"Show Disassembly Stats\tCtrl+D", "Attach Stats to Game Window"}));
+  EXPECT_EQ(drawn[2].title, "Input");
+  EXPECT_EQ(lines(drawn[2]), (std::vector<std::string>{"Port 1 ▸ Automatic Controller Multitap None",
+                                                        "Port 2 ▸ Automatic Controller Multitap None"}));
+  EXPECT_EQ(drawn[3].title, "View");
+  EXPECT_EQ(lines(drawn[3]), (std::vector<std::string>{"Window Size ▸ 1× 2× 3× 4× 5× 6×", "─", "Full Screen\tF11"}));
+  EXPECT_EQ(drawn[4].title, "Window");
+  EXPECT_EQ(lines(drawn[4]), (std::vector<std::string>{"Show Disassembly Stats\tCtrl+D", "Attach Stats to Game Window"}));
 }
 
 TEST(SnagglesMenu, EnabledAndCheckedInEachState) {
@@ -194,6 +203,55 @@ TEST(SnagglesMenu, TheSpeedAndTheSizeInUseAreChecked) {
   EXPECT_EQ(find(bar, Command::Speed, 0).title, "Unlimited");
   EXPECT_EQ(find(bar, Command::Speed, 75).title, "75%");
   EXPECT_EQ(find(bar, Command::WindowSize, 2).title, "2×");
+}
+
+TEST(SnagglesMenu, InputChecksTheKindStandingOnEachPort) {
+  using player::PortSetting;
+  const std::vector<std::pair<PortSetting, std::string>> kinds{{PortSetting::Automatic, "Automatic"},
+                                                               {PortSetting::Controller, "Controller"},
+                                                               {PortSetting::Multitap, "Multitap"},
+                                                               {PortSetting::None, "None"}};
+  // Each item's value names its port and its kind.
+  for (const JoypadPort port : {JoypadPort::One, JoypadPort::Two}) {
+    for (const auto& [kind, title] : kinds) {
+      const int value = portKindValue(port, kind);
+      EXPECT_EQ(portOfValue(value), port) << title;
+      EXPECT_EQ(kindOfValue(value), kind) << title;
+    }
+  }
+  EXPECT_EQ(portKindValue(JoypadPort::One, PortSetting::Automatic), 0);
+  EXPECT_EQ(portKindValue(JoypadPort::Two, PortSetting::None), 7);
+
+  MenuState state;
+  state.ports = {PortSetting::Controller, PortSetting::Multitap};
+  for (const Platform platform : {Platform::Mac, Platform::Windows, Platform::Linux}) {
+    for (const bool hasGame : {false, true}) {
+      state.hasGame = hasGame;
+      state.running = hasGame;
+      const std::vector<Menu> bar = menuBar(state, platform);
+      for (const auto& [kind, title] : kinds) {
+        const MenuItem& one = find(bar, Command::PortKind, portKindValue(JoypadPort::One, kind));
+        const MenuItem& two = find(bar, Command::PortKind, portKindValue(JoypadPort::Two, kind));
+        EXPECT_EQ(one.checked, kind == PortSetting::Controller) << title;
+        EXPECT_EQ(two.checked, kind == PortSetting::Multitap) << title;
+        EXPECT_TRUE(one.enabled) << title << (hasGame ? " with a game" : " without one");
+        EXPECT_TRUE(two.enabled) << title << (hasGame ? " with a game" : " without one");
+        EXPECT_EQ(one.title, platform == Platform::Windows ? "&" + title : title);
+      }
+    }
+  }
+  // Under each port's own submenu, in order.
+  const std::vector<Menu> bar = menuBar(state, Platform::Mac);
+  const MenuItem& portTwo = submenuOf(bar, "Port 2");
+  ASSERT_EQ(portTwo.submenu.size(), 4u);
+  for (std::size_t i = 0; i < kinds.size(); ++i) {
+    EXPECT_EQ(portTwo.submenu[i].value, portKindValue(JoypadPort::Two, kinds[i].first));
+  }
+  EXPECT_TRUE(portTwo.submenu[2].checked);
+  // Automatic is what a state starts with.
+  const std::vector<Menu> plain = menuBar(MenuState{}, Platform::Linux);
+  EXPECT_TRUE(find(plain, Command::PortKind, portKindValue(JoypadPort::One, PortSetting::Automatic)).checked);
+  EXPECT_TRUE(find(plain, Command::PortKind, portKindValue(JoypadPort::Two, PortSetting::Automatic)).checked);
 }
 
 TEST(SnagglesMenu, ViewCarriesFullScreenWithEachPlatformsKey) {

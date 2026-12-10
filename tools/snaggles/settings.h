@@ -41,6 +41,9 @@
 //   mapping = automatic
 //   replay = off
 //   replay path =
+//   [input]
+//   port 1 = automatic
+//   port 2 = automatic
 //   [recording]
 //   record = off
 //   folder =
@@ -81,10 +84,17 @@
 // `pixel shape` is `square` or `tv`, and `interface size` one of `small`,
 // `medium`, `large` and `extra large`.
 //
+// `port 1` and `port 2` are what is in each controller port: `automatic`, a
+// controller while the keyboard or a controller drives the port and nothing
+// otherwise; `controller`, a controller always; `multitap`, a multitap whose four
+// sockets fill as controllers are plugged in; or `none`, nothing
+// (`player::PortSetting`).
+//
 // Sizes are in GB of a billion bytes, as the `--disasm-*` options take them; a
 // path is the rest of its line, its spaces at either end dropped. Nothing here
 // opens a file or a window.
 
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <optional>
@@ -95,6 +105,7 @@
 #include "player/display.h"
 #include "player/fit.h"
 #include "player/interlace.h"
+#include "player/pads.h"
 #include "player/run_options.h"
 
 namespace snaggletooth::snaggles {
@@ -174,6 +185,8 @@ struct Settings {
   std::string mapping;  // the controller mapping's file; empty takes the user files' or the built-in one
   Replay replay = Replay::Off;
   std::string replayPath;  // the script, or the folder of scripts
+  // [input]
+  std::array<player::PortSetting, 2> ports{player::PortSetting::Automatic, player::PortSetting::Automatic};
   // [recording]
   bool record = false;
   std::string recordFolder;  // where each game's recording goes; nothing is recorded without one
@@ -219,6 +232,8 @@ enum class Setting : std::uint8_t {
   PauseInBackground,
   Mapping,
   Replay,  // the mode and its path together
+  Port1,
+  Port2,
   Record,
   RecordFolder,
   PictureThread,

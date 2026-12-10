@@ -48,6 +48,7 @@ The Mac's menu bar:
 | Snaggles | About Snaggles · Settings… ⌘, · Services · Hide Snaggles ⌘H · Hide Others ⌥⌘H · Show All · Quit Snaggles ⌘Q |
 | File | Open Game… ⌘O · New Disassembly… · Open Disassembly… · Open Recent ▸ · Close Window ⌘W |
 | Emulation | Resume ⌘P · Pause ⌘P · Stop · Reset ⌘R · Speed ▸ |
+| Input | Port 1 ▸ Automatic · Controller · Multitap · None · Port 2 ▸ the same |
 | View | Window Size ▸ 1× to 6× · Enter Full Screen ⌘↩ |
 | Window | Minimize ⌘M · Zoom · Show Disassembly Stats ⌘D · Attach Stats to Game Window · Bring All to Front |
 
@@ -57,6 +58,7 @@ Windows and Linux:
 |---|---|
 | File | Open Game… Ctrl+O · New Disassembly… · Open Disassembly… · Open Recent ▸ · Close Game Ctrl+W · Settings… Ctrl+, · Exit (Windows) or Quit Ctrl+Q (Linux) |
 | Emulation | Resume Ctrl+P · Pause Ctrl+P · Stop · Reset Ctrl+R · Speed ▸ |
+| Input | Port 1 ▸ Automatic · Controller · Multitap · None · Port 2 ▸ the same |
 | View | Window Size ▸ 1× to 6× · Full Screen F11 |
 | Window | Show Disassembly Stats Ctrl+D · Attach Stats to Game Window |
 
@@ -64,13 +66,15 @@ On Windows the menu bar is the window's own and Alt opens it; on Linux it is dra
 
 Window Size checks the preset the window is at, and none while the window is at a size of your own; its sizes are dimmed in full screen. Enter Full Screen reads Exit Full Screen in full screen on the Mac, and Full Screen is checked there on Windows and Linux. On Windows and Linux Alt+Return is full screen beside F11.
 
+Input sets what is in each of the console's two controller ports, as plugging something into the console does. Automatic, the default, is a controller while the keyboard or a controller drives the port, and nothing otherwise. Controller is a controller whether or not anything drives it; with nothing driving it, the game sees a controller with no button pressed. Multitap is Nintendo's multitap, with four sockets, A to D, each a controller while the keyboard or a controller drives it. None is an empty port, whatever is connected to the computer. The kind in use is checked. A choice applies to the running game at once and is kept for every game after it. A multitap's sockets fill as the ports do, in the order your mapping's `port` gives: with a multitap in port 2, the first controller takes port 1 and the next four take sockets A to D ([pad-config.md §5](../../docs/pad-config.md#5-ports)). Port 1 and Port 2 are `snes_player`'s `--port1` and `--port2`. A game replayed from a recorded run has what the run says is in each port, whatever Input says.
+
 Resume and Pause carry your controller mapping's first pause chord, and Reset its first reset chord, so the menus show the keys the game takes; a mapping with no such chord leaves the item without one. Close Window and Close Game end the game; on the Mac, Close Window closes the Settings, New Disassembly or Disassembly window instead when that window has the keyboard. Show Disassembly Stats reads Hide Disassembly Stats while the stats show.
 
 Open Recent lists the games you opened most recently, then a separator and the disassemblies, each newest first, and Clear Menu last. A game is listed by its file name and a disassembly by its folder's name followed by ` — Disassembly`; two that would read the same add the name of the folder each is in. Snaggles keeps ten. An entry whose file or folder is gone is said to be missing and leaves the list.
 
 ## Playing a game
 
-The keyboard and every controller connected drive the game as they do in `snes_player`: the controllers connected before the game opens are taken as it opens, each on the lowest port free, and the keyboard drives the game while the game's window has the keyboard. Your controller mapping is the one the Settings window names, the one in your files, or the built-in one ([pad-config.md](../../docs/pad-config.md)).
+The keyboard and every controller connected drive the game as they do in `snes_player`: the controllers connected before the game opens are taken as it opens, each in the lowest place free, and the keyboard drives the game while the game's window has the keyboard. What is in each port — a controller, a multitap or nothing — is the Input menu's ([The menus](#the-menus)). Your controller mapping is the one the Settings window names, the one in your files, or the built-in one ([pad-config.md](../../docs/pad-config.md)).
 
 Emulation ▸ Pause stops the game between two runs of the machine: no cycle runs, the last picture stays, and the title says `Paused`. Resume, or the pause chord, plays it on. While the game is being disassembled, Pause and Resume are the disassembly's own pause, with its panel over the game ([Disassembling as you play](../player/README.md#disassembling-as-you-play)). Reset is the console's reset button; a game replayed from a recorded script, or recording one, leaves it alone, as `snes_player` does. Stop ends the game.
 
@@ -141,6 +145,9 @@ pause in background = off
 mapping = automatic
 replay = off
 replay path =
+[input]
+port 1 = automatic
+port 2 = automatic
 [recording]
 record = off
 folder =
@@ -174,7 +181,7 @@ game = /path/one.sfc
 disassembly = /path/to/a disassembly
 ```
 
-`window size` is the preset, 1 to 6. `window width` and `window height` are the size you gave the window, in points, which the next window opens at in the preset's place; both are `automatic` at a preset, and the two stand together or not at all. `full screen` is whether the last game was left in full screen. `pixel shape` is `square` or `tv`, and `interface size` one of `small`, `medium`, `large` and `extra large`. A `--scale` on the command line opens the first game at that preset over a size you gave.
+`window size` is the preset, 1 to 6. `window width` and `window height` are the size you gave the window, in points, which the next window opens at in the preset's place; both are `automatic` at a preset, and the two stand together or not at all. `full screen` is whether the last game was left in full screen. `pixel shape` is `square` or `tv`, and `interface size` one of `small`, `medium`, `large` and `extra large`. A `--scale` on the command line opens the first game at that preset over a size you gave. `port 1` and `port 2` are what is in each controller port, as Input sets it: `automatic`, `controller`, `multitap` or `none`.
 
 Sizes are in GB of a billion bytes. A path is the rest of its line, its spaces at either end dropped. A line Snaggles cannot read is skipped and its setting keeps its default, so a settings file never keeps Snaggles from opening.
 

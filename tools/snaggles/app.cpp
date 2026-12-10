@@ -728,6 +728,12 @@ void App::command(Command command, int value) {
     case Command::FullScreen:
       toggleFullScreen();
       break;
+    case Command::PortKind: {
+      Settings after = shown();
+      after.ports[static_cast<std::size_t>(portOfValue(value))] = kindOfValue(value);
+      change(after);
+      break;
+    }
     default:
       break;
   }
@@ -789,9 +795,14 @@ void App::change(const Settings& after) {
   const Settings before = shown();
   takeChanges(saved_, launchSettings_, before, after);
   const Settings now = shown();
-  // Play Sound, Pixel Shape and Interface Size apply at once, and Window Size where
-  // the person chose one (`applyPreset`); the rest applies to the next game.
+  // Play Sound, Pixel Shape, Interface Size and what is in each controller port
+  // apply at once, and Window Size where the person chose one (`applyPreset`); the
+  // rest applies to the next game.
   if (session_ && now.sound != before.sound) session_->setMute(!now.sound);
+  for (const JoypadPort port : {JoypadPort::One, JoypadPort::Two}) {
+    const std::size_t at = static_cast<std::size_t>(port);
+    if (session_ && now.ports[at] != before.ports[at]) session_->setPortKind(port, now.ports[at]);
+  }
   if (now.pixelShape != before.pixelShape) {
     // A smaller window is allowed before the window takes the new shape's size, and
     // a larger one is required once it has (`limitWindow`).
@@ -862,6 +873,7 @@ MenuState App::menuState() const {
   state.hasWindow = window_ != nullptr;
   state.fullScreen = fullScreen();
   state.scale = currentPreset();
+  state.ports = shown().ports;
   state.recent = recentEntries(saved_.recent);
   if (!hotkeys_.pause.empty()) state.pauseChord = menuChordOf(hotkeys_.pause.front());
   if (!hotkeys_.reset.empty()) state.resetChord = menuChordOf(hotkeys_.reset.front());

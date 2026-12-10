@@ -13,10 +13,10 @@
 //   const std::vector<snaggles::Menu> bar = snaggles::menuBar(state, snaggles::Platform::Mac);
 //
 // The Mac's bar is the application menu (About Snaggles, Settings…, Services, Hide
-// Snaggles, Hide Others, Show All, Quit Snaggles), File, Emulation, View and
-// Window. Windows and Linux have File, Emulation, View and Window, Settings… and
-// Exit (Quit on Linux) at the end of File, and on Windows `&` marks each item's
-// mnemonic. Open Recent lists the recent games, then the recent disassemblies,
+// Snaggles, Hide Others, Show All, Quit Snaggles), File, Emulation, Input, View
+// and Window. Windows and Linux have File, Emulation, Input, View and Window,
+// Settings… and Exit (Quit on Linux) at the end of File, and on Windows `&` marks
+// each item's mnemonic. Open Recent lists the recent games, then the recent disassemblies,
 // each newest first, a separator between the two, and Clear Menu last.
 //
 // View holds Window Size, 1× to 6×, the preset standing checked, none checked
@@ -24,6 +24,18 @@
 // screen; then the full-screen item: on the Mac Enter Full Screen, Exit Full
 // Screen while in it, ⌘Return; on Windows and Linux Full Screen, checked while in
 // it, F11, and Alt+Return beside it (`isFullScreenKey`).
+//
+// Input holds Port 1 and Port 2, each a submenu of Automatic, Controller, Multitap
+// and None, what the settings' `port 1` and `port 2` hold checked
+// (`player::PortSetting`); every item is enabled, with a game or without one.
+// Choosing one is `Command::PortKind`, its value `portKindValue(port, kind)`:
+//
+//   const snaggles::MenuCommand chosen{.command = snaggles::Command::PortKind,
+//                                      .value = snaggles::portKindValue(JoypadPort::Two,
+//                                                                       player::PortSetting::Multitap)};
+//   const JoypadPort port = snaggles::portOfValue(chosen.value);         // JoypadPort::Two
+//   const player::PortSetting kind = snaggles::kindOfValue(chosen.value);  // PortSetting::Multitap
+//
 // Nothing here opens a window or reads a key.
 
 #include <cstdint>
@@ -31,7 +43,10 @@
 #include <string>
 #include <vector>
 
+#include <array>
+
 #include "player/display.h"
+#include "player/pads.h"
 #include "snaggles/settings.h"
 
 namespace snaggletooth::snaggles {
@@ -64,6 +79,7 @@ enum class Command : std::uint8_t {
   Speed,       // `MenuItem::value` is the percent, or 0 for Unlimited
   WindowSize,  // `MenuItem::value` is the multiple, 1 to 6
   FullScreen,  // the game's window into or out of full screen
+  PortKind,    // `MenuItem::value` is `portKindValue(port, kind)`
   Services,
   Hide,
   HideOthers,
@@ -72,6 +88,18 @@ enum class Command : std::uint8_t {
   Zoom,
   BringAllToFront,
 };
+
+// A `Command::PortKind` item's value: the port's index times 4, plus the kind.
+[[nodiscard]] constexpr int portKindValue(JoypadPort port, player::PortSetting kind) noexcept {
+  return static_cast<int>(port) * 4 + static_cast<int>(kind);
+}
+// The port and the kind a `Command::PortKind` item's value names.
+[[nodiscard]] constexpr JoypadPort portOfValue(int value) noexcept {
+  return value / 4 == 0 ? JoypadPort::One : JoypadPort::Two;
+}
+[[nodiscard]] constexpr player::PortSetting kindOfValue(int value) noexcept {
+  return static_cast<player::PortSetting>(value % 4);
+}
 
 // A chord as a menu carries it: the modifiers as `player::KeyModifier` bits, and
 // the key as SDL names it — `P`, `,`, `F5`.
@@ -145,6 +173,8 @@ struct MenuState {
   bool ownWindowFocused = false;
   player::Speed speed;
   std::optional<unsigned> scale = 3u;  // the preset standing; nothing at a size of the person's
+  // What each controller port holds, port 1 first, as the settings give it.
+  std::array<player::PortSetting, 2> ports{player::PortSetting::Automatic, player::PortSetting::Automatic};
   std::vector<RecentEntry> recent;  // the recent list, newest first (`recentEntries`)
   std::optional<MenuChord> pauseChord;  // the mapping's first pause chord, which Resume and Pause carry
   std::optional<MenuChord> resetChord;  // and its first reset chord, which Reset carries

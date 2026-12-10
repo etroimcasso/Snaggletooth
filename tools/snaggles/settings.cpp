@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <string>
 
 #include "player/pause.h"
@@ -50,7 +51,9 @@ namespace {
   return text;
 }
 
-// Each setting's members, handed to `visit` one by one.
+// Each setting's members, handed to `visit` one by one: a pointer to the member,
+// or for one port's kind a function answering it from a `Settings`, either taken
+// through `std::invoke`.
 template <typename Visit>
 void visitSetting(Setting setting, Visit&& visit) {
   switch (setting) {
@@ -72,6 +75,12 @@ void visitSetting(Setting setting, Visit&& visit) {
       visit(&Settings::replay);
       visit(&Settings::replayPath);
       break;
+    case Setting::Port1:
+    case Setting::Port2: {
+      const std::size_t port = setting == Setting::Port1 ? 0u : 1u;
+      visit([port](auto& s) -> decltype(auto) { return (s.ports[port]); });
+      break;
+    }
     case Setting::Record: visit(&Settings::record); break;
     case Setting::RecordFolder: visit(&Settings::recordFolder); break;
     case Setting::PictureThread: visit(&Settings::pictureThread); break;
@@ -99,12 +108,12 @@ void visitSetting(Setting setting, Visit&& visit) {
 }
 
 void copySetting(Settings& to, const Settings& from, Setting setting) {
-  visitSetting(setting, [&](auto member) { to.*member = from.*member; });
+  visitSetting(setting, [&](auto member) { std::invoke(member, to) = std::invoke(member, from); });
 }
 
 [[nodiscard]] bool sameSetting(const Settings& a, const Settings& b, Setting setting) {
   bool same = true;
-  visitSetting(setting, [&](auto member) { same = same && a.*member == b.*member; });
+  visitSetting(setting, [&](auto member) { same = same && std::invoke(member, a) == std::invoke(member, b); });
   return same;
 }
 
@@ -158,6 +167,13 @@ void readLine(Settings& s, std::string_view section, std::string_view name, std:
       if (value == "folder") s.replay = Replay::Folder;
     } else if (name == "replay path") {
       s.replayPath = std::string(value);
+    }
+  } else if (section == "input") {
+    if (name == "port 1" || name == "port 2") {
+      for (const player::PortSetting kind : {player::PortSetting::Automatic, player::PortSetting::Controller,
+                                             player::PortSetting::Multitap, player::PortSetting::None}) {
+        if (value == player::portSettingName(kind)) s.ports[name == "port 1" ? 0u : 1u] = kind;
+      }
     }
   } else if (section == "recording") {
     if (name == "record") {
@@ -231,7 +247,8 @@ const std::vector<Setting>& allSettings() {
   static const std::vector<Setting> every = {
       Setting::Region,        Setting::Vsync,        Setting::Interlace,   Setting::Sound,
       Setting::WindowSize,    Setting::FullScreen,   Setting::PixelShape,  Setting::InterfaceSize,
-      Setting::PauseInBackground, Setting::Mapping,  Setting::Replay,      Setting::Record,
+      Setting::PauseInBackground, Setting::Mapping,  Setting::Replay,      Setting::Port1,
+      Setting::Port2,         Setting::Record,
       Setting::RecordFolder,  Setting::PictureThread, Setting::SoundThread, Setting::Gpu,
       Setting::GitRepository, Setting::CommitEachSession, Setting::Ram,   Setting::Files,
       Setting::Snapshots,     Setting::BufferFolder, Setting::Threads,     Setting::ResumeAt,
@@ -306,6 +323,9 @@ std::string writeSettings(const Settings& s) {
   line("mapping", s.mapping.empty() ? "automatic" : s.mapping);
   line("replay", s.replay == Replay::Off ? "off" : s.replay == Replay::Script ? "script" : "folder");
   line("replay path", s.replayPath);
+  out += "[input]\n";
+  line("port 1", player::portSettingName(s.ports[0]));
+  line("port 2", player::portSettingName(s.ports[1]));
   out += "[recording]\n";
   line("record", switchText(s.record));
   line("folder", s.recordFolder);
@@ -394,11 +414,11 @@ Launch launchOf(const player::CommandLine& commandLine) {
         s.resumeAt = o.liveOptions.pause.resumePercent;
         give(Setting::ResumeAt);
         break;
+      case Given::Port1: s.ports[0] = o.ports[0]; give(Setting::Port1); break;
+      case Given::Port2: s.ports[1] = o.ports[1]; give(Setting::Port2); break;
       case Given::Unthrottled:
       case Given::Disasm:
       case Given::EmulationThread:
-      case Given::Port1:
-      case Given::Port2:
         break;
     }
   }
@@ -427,6 +447,7 @@ player::RunOptions runOptionsFor(const Settings& s, const std::filesystem::path&
   if (s.replay == Replay::Script) o.inputPath = s.replayPath;
   if (s.replay == Replay::Folder) o.inputDir = s.replayPath;
   o.configPath = s.mapping;
+  o.ports = s.ports;
   o.regionName = s.region;
   o.vsync = s.vsync;
   o.interlace = s.interlace;

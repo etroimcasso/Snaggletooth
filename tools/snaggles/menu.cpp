@@ -181,6 +181,23 @@ std::vector<Menu> menuBar(const MenuState& state, Platform platform) {
   emulation.items.push_back(std::move(speed));
   bar.push_back(std::move(emulation));
 
+  // Input.
+  Menu input{.title = titled("&Input", platform), .items = {}};
+  for (const JoypadPort port : {JoypadPort::One, JoypadPort::Two}) {
+    MenuItem kinds = made(port == JoypadPort::One ? "Port &1" : "Port &2", Command::None);
+    for (const auto& [kind, title] : {std::pair{player::PortSetting::Automatic, "&Automatic"},
+                                      std::pair{player::PortSetting::Controller, "&Controller"},
+                                      std::pair{player::PortSetting::Multitap, "&Multitap"},
+                                      std::pair{player::PortSetting::None, "&None"}}) {
+      MenuItem choice = made(title, Command::PortKind);
+      choice.value = portKindValue(port, kind);
+      choice.checked = state.ports[static_cast<std::size_t>(port)] == kind;
+      kinds.submenu.push_back(std::move(choice));
+    }
+    input.items.push_back(std::move(kinds));
+  }
+  bar.push_back(std::move(input));
+
   // View.
   Menu view{.title = titled("&View", platform), .items = {}};
   MenuItem size = made("&Window Size", Command::None);
