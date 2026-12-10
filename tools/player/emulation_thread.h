@@ -147,7 +147,7 @@ class PostedPort final : public FramePort {
   // Whether the game asked for the pads since they were last answered.
   [[nodiscard]] bool padsAsked() const;
   // What each port holds now. An answer nobody asked for is kept as the newest.
-  void answerPads(const PadPair& held);
+  void answerPads(const PortsHeld& held);
   // The rate told since the last one taken.
   [[nodiscard]] std::optional<PostedRate> takeRate();
   // Whether the game asked for the eye since this last said so (`attention`).
@@ -192,7 +192,7 @@ class PostedPort final : public FramePort {
   void shape(unsigned width, unsigned rows) override;
   void showDevice(unsigned width, unsigned rows) override;
   [[nodiscard]] SpeedPlan takeSpeed(const Speed& speed) override;
-  [[nodiscard]] PadPair pads(std::uint32_t frame, bool live) override;
+  [[nodiscard]] PortsHeld pads(std::uint32_t frame, bool live) override;
   void rate(const std::string& text, std::uint64_t nanos) override;
   [[nodiscard]] bool closing() override;
   [[nodiscard]] bool takePause() override;
@@ -232,7 +232,7 @@ class PostedPort final : public FramePort {
   bool presentsCome_ = true;     // no show's wait has run out since the last report
   std::uint64_t unpresented_ = 0;
 
-  PadPair held_;                  // the newest answer
+  PortsHeld held_;                // the newest answer
   std::uint64_t padAsks_ = 0;     // the sample points that asked
   std::uint64_t padAnswered_ = 0; // the ask the newest answer was made after
 

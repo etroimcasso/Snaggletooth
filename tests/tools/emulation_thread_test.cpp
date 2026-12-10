@@ -159,7 +159,7 @@ struct Still final : FramePort {
   void shape(unsigned, unsigned) override {}
   void showDevice(unsigned, unsigned) override {}
   [[nodiscard]] SpeedPlan takeSpeed(const Speed&) override { return SpeedPlan{}; }
-  [[nodiscard]] PadPair pads(std::uint32_t, bool) override { return PadPair{}; }
+  [[nodiscard]] PortsHeld pads(std::uint32_t, bool) override { return PortsHeld{}; }
   void rate(const std::string&, std::uint64_t) override {}
   [[nodiscard]] bool closing() override { return false; }
   [[nodiscard]] bool takePause() override { return false; }
@@ -210,6 +210,17 @@ class PlayerEmulationThread : public ::testing::Test {
   std::filesystem::path root_;
 };
 
+// A port holding `pad`, or an empty port where it is nothing.
+disasm::PortState portHolding(const std::optional<Joypad>& pad) {
+  if (!pad) return disasm::PortState{};
+  return disasm::PortState{.kind = PortKind::Pad, .pads = {pad, std::nullopt, std::nullopt, std::nullopt}};
+}
+
+// The two ports holding a pad each, or nothing.
+PortsHeld padsIn(const std::optional<Joypad>& one, const std::optional<Joypad>& two) {
+  return PortsHeld{.one = portHolding(one), .two = portHolding(two)};
+}
+
 }  // namespace
 
 TEST_F(PlayerEmulationThread, TheThreadedRunRecordsWhatTheInlineRunRecords) {
@@ -245,7 +256,7 @@ TEST_F(PlayerEmulationThread, TheThreadedRunRecordsWhatTheInlineRunRecords) {
       GameLoop game(there.machine, port, there.clock(), setup);
       game.record(threadedAt, "run", threadedAt / "run.snaginput");
       there.machine.setFrameObserver(&game);
-      port.answerPads(PadPair{});
+      port.answerPads(PortsHeld{});
       game.beginRun();
       EXPECT_FALSE(port.ended()) << what;
       EmulationThread thread(game, port);
@@ -505,7 +516,7 @@ TEST_F(PlayerEmulationThread, ThePadsAreAskedAtTheSamplePointAndTheLastAnswerSta
     game.record(root_, "answered", root_ / "answered.snaginput");
     bench.machine.setFrameObserver(&game);
     // Frame zero's pads are the answer left before the run begins, with nothing asked.
-    port.answerPads(PadPair{.one = holding(&Joypad::start), .two = std::nullopt});
+    port.answerPads(padsIn(holding(&Joypad::start), std::nullopt));
     game.beginRun();
     EXPECT_FALSE(port.padsAsked());
     EXPECT_EQ(bench.machine.joypad(JoypadPort::One), std::optional<Joypad>(holding(&Joypad::start)));
@@ -515,7 +526,7 @@ TEST_F(PlayerEmulationThread, ThePadsAreAskedAtTheSamplePointAndTheLastAnswerSta
     thread.start();
     for (unsigned ask = 1; ask <= 5u; ++ask) {
       ASSERT_TRUE(eventually([&port] { return port.padsAsked(); })) << ask;
-      port.answerPads(PadPair{.one = ask >= 3u ? holding(&Joypad::b) : Joypad{}, .two = std::nullopt});
+      port.answerPads(padsIn(ask >= 3u ? holding(&Joypad::b) : Joypad{}, std::nullopt));
       EXPECT_FALSE(port.padsAsked()) << ask;
     }
     // The sixth ask is left unanswered and the game closed: the wait ends, and the
@@ -548,7 +559,7 @@ TEST_F(PlayerEmulationThread, ThePadsAreAskedAtTheSamplePointAndTheLastAnswerSta
     GameLoop game(bench.machine, port, bench.clock(), setup);
     game.record(root_, "unanswered", root_ / "unanswered.snaginput");
     bench.machine.setFrameObserver(&game);
-    port.answerPads(PadPair{.one = holding(&Joypad::a), .two = holding(&Joypad::x)});
+    port.answerPads(padsIn(holding(&Joypad::a), holding(&Joypad::x)));
     game.beginRun();
     EmulationThread thread(game, port);
     thread.start();
@@ -576,7 +587,7 @@ TEST_F(PlayerEmulationThread, ThePadsAreAskedAtTheSamplePointAndTheLastAnswerSta
     setup.seconds = 1u;
     GameLoop game(bench.machine, port, bench.clock(), setup);
     bench.machine.setFrameObserver(&game);
-    port.answerPads(PadPair{.one = holding(&Joypad::a), .two = holding(&Joypad::x)});
+    port.answerPads(padsIn(holding(&Joypad::a), holding(&Joypad::x)));
     game.beginRun();
     EmulationThread thread(game, port);
     thread.start();
@@ -586,6 +597,40 @@ TEST_F(PlayerEmulationThread, ThePadsAreAskedAtTheSamplePointAndTheLastAnswerSta
     EXPECT_EQ(game.frames(), 60u);
     EXPECT_EQ(bench.machine.joypad(JoypadPort::One), script.padAt(JoypadPort::One, 59u));
     EXPECT_EQ(bench.machine.joypad(JoypadPort::Two), script.padAt(JoypadPort::Two, 59u));
+  }
+  {
+    // A multitap answered crosses to the game whole, its four sockets with it.
+    Bench bench(examples::movingImage());
+    PostedPort port(PostedSetup{.plan = notHeld(), .wake = {}, .padWaitNanos = kLongWait, .showWaitNanos = kLongWait});
+    GameLoop game(bench.machine, port, bench.clock(), unthrottled());
+    game.record(root_, "multitap", root_ / "multitap.snaginput");
+    bench.machine.setFrameObserver(&game);
+    disasm::PortState tap{.kind = PortKind::Multitap,
+                          .pads = {Joypad{}, holding(&Joypad::l), std::nullopt, std::nullopt}};
+    port.answerPads(PortsHeld{.one = disasm::PortState{}, .two = tap});
+    game.beginRun();
+    EXPECT_EQ(bench.machine.multitap(JoypadPort::Two), Multitap{.pads = tap.pads});
+    EmulationThread thread(game, port);
+    thread.start();
+    for (unsigned ask = 1; ask <= 3u; ++ask) {
+      ASSERT_TRUE(eventually([&port] { return port.padsAsked(); })) << ask;
+      if (ask == 3u) tap.pads[3] = holding(&Joypad::r);
+      port.answerPads(PortsHeld{.one = disasm::PortState{}, .two = tap});
+    }
+    ASSERT_TRUE(eventually([&port] { return port.padsAsked(); }));
+    port.close();
+    thread.join();
+    bench.machine.setFrameObserver(nullptr);
+    game.finish();
+    EXPECT_EQ(game.frames(), 4u);
+    EXPECT_EQ(bench.machine.multitap(JoypadPort::Two), Multitap{.pads = tap.pads});
+    EXPECT_FALSE(bench.machine.joypad(JoypadPort::One).has_value());
+    const disasm::InputScript written = scriptOf(root_ / "multitap.snaginput");
+    EXPECT_EQ(written.portAt(JoypadPort::Two, 0u).pads[1], std::optional<Joypad>(holding(&Joypad::l)));
+    EXPECT_FALSE(written.portAt(JoypadPort::Two, 1u).pads[3].has_value());
+    EXPECT_EQ(written.portAt(JoypadPort::Two, 2u).pads[3], std::optional<Joypad>(holding(&Joypad::r)))
+        << "the third ask is frame 2's";
+    EXPECT_EQ(written.portAt(JoypadPort::Two, 3u), tap) << "the last answer stands";
   }
 }
 

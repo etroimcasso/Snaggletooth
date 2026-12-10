@@ -1,7 +1,8 @@
-// The recorded run: the script's grammar and its refusals, what a port holds at
-// a frame, and the replay — a cartridge whose two indirect jumps are taken only
-// when a button is down, one read through the auto-read and one through the
-// serial port, so a scripted run reaches code the boot alone never does.
+// The recorded run: the script's grammar and its refusals, what a port and a
+// multitap's sockets hold at a frame, and the replay — a cartridge whose two
+// indirect jumps are taken only when a button is down, one read through the
+// auto-read and one through the serial port, so a scripted run reaches code the
+// boot alone never does.
 
 #include <cstdint>
 #include <filesystem>
@@ -160,6 +161,158 @@ TEST(InputScript, UnpluggedStandsAlone) {
   EXPECT_NE(refusal("frame 10 1 a unplugged\n").find("stands alone"), std::string::npos);
 }
 
+// ---- a multitap ------------------------------------------------------------------------
+
+TEST(InputScript, AMultitapLineHoldsFourSockets) {
+  const InputScript s = script(
+      "frame 0 2 Multitap\n"
+      "frame 0 2a none\n"
+      "frame 0 2B b\n"
+      "frame 0 2c unplugged\n"
+      "frame 0 2d start\n");
+  ASSERT_EQ(s.events.size(), 5u);
+  EXPECT_TRUE(s.events[0].multitap);
+  EXPECT_FALSE(s.events[0].socket.has_value()) << "the port's own word";
+  EXPECT_EQ(s.events[1].socket, std::optional<std::uint8_t>(0u));
+  EXPECT_EQ(s.events[2].socket, std::optional<std::uint8_t>(1u)) << "socket words in any case";
+  EXPECT_FALSE(s.events[2].multitap);
+  EXPECT_EQ(s.events[3].socket, std::optional<std::uint8_t>(2u));
+  EXPECT_FALSE(s.events[3].plugged);
+  EXPECT_EQ(s.events[4].socket, std::optional<std::uint8_t>(3u));
+  const PortState expected{.kind = PortKind::Multitap,
+                           .pads = {Joypad{}, Joypad{.b = true}, std::nullopt, Joypad{.start = true}}};
+  EXPECT_EQ(s.portAt(JoypadPort::Two, 0), expected);
+  EXPECT_EQ(s.portAt(JoypadPort::Two, 9999), expected);
+  EXPECT_EQ(s.portAt(JoypadPort::One, 0), PortState{}) << "a port the script never names is empty";
+  EXPECT_TRUE(s.names(JoypadPort::Two));
+  EXPECT_FALSE(s.names(JoypadPort::One));
+}
+
+TEST(InputScript, ASocketIsPluggedFromTheMultitapsLineWithNothingPressedUntilItsOwn) {
+  const InputScript s = script(
+      "frame 10 2 multitap\n"
+      "frame 50 2b y\n"
+      "frame 60 2c unplugged\n"
+      "frame 80 2c a\n");
+  const auto at = [&s](std::uint32_t frame) { return s.portAt(JoypadPort::Two, frame); };
+  for (const std::uint32_t frame : {0u, 9u, 10u, 49u}) {
+    EXPECT_EQ(at(frame).kind, PortKind::Multitap) << frame << ": the multitap is in from power-on";
+    EXPECT_EQ(at(frame).pads[1], std::optional<Joypad>(Joypad{})) << frame << ": socket B, nothing pressed yet";
+    EXPECT_FALSE(at(frame).pads[2].has_value()) << frame << ": socket C's first line is unplugged";
+  }
+  EXPECT_EQ(at(50).pads[1], std::optional<Joypad>(Joypad{.y = true}));
+  EXPECT_FALSE(at(79).pads[2].has_value());
+  EXPECT_EQ(at(80).pads[2], std::optional<Joypad>(Joypad{.a = true}));
+  EXPECT_FALSE(at(80).pads[0].has_value()) << "socket A is never named";
+  EXPECT_FALSE(at(80).pads[3].has_value()) << "socket D is never named";
+}
+
+TEST(InputScript, ASocketNeverNamedIsEmpty) {
+  const InputScript s = script("frame 0 1 multitap\nframe 0 1c none\n");
+  const PortState held = s.portAt(JoypadPort::One, 5);
+  EXPECT_EQ(held.kind, PortKind::Multitap);
+  EXPECT_FALSE(held.pads[0].has_value());
+  EXPECT_FALSE(held.pads[1].has_value());
+  EXPECT_EQ(held.pads[2], std::optional<Joypad>(Joypad{}));
+  EXPECT_FALSE(held.pads[3].has_value());
+  EXPECT_EQ(script("frame 0 2 multitap\n").portAt(JoypadPort::Two, 0),
+            (PortState{.kind = PortKind::Multitap, .pads = {}}))
+      << "a multitap with nothing in it";
+}
+
+TEST(InputScript, ABarePortLineReplacesTheMultitap) {
+  const InputScript s = script(
+      "frame 0 2 multitap\n"
+      "frame 0 2a x\n"
+      "frame 100 2 none\n"
+      "frame 200 2 unplugged\n"
+      "frame 300 2 multitap\n"
+      "frame 300 2d r\n");
+  EXPECT_EQ(s.portAt(JoypadPort::Two, 99),
+            (PortState{.kind = PortKind::Multitap, .pads = {Joypad{.x = true}, std::nullopt, std::nullopt, std::nullopt}}));
+  EXPECT_EQ(s.portAt(JoypadPort::Two, 100),
+            (PortState{.kind = PortKind::Pad, .pads = {Joypad{}, std::nullopt, std::nullopt, std::nullopt}}));
+  EXPECT_EQ(s.portAt(JoypadPort::Two, 200), PortState{});
+  EXPECT_EQ(s.portAt(JoypadPort::Two, 300),
+            (PortState{.kind = PortKind::Multitap, .pads = {std::nullopt, std::nullopt, std::nullopt, Joypad{.r = true}}}))
+      << "socket A's line belongs to the first multitap, not the second";
+}
+
+TEST(InputScript, ASocketLineBeforeAMultitapLineIsRefused) {
+  EXPECT_EQ(refusal("frame 0 2a b\n"),
+            "line 1: `2a` is a socket of a multitap, and port 2 holds none; say `frame <n> 2 multitap` first");
+  EXPECT_EQ(refusal("frame 0 1b none\nframe 0 1 multitap\n"),
+            "line 1: `1b` is a socket of a multitap, and port 1 holds none; say `frame <n> 1 multitap` first")
+      << "on its frame the multitap's line comes first";
+  EXPECT_EQ(refusal("frame 0 2 multitap\nframe 5 2 none\nframe 6 2b a\n").find("line 3: `2b` is a socket"), 0u)
+      << "a bare port's line takes the multitap out";
+  EXPECT_EQ(refusal("frame 0 1 multitap\nframe 6 2b a\n").find("line 2: `2b` is a socket"), 0u)
+      << "the other port's multitap is no help";
+  EXPECT_EQ(script("frame 0 2 multitap\nframe 0 2b a\nframe 5 1 none\nframe 6 2c b\n").events.size(), 4u)
+      << "the other port's lines leave it standing";
+}
+
+TEST(InputScript, MultitapOnASocketWordIsRefused) {
+  EXPECT_EQ(refusal("frame 0 2 multitap\nframe 0 2b multitap\n"),
+            "line 2: `multitap` names what is in a port; `2b` is a socket");
+  EXPECT_EQ(refusal("frame 0 1 multitap a\n"), "line 1: `multitap` stands alone; it is not a button");
+  EXPECT_EQ(refusal("frame 0 1 a multitap\n"), "line 1: `multitap` stands alone; it is not a button");
+}
+
+TEST(InputScript, PortAndSocketAreDistinctWordsOnOneFrame) {
+  EXPECT_EQ(script("frame 0 2 multitap\nframe 0 2a b\nframe 0 2b b\n").events.size(), 3u);
+  EXPECT_EQ(refusal("frame 0 2 multitap\nframe 0 2a b\nframe 0 2A none\n"),
+            "line 3: port 2a is already given for frame 0");
+  EXPECT_EQ(refusal("frame 0 2 multitap\nframe 0 2 none\n"), "line 2: port 2 is already given for frame 0");
+  for (const char* word : {"2e", "3a", "12", "a", "2ab"}) {
+    EXPECT_EQ(refusal(std::string("frame 0 ") + word + " none\n"),
+              std::string("line 1: `") + word +
+                  "` is not a port; the ports are 1 and 2, and a multitap's sockets 1a to 1d and 2a to 2d")
+        << word;
+  }
+}
+
+TEST(InputScript, TheWriterWritesMultitapAndSocketLinesAndRoundTrips) {
+  const InputScript s = script(
+      "frame 0 1 none\n"
+      "frame 0 2 MULTITAP\n"
+      "frame 0 2A b Start\n"
+      "frame 0 2b none\n"
+      "frame 0 2c unplugged\n"
+      "frame 0 2d unplugged\n"
+      "frame 30 2c x\n"
+      "frame 40 1 multitap\n"
+      "frame 40 1d l\n"
+      "frame 60 2 unplugged\n"
+      "frame 90 1 a\n");
+  const std::string text = writeInputScript(s);
+  EXPECT_EQ(text,
+            "frame 0 1 none\n"
+            "frame 0 2 multitap\n"
+            "frame 0 2a b start\n"
+            "frame 0 2b none\n"
+            "frame 0 2c unplugged\n"
+            "frame 0 2d unplugged\n"
+            "frame 30 2c x\n"
+            "frame 40 1 multitap\n"
+            "frame 40 1d l\n"
+            "frame 60 2 unplugged\n"
+            "frame 90 1 a\n");
+  const InputScript back = script(text);
+  for (std::uint32_t frame = 0; frame <= 100u; ++frame) {
+    EXPECT_EQ(back.portAt(JoypadPort::One, frame), s.portAt(JoypadPort::One, frame)) << "port 1 at frame " << frame;
+    EXPECT_EQ(back.portAt(JoypadPort::Two, frame), s.portAt(JoypadPort::Two, frame)) << "port 2 at frame " << frame;
+  }
+  EXPECT_EQ(writeInputScript(back), text) << "writing the parse back is the same text";
+}
+
+TEST(InputScript, PadAtAnswersNothingForAMultitapPort) {
+  const InputScript s = script("frame 0 2 multitap\nframe 0 2a start\nframe 10 2 a\n");
+  EXPECT_FALSE(s.padAt(JoypadPort::Two, 0).has_value()) << "a multitap is no pad";
+  EXPECT_FALSE(s.padAt(JoypadPort::Two, 9).has_value());
+  EXPECT_EQ(s.padAt(JoypadPort::Two, 10), std::optional<Joypad>(Joypad{.a = true}));
+}
+
 // ---- writing one -----------------------------------------------------------------------
 
 TEST(InputScript, WritesOneLinePerEventInWireOrder) {
@@ -280,6 +433,24 @@ TEST(InputScriptReplay, TwoScriptedRunsAgree) {
   ASSERT_EQ(first.size(), 2u);
   ASSERT_EQ(first.size(), second.size());
   for (std::size_t i = 0; i < first.size(); ++i) EXPECT_TRUE(sameSighting(first[i], second[i])) << i;
+}
+
+TEST(InputScriptReplay, AMultitapsSocketReachesTheProgramThroughPortTwosSecondLine) {
+  // The cartridge above with its auto-read test moved to $421E, port 2's second
+  // line: with $4201 bit 7 at its power-on 1, a multitap in port 2 puts socket B
+  // there. A down jumps through the pointer at $8100 to $8200.
+  std::vector<std::uint8_t> rom = buttonDispatchImage();
+  put(rom, 0x0311u, {0xADu, 0x1Eu, 0x42u,   // $8311 LDA !$421E
+                     0x29u, 0x80u});        // $8314 AND #$80     A
+  const auto reached = [&rom](const std::string& text) {
+    return reachedFrom(run(rom, 12u * kFrame, script(text)), kAutoReadSite) != nullptr;
+  };
+  EXPECT_TRUE(reached("frame 0 2 multitap\nframe 5 2b a\n"));
+  EXPECT_FALSE(reached("frame 0 2 multitap\n")) << "nothing pressed";
+  EXPECT_FALSE(reached("frame 0 2 multitap\nframe 5 2a a\nframe 5 2c a\nframe 5 2d a\n"))
+      << "socket A is on the first line, and C and D are not selected";
+  EXPECT_FALSE(reached("frame 5 2 a\n")) << "a plain pad leaves the second line at 0";
+  EXPECT_FALSE(reached("frame 0 1 multitap\nframe 5 1b a\n")) << "port 1's second line is $421C";
 }
 
 TEST(InputScriptReplay, TheRequestCarriesTheScriptIntoTheTree) {

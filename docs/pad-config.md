@@ -1,6 +1,6 @@
 # Pad configuration
 
-A pad configuration is a text file that says which keys and which places on a controller hold each of the machine's twelve buttons, and which port a controller goes to. [`snes_player`](../tools/player/README.md) ships with one and uses it unless you hand it another.
+A pad configuration is a text file that says which keys and which places on a controller hold each of the machine's twelve buttons, and which port, or which socket of a multitap, a controller goes to. [`snes_player`](../tools/player/README.md) ships with one and uses it unless you hand it another.
 
 > **Status.** `snes_player` reads the keyboard and every gamepad plugged in, and
 > maps both through this file. The file's extension is `.snagpad`.
@@ -152,9 +152,18 @@ port = 2
 
 ## 5. Ports
 
-`port` is `1`, `2` or `auto`. Under `[keyboard]` it is `1` or `2` — the keyboard is on a port of its own and is never `auto`.
+`port` is `auto`, `1` or `2`, or a multitap's socket: `1b`, `1c` and `1d` for the multitap in port 1, `2b`, `2c` and `2d` for the one in port 2. `1a` and `2a` read as `1` and `2`, since a port's own place is its multitap's socket A. Under `[keyboard]` it is any of them but `auto` — the keyboard is on a port or socket of its own.
 
-A pad set to `auto` takes the lowest port free when it is plugged in. The first pad to arrive takes port 1, the next takes port 2, a third is reported and left idle, and pulling one out frees its port for the next. A pad whose family pins a port takes that port, even if it is the first to arrive.
+What each port holds is the run's to say: `snes_player`'s `--port1` and `--port2` ([tools/player/README.md](../tools/player/README.md#playing-it)) set a port to a controller while something drives it (the default), a controller always, a multitap, or nothing. A port that holds a controller offers one place, the port itself; a multitap offers four, its sockets A to D; a port that holds nothing offers none.
+
+A pad set to `auto` takes the lowest place free when it is plugged in, in the order port 1, then port 2, each port's sockets in order where it holds a multitap. With the two ports as they start, the first pad to arrive takes port 1, the next takes port 2, a third is reported and left idle, and pulling one out frees its port for the next. With a multitap in port 2, the second pad takes its socket A, and the third, fourth and fifth its sockets B, C and D. A pad whose family pins a port or a socket takes it, even if it is the first to arrive; one pinned to `2b` where port 2 holds no multitap is reported and left idle, and so is one whose pinned place is taken.
+
+```
+[gamepad sony]
+port = 2c
+```
+
+A pad left idle is kept. When what a port holds changes, every pad is seated again, in the order they arrived, each by its own `port`: one left idle for want of a place takes one when a multitap is put in, and one in socket C is left idle when the multitap is taken out. The keyboard on a socket of a port that holds no multitap drives nothing, and the run says so.
 
 A port with no controller on it is **empty**, which a program can tell from a controller with nothing pressed — the machine answers an empty socket with zeros and a pad with its own idle word.
 
@@ -199,8 +208,8 @@ A configuration is read whole before the window opens, and a line that cannot be
 - a key that is not one of the twelve buttons and is not `port`, or one given twice;
 - a button given nothing to be held by;
 - a phrase that names no place on a pad;
-- a `port` that is not `auto`, `1` or `2` — or `auto` under `[keyboard]`;
-- two sections pinned to the same port;
+- a `port` that is not one of the eleven words — `auto`, `1`, `2`, `1a` to `1d` and `2a` to `2d` — or `auto` under `[keyboard]`;
+- two sections pinned to the same port or socket;
 - a key under `[hotkeys]` that is neither `reset` nor `pause`, either one given twice, or one chord given to both;
 - a key name the keyboard does not have;
 - a key with no modifier that a hotkey and one of the twelve buttons both name — one press would do both.
@@ -230,7 +239,20 @@ const snaggletooth::Joypad held = snaggletooth::player::padFromGamepad(input, ma
 machine.setJoypad(snaggletooth::JoypadPort::One, held);
 ```
 
-`resolve` takes the pad's family and the four letters it prints, and answers the mapping for that pad. `padFromGamepad` turns a `PadInput` — the pad's state as the application that owns the device reports it — into the `Joypad` the machine takes. `padFromKeyboard` does the same for the keys held down; its form that also takes the modifier keys holds no button while one of them the mapping does not use is down, as [The keyboard](#2-the-keyboard) describes, and is the form the player reads the keyboard through. `either` adds two together for a port they share.
+`resolve` takes the pad's family and the four letters it prints, and answers the mapping for that pad, its `port` a `PortChoice`; `resolveKeyboard` answers the keyboard's, its `port` a `Socket` — a port and a slot, 0 for the port itself and 1 to 3 for sockets B to D. `padFromGamepad` turns a `PadInput` — the pad's state as the application that owns the device reports it — into the `Joypad` the machine takes. `padFromKeyboard` does the same for the keys held down; its form that also takes the modifier keys holds no button while one of them the mapping does not use is down, as [The keyboard](#2-the-keyboard) describes, and is the form the player reads the keyboard through. `either` adds two together for a port they share.
+
+`PortSetting` is what a port is set to hold — `Automatic`, `Controller`, `Multitap` or `None`, named `automatic`, `controller`, `multitap` and `none`. `PortAssignment` seats controllers as [Ports](#5-ports) describes: `setKinds` takes the two ports' settings and seats every controller again, `plug(controller, choice)` answers the `Socket` a controller took or nothing where it is left idle, and `unplug`, `on(socket)` and `socketOf(controller)` take it out and say who is where. `portState(kind, seated)` is what a port set to `kind` holds, given the buttons of whatever is seated in each of its four sockets: a `disasm::PortState`, nothing, a pad or a multitap, as the [input script](input-script.md#6-library) carries it, and `disasm::presentPort` puts it into the machine. `PortsHeld` is the two ports' states together, which `PadRecorder::frame` takes to write a run as a script.
+
+```cpp
+snaggletooth::player::PortAssignment ports;
+ports.setKinds({snaggletooth::player::PortSetting::Automatic, snaggletooth::player::PortSetting::Multitap});
+const std::optional<snaggletooth::player::Socket> seat = ports.plug(pad, map.port);
+
+std::array<std::optional<snaggletooth::Joypad>, 4> seated{};
+if (seat && seat->port == snaggletooth::JoypadPort::Two) seated[seat->slot] = held;
+snaggletooth::disasm::presentPort(machine, snaggletooth::JoypadPort::Two,
+                                  snaggletooth::player::portState(ports.kinds()[1], seated));
+```
 
 Nothing in the library opens a device, reads an event or touches a file: it holds no reference to any windowing or input library, and an application supplies the state. The machine's own `Button`, `Joypad` and `JoypadPort` are the [machine's](snes-machine.md#the-controller-ports).
 
@@ -238,7 +260,7 @@ The library target is `snaggletooth_player_pads`.
 
 ## 9. Stability
 
-This document defines a published surface, held to the same rule as the [input script](input-script.md#7-stability): once a release reads a configuration, a later release reads it to the same effect. New sections, new keys and new phrases may be added; the meaning of a line this page describes does not change, and nothing described here is removed.
+This document defines a published surface, held to the same rule as the [input script](input-script.md#7-stability): once a release reads a configuration, a later release reads it to the same effect. New sections, new keys and new phrases may be added — the socket words `1a` to `2d` under `port` are such additions, and every file written before them reads to the same effect — and the meaning of a line this page describes does not change, and nothing described here is removed.
 
 ## See also
 

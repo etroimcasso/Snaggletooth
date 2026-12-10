@@ -27,8 +27,8 @@
 // once they are read, before the first tree, and handed to the run
 // (`disasm::BufferedRun::plan`); each tree runs the values through
 // `disasm::BufferedRun::enumerate` from the run's snapshots. A directory that
-// cannot be read hands an empty plan. The host tells the pads it presents with
-// `joypad()`.
+// cannot be read hands an empty plan. The host tells what it presents to each
+// port with `port()`.
 //
 // A session over a tree that holds run records opens with the game stopped
 // (`Stopped::Opening`) while the records are read and the plan is made, and
@@ -346,9 +346,9 @@ class LiveDisassembly {
   void togglePause();
   // The console's reset line, through the run (`disasm::BufferedRun::reset`).
   void reset();
-  // A pad the host presents, told as `disasm::BufferedRun::joypad` takes it,
-  // from inside a frame report or between runs of the machine.
-  void joypad(JoypadPort port, const std::optional<Joypad>& pad);
+  // What the host presents to a port, told as `disasm::BufferedRun::port` takes
+  // it, from inside a frame report or between runs of the machine.
+  void port(JoypadPort port, const disasm::PortState& held);
   // How many times the beam has wrapped to line 0 since power-on
   // (`disasm::BufferedRun::frame`): the frame a host presents an input script's
   // pads for.

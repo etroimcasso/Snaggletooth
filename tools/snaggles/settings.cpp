@@ -397,6 +397,8 @@ Launch launchOf(const player::CommandLine& commandLine) {
       case Given::Unthrottled:
       case Given::Disasm:
       case Given::EmulationThread:
+      case Given::Port1:
+      case Given::Port2:
         break;
     }
   }

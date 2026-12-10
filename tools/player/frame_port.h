@@ -10,10 +10,10 @@
 //
 //   class Window final : public player::FramePort {
 //     void show(const player::Shown& picture) override { present(picture); }
-//     player::PadPair pads(std::uint32_t, bool live) override {
+//     player::PortsHeld pads(std::uint32_t, bool live) override {
 //       pumpEvents();
-//       return live ? player::PadPair{.one = held(JoypadPort::One), .two = held(JoypadPort::Two)}
-//                   : player::PadPair{};
+//       return live ? player::PortsHeld{.one = held(JoypadPort::One), .two = held(JoypadPort::Two)}
+//                   : player::PortsHeld{};
 //     }
 //     ...
 //   };
@@ -43,16 +43,10 @@
 #include "player/display.h"
 #include "player/interlace.h"
 #include "player/panel.h"
+#include "player/pads.h"
 #include "snaggletooth/snes/snes.h"
 
 namespace snaggletooth::player {
-
-// What each controller port holds at a frame's sample point; nothing is a
-// socket with no controller in it.
-struct PadPair {
-  std::optional<Joypad> one;
-  std::optional<Joypad> two;
-};
 
 // What a run paces by once the window has taken a speed.
 struct SpeedPlan {
@@ -92,9 +86,10 @@ class FramePort {
   // sets its present for it and answers what the run paces by from here.
   [[nodiscard]] virtual SpeedPlan takeSpeed(const Speed& speed) = 0;
   // The sample point of frame `frame`, after the frame's wait: every event
-  // waiting is taken, and with `live` the answer is what each port holds now. A
-  // run driven by a script passes `live` false and reads no part of the answer.
-  [[nodiscard]] virtual PadPair pads(std::uint32_t frame, bool live) = 0;
+  // waiting is taken, and with `live` the answer is what each port holds now:
+  // nothing, a pad, or a multitap and its four sockets (`PortsHeld`). A run
+  // driven by a script passes `live` false and reads no part of the answer.
+  [[nodiscard]] virtual PortsHeld pads(std::uint32_t frame, bool live) = 0;
   // Every thirtieth frame: the rate over those thirty as `60.098 fps`, and the
   // clock's reading it was worked out at.
   virtual void rate(const std::string& text, std::uint64_t nanos) = 0;

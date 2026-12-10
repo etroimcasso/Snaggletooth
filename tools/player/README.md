@@ -5,6 +5,7 @@
 ```
 snes_player <image> [--out <directory>] [--seconds N] [--scale N]
                     [--input <script> | --input-dir <directory>] [--config <file>]
+                    [--port1 automatic|controller|multitap|none] [--port2 automatic|controller|multitap|none]
                     [--region ntsc|pal] [--vsync on|off|auto] [--unthrottled]
                     [--interlace weave|bob|off] [--apu-thread] [--ppu-thread] [--emulation-thread]
                     [--ppu-verify] [--gpu-ppu] [--gpu-verify] [--mute] [--quiet]
@@ -147,7 +148,30 @@ The sound goes to the default playback device as the machine makes it, 32 kHz st
 
 ## Playing it
 
-The keyboard and every gamepad plugged in drive the ports. Each pad is taken as it arrives, given the lowest port free, and named on the way in — the family it belongs to and what the system calls it — so you can see which controller went where. Pulling one out empties its port at once, and the next pad plugged in takes the port that came free. A third pad is reported and left idle.
+The keyboard and every gamepad plugged in drive the ports. Each pad is taken as it arrives, given the lowest port free, and named on the way in — where it went, the family it belongs to and what the system calls it — so you can see which controller went where. Pulling one out empties its port at once, and the next pad plugged in takes the port that came free. With the ports as they start, a third pad is reported and left idle.
+
+`--port1` and `--port2` say what is in each of the console's two controller ports:
+
+| Kind | What the port holds |
+|---|---|
+| `automatic` | a controller while the keyboard or a pad drives the port, and nothing while neither does. The **default**. |
+| `controller` | a controller whether or not anything drives it, so the game sees a pad with nothing pressed |
+| `multitap` | a multitap with four sockets, A to D, each a controller while something drives it |
+| `none` | nothing, whatever is plugged in |
+
+A port set to anything but `automatic` is said at the start —
+
+```
+port 2: a multitap
+```
+
+A multitap's sockets fill as pads arrive, as the ports do: with one in port 2, the first pad takes port 1, the next four sockets A to D, and a sixth is reported and left idle. Each is named with where it went —
+
+```
+port 2, socket b: a sony pad, <name>
+```
+
+A mapping's `port` puts a family, or the keyboard, in a socket of its own with `2b`, `2c` or `2d`, and `1b` to `1d` for a multitap in port 1 ([pad-config.md §5](../../docs/pad-config.md#5-ports)). A game made for the multitap finds it as it finds one on the console. A recorded run says what was in each port itself, so either option beside `--input` or `--input-dir` is refused, and a run recorded with a multitap in a port replays with it there.
 
 A pad is read by **where its buttons sit** rather than by the letters printed on them, so every family plays the same way round: the button under your thumb at the south position is B, east is A, west is Y, north is X. The keyboard's default puts the four face buttons at the same positions — `Z` is B, `X` is A, `A` is Y, `S` is X, with `Q` and `W` for L and R, `Return` for Start, `Backspace` for Select, and the arrows for the d-pad.
 

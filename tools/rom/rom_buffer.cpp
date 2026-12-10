@@ -32,6 +32,24 @@
 
 namespace snaggletooth::disasm {
 
+PadsRecord padsRecordOf(JoypadPort port, const PortState& held) noexcept {
+  PadsRecord record{.port = port, .kind = held.kind, .sockets = {}};
+  for (std::size_t s = 0; s < record.sockets.size(); ++s) {
+    if (!held.pads[s]) continue;
+    record.sockets[s].plugged = true;
+    static_cast<void>(held.pads[s]->asBytes(record.sockets[s].pad));
+  }
+  return record;
+}
+
+PortState portStateOf(const PadsRecord& record) noexcept {
+  PortState held{.kind = record.kind, .pads = {}};
+  for (std::size_t s = 0; s < record.sockets.size(); ++s) {
+    if (record.sockets[s].plugged) held.pads[s] = Joypad::fromBytes(record.sockets[s].pad);
+  }
+  return held;
+}
+
 std::size_t payloadBytes(RecordKind kind, const std::uint8_t* payload) noexcept {
   switch (kind) {
     case RecordKind::Access: return sizeof(BusAccess);

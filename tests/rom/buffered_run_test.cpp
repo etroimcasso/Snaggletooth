@@ -9,9 +9,11 @@
 // the run's threads to, and the snapshots a run handed a plan keeps in files
 // under their ceiling and in RAM past it.
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <algorithm>
 #include <fstream>
@@ -28,6 +30,7 @@
 #include "examples/example_cartridges.h"
 #include "gtest/gtest.h"
 #include "run_test_support.h"
+#include "rom/rom_buffer.h"
 #include "rom/rom_buffered_run.h"
 #include "rom/rom_disasm.h"
 #include "rom/rom_observe.h"
@@ -222,9 +225,9 @@ EnumerationPlan toolkitPlan(std::span<const std::uint8_t> rom, std::uint64_t cyc
 // Gives each port what the script holds at `frame`, and tells the run.
 void presentAndTell(Snes& machine, BufferedRun& run, const InputScript& input, std::uint32_t frame) {
   for (const JoypadPort port : {JoypadPort::One, JoypadPort::Two}) {
-    const std::optional<Joypad> pad = input.padAt(port, frame);
-    machine.setJoypad(port, pad);
-    run.joypad(port, pad);
+    const PortState held = input.portAt(port, frame);
+    presentPort(machine, port, held);
+    run.port(port, held);
   }
 }
 
@@ -314,6 +317,41 @@ const EnumerationPlan& enumeratingPlan() {
 }
 
 }  // namespace
+
+TEST_F(RomBufferedRun, APortsRecordCarriesTheKindAndTheSocketsAndRebuildsThem) {
+  const PortState tap{.kind = PortKind::Multitap,
+                      .pads = {Joypad{.a = true}, std::nullopt, Joypad{}, Joypad{.r = true}}};
+  const PortState pad{.kind = PortKind::Pad, .pads = {Joypad{.b = true}, std::nullopt, std::nullopt, std::nullopt}};
+  for (const PortState& held : {tap, pad, PortState{}}) {
+    const PadsRecord record = padsRecordOf(JoypadPort::Two, held);
+    EXPECT_EQ(record.port, JoypadPort::Two);
+    EXPECT_EQ(record.kind, held.kind);
+    for (std::size_t s = 0; s < 4u; ++s) EXPECT_EQ(record.sockets[s].plugged, held.pads[s].has_value()) << s;
+    // Through the record's 54 bytes, as the buffer carries it.
+    std::array<std::uint8_t, sizeof(PadsRecord)> bytes{};
+    std::memcpy(bytes.data(), &record, bytes.size());
+    PadsRecord back;
+    std::memcpy(&back, bytes.data(), bytes.size());
+    EXPECT_EQ(portStateOf(back), held);
+  }
+  const PadsRecord one = padsRecordOf(JoypadPort::One, tap);
+  const std::vector<std::uint8_t> r = Joypad{.r = true}.asBytes();
+  EXPECT_TRUE(std::equal(r.begin(), r.end(), one.sockets[3].pad.begin())) << "a socket's pad as its twelve bytes";
+  EXPECT_EQ(one.sockets[1].pad, (std::array<std::uint8_t, 12>{})) << "an empty socket's bytes are zero";
+
+  // A machine rebuilt from a keyframe is given the multitap at the keyframe's own cycles.
+  const std::vector<std::uint8_t>& rom = enumeratingRom();
+  Snes host{SnesConfig{.rom = rom}};
+  const SnesState base = host.state();
+  const detail::PadEvent event{.master = base.master, .frame = 0, .port = JoypadPort::Two, .held = tap, .sequence = 2};
+  Snes sandbox{SnesConfig{.rom = rom}};
+  std::string why;
+  ASSERT_TRUE(detail::rebuildAt(sandbox, base, base.master, 1, std::span(&event, 1), {}, base.master, base.cpu, base.wram, why))
+      << why;
+  EXPECT_EQ(sandbox.portKind(JoypadPort::Two), PortKind::Multitap);
+  EXPECT_EQ(sandbox.multitap(JoypadPort::Two), Multitap{.pads = tap.pads});
+  EXPECT_FALSE(sandbox.joypad(JoypadPort::One).has_value());
+}
 
 TEST_F(RomBufferedRun, TheObservationIsObserveRunsOnEveryExample) {
   const InputScript script = exampleScript();

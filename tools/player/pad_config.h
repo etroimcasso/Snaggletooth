@@ -4,7 +4,7 @@
 //
 // It is a Unix configuration file — `#` comments, `[section]` headers, `key = value`
 // lines — and it says which keys and which places on a pad hold each of the
-// machine's twelve buttons, and which port a controller goes to. The tool ships one
+// machine's twelve buttons, and which port or multitap socket a controller goes to. The tool ships one
 // as its default and a person hands it another with a flag; the form is
 // `docs/pad-config.md`.
 //
@@ -102,8 +102,9 @@ struct PadConfig {
 // Reads a configuration. Nothing, with `error` naming the line and what is wrong
 // with it, when a line does not read: an unknown section or key, a key given twice,
 // a button with no source, a phrase that names no place on a pad, a port that is
-// not `auto`, `1` or `2`, two sections pinning one port, or a key under `[hotkeys]`
-// that is neither `reset` nor `pause`. A file that does not read refuses the run
+// not `auto`, `1`, `2` or a socket `1a` to `2d` (`auto` under `[keyboard]`), two
+// sections pinning one port or socket, or a key under `[hotkeys]` that is neither
+// `reset` nor `pause`. A file that does not read refuses the run
 // before the window opens, the way a script that does not read does.
 [[nodiscard]] std::optional<PadConfig> parsePadConfig(std::string_view text, std::string& error);
 

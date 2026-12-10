@@ -575,11 +575,9 @@ struct BufferedRun::Impl final : BusObserver, InstructionObserver, ApuObserver {
     if (!putRecord(*soundStream, RecordKind::SoundReset, sound)) markFull();
   }
 
-  void joypad(JoypadPort port, const std::optional<Joypad>& pad) {
+  void port(JoypadPort port, const PortState& held) {
     if (stopped || isFull()) return;
-    PadsRecord record{.port = port, .plugged = pad.has_value(), .pad = {}};
-    if (pad) static_cast<void>(pad->asBytes(record.pad));
-    if (!putRecord(*cpuStream, RecordKind::Pads, record)) markFull();
+    if (!putRecord(*cpuStream, RecordKind::Pads, padsRecordOf(port, held))) markFull();
   }
 
   void plan(const EnumerationPlan& given) {
@@ -942,7 +940,7 @@ struct BufferedRun::Impl final : BusObserver, InstructionObserver, ApuObserver {
           PadEvent event{.master = core->spent,
                          .frame = core->frame,
                          .port = record.port,
-                         .pad = record.plugged ? Joypad::fromBytes(record.pad) : std::nullopt,
+                         .held = portStateOf(record),
                          .sequence = ++sequence};
           padEvents.push_back(event);
           if (!stepUnderway) resolvedPads = padEvents.size();
@@ -1115,7 +1113,7 @@ void BufferedRun::keyframe() { impl_->keyframe(); }
 
 void BufferedRun::reset() { impl_->reset(); }
 
-void BufferedRun::joypad(JoypadPort port, const std::optional<Joypad>& pad) { impl_->joypad(port, pad); }
+void BufferedRun::port(JoypadPort port, const PortState& held) { impl_->port(port, held); }
 
 void BufferedRun::plan(const EnumerationPlan& plan) { impl_->plan(plan); }
 

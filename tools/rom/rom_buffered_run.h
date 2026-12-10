@@ -29,7 +29,7 @@
 // The observation is the one `observeRun` makes of the same play, field for
 // field, with the same notes. Once a frame the host puts the whole machine into
 // the buffer with `keyframe()`, and the run checks the work RAM it keeps against
-// it. The host tells the run each pad it presents with `joypad()`.
+// it. The host tells the run what it presents to each port with `port()`.
 //
 //   Snes machine{SnesConfig{.rom = rom}};
 //   disasm::BufferedRun run{machine, rom, directory, {}};  // 1 GB of RAM, 10 GB of files
@@ -106,7 +106,7 @@ struct BufferedRunOptions {
 // frame. Every member but `progress()`, `full()`, `atLimit()`, `memoryOver()`,
 // `memoryAtLevel()`, `observation()`, `plan()` and `enumerate()` is called on
 // the host's thread between two of its calls into the machine, and none from
-// inside a report, but joypad(), which a frame report may call.
+// inside a report, but port(), which a frame report may call.
 class BufferedRun {
  public:
   // Throws `std::logic_error` as `ObservedRun`'s constructor does: a machine that
@@ -131,14 +131,17 @@ class BufferedRun {
   // it, as `ObservedRun::reset` does.
   void reset();
 
-  // A pad the host presents to a port, told as the host presents it, from
-  // wherever it calls `Snes::setJoypad` — inside a frame report included, the
-  // one member a report may call. The run keeps it for the values it runs
-  // (`enumerate`) and for the machine it rebuilds at a planned routine's entry.
-  // A pad presented before the run was bound is in the state the run was bound
-  // at and need not be told. Does nothing once the buffer is full or the run is
-  // finished.
-  void joypad(JoypadPort port, const std::optional<Joypad>& pad);
+  // What the host presents to a port, told as the host presents it, from
+  // wherever it calls `Snes::setJoypad` or `Snes::setMultitap` — inside a frame
+  // report included, the one member a report may call. The run keeps it for the
+  // values it runs (`enumerate`) and for the machine it rebuilds at a planned
+  // routine's entry. What was presented before the run was bound is in the state
+  // the run was bound at and need not be told. Does nothing once the buffer is
+  // full or the run is finished.
+  //
+  //   disasm::presentPort(machine, JoypadPort::Two, held);
+  //   run.port(JoypadPort::Two, held);
+  void port(JoypadPort port, const PortState& held);
 
   // The routines to keep a footprint and a snapshot for, as the toolkit's
   // second run keeps them (`rom/rom_observe.h`): each one's first entry from

@@ -121,12 +121,18 @@ void closeOut(BufferedRun& run, const EnumerationPlan& asked, Played& out, bool 
   static_cast<void>(run.finish(finished));
 }
 
+// A port holding `pad`, or empty where it is nothing.
+PortState portHolding(const std::optional<Joypad>& pad) {
+  if (!pad) return PortState{};
+  return PortState{.kind = PortKind::Pad, .pads = {pad, std::nullopt, std::nullopt, std::nullopt}};
+}
+
 // Gives each port what the script holds at `frame`, and tells the run.
 void presentAndTell(Snes& machine, BufferedRun& run, const InputScript& input, std::uint32_t frame) {
   for (const JoypadPort port : {JoypadPort::One, JoypadPort::Two}) {
-    const std::optional<Joypad> pad = input.padAt(port, frame);
-    machine.setJoypad(port, pad);
-    run.joypad(port, pad);
+    const PortState held = input.portAt(port, frame);
+    presentPort(machine, port, held);
+    run.port(port, held);
   }
 }
 
@@ -168,9 +174,9 @@ struct TellingPads final : FrameObserver {
   void frame(const VideoFrame&) override {
     ++count;
     for (const JoypadPort port : {JoypadPort::One, JoypadPort::Two}) {
-      const std::optional<Joypad> pad = input.padAt(port, count);
-      machine.setJoypad(port, pad);
-      if (run != nullptr) run->joypad(port, pad);
+      const PortState held = input.portAt(port, count);
+      presentPort(machine, port, held);
+      if (run != nullptr) run->port(port, held);
     }
   }
 };
@@ -612,12 +618,12 @@ TEST(RomValuesRebuild, ABaseInsideAStepAndThePadsAfterIt) {
   Joypad other;
   other.select = true;
   host.setJoypad(JoypadPort::One, held);
-  const detail::PadEvent stale{.master = 0, .frame = 0, .port = JoypadPort::Two, .pad = other, .sequence = 1};
-  const detail::PadEvent pad{.master = spent, .frame = 0, .port = JoypadPort::One, .pad = held, .sequence = 2};
+  const detail::PadEvent stale{.master = 0, .frame = 0, .port = JoypadPort::Two, .held = portHolding(other), .sequence = 1};
+  const detail::PadEvent pad{.master = spent, .frame = 0, .port = JoypadPort::One, .held = portHolding(held), .sequence = 2};
   while (spent < baseMaster + kFrame) spent += host.step();
   host.setJoypad(JoypadPort::Two, other);
   const SnesState expected = host.state();
-  const detail::PadEvent last{.master = spent, .frame = 0, .port = JoypadPort::Two, .pad = other, .sequence = 3};
+  const detail::PadEvent last{.master = spent, .frame = 0, .port = JoypadPort::Two, .held = portHolding(other), .sequence = 3};
   const detail::PadEvent pads[] = {stale, pad, last};
 
   Snes sandbox{SnesConfig{.rom = rom}};
@@ -859,10 +865,10 @@ TEST(RomValuesPads, TheSessionsPadsArePresentedByMasterCycle) {
   Joypad y;
   y.y = true;
   const detail::PadEvent events[] = {
-      {.master = 100, .frame = 0, .port = JoypadPort::One, .pad = b, .sequence = 1},
-      {.master = 200, .frame = 0, .port = JoypadPort::One, .pad = y, .sequence = 2},
-      {.master = 200, .frame = 0, .port = JoypadPort::Two, .pad = b, .sequence = 3},
-      {.master = 300, .frame = 1, .port = JoypadPort::One, .pad = std::nullopt, .sequence = 4},
+      {.master = 100, .frame = 0, .port = JoypadPort::One, .held = portHolding(b), .sequence = 1},
+      {.master = 200, .frame = 0, .port = JoypadPort::One, .held = portHolding(y), .sequence = 2},
+      {.master = 200, .frame = 0, .port = JoypadPort::Two, .held = portHolding(b), .sequence = 3},
+      {.master = 300, .frame = 1, .port = JoypadPort::One, .held = portHolding(std::nullopt), .sequence = 4},
   };
   detail::SessionPads pads{events};
   pads.present(machine, 0, 99, false);
@@ -1032,7 +1038,7 @@ TEST(RomValuesRebuild, WhatTheRebuildRefuses) {
 
   Joypad held;
   held.a = true;
-  const detail::PadEvent atBase{.master = baseMaster, .frame = 0, .port = JoypadPort::One, .pad = held, .sequence = 2};
+  const detail::PadEvent atBase{.master = baseMaster, .frame = 0, .port = JoypadPort::One, .held = portHolding(held), .sequence = 2};
   Snes still{SnesConfig{.rom = rom}};
   ASSERT_TRUE(detail::rebuildAt(still, base, baseMaster, 1, std::span(&atBase, 1), {}, baseMaster, base.cpu, base.wram,
                                 why))

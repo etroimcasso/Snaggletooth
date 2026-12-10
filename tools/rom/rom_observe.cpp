@@ -341,7 +341,7 @@ bool rebuildAt(Snes& sandbox, const SnesState& base, std::uint64_t baseMaster, s
       const bool resetDue = reset < resets.size() && resets[reset].master <= spent;
       if (!padDue && !resetDue) return;
       if (padDue && (!resetDue || pads[pad].sequence < resets[reset].sequence)) {
-        sandbox.setJoypad(pads[pad].port, pads[pad].pad);
+        presentPort(sandbox, pads[pad].port, pads[pad].held);
         ++pad;
       } else {
         sandbox.reset();

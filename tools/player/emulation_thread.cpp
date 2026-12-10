@@ -59,7 +59,7 @@ bool PostedPort::padsAsked() const {
   return padAsks_ > padAnswered_;
 }
 
-void PostedPort::answerPads(const PadPair& held) {
+void PostedPort::answerPads(const PortsHeld& held) {
   {
     const std::lock_guard lock(mutex_);
     held_ = held;
@@ -208,8 +208,8 @@ SpeedPlan PostedPort::takeSpeed(const Speed&) {
   return plan_;
 }
 
-PadPair PostedPort::pads(std::uint32_t, bool live) {
-  if (!live) return PadPair{};
+PortsHeld PostedPort::pads(std::uint32_t, bool live) {
+  if (!live) return PortsHeld{};
   std::unique_lock lock(mutex_);
   if (!running_ || closed_) return held_;
   const std::uint64_t ask = ++padAsks_;

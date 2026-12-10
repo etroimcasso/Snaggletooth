@@ -41,6 +41,12 @@ namespace {
       "                              (or default.snaginput if there isn't one)\n"
       "  --config <file>             use your own controller mapping (--default-config shows\n"
       "                              the format)\n"
+      "  --port1 automatic|controller|multitap|none\n"
+      "                              what is in controller port 1: a controller while something\n"
+      "                              drives it (default), a controller always, a multitap with\n"
+      "                              four sockets, or nothing\n"
+      "  --port2 automatic|controller|multitap|none\n"
+      "                              the same for port 2\n"
       "  --region ntsc|pal           pick the console's region when the game doesn't say\n"
       "  --vsync on|off|auto         sync to the display, run at the console's own rate, or let\n"
       "                              the player choose based on your display (default auto)\n"
@@ -152,6 +158,18 @@ std::variant<CommandLine, Request, Refusal> parseCommandLine(std::span<const std
         return usage(program, images, "--region is ntsc or pal, not `" + options.regionName + "`");
       }
       give(Given::Region);
+    } else if (arg == "--port1" || arg == "--port2") {
+      const std::optional<std::string> value = next();
+      if (!value) return noValue(arg);
+      const std::size_t port = arg == "--port1" ? 0u : 1u;
+      std::optional<PortSetting> kind;
+      for (const PortSetting setting :
+           {PortSetting::Automatic, PortSetting::Controller, PortSetting::Multitap, PortSetting::None}) {
+        if (*value == portSettingName(setting)) kind = setting;
+      }
+      if (!kind) return usage(program, images, arg + " is automatic, controller, multitap or none, not `" + *value + "`");
+      options.ports[port] = *kind;
+      give(port == 0u ? Given::Port1 : Given::Port2);
     } else if (arg == "--vsync") {
       const std::optional<std::string> choice = next();
       if (!choice) return noValue(arg);
@@ -275,6 +293,15 @@ std::variant<CommandLine, Request, Refusal> parseCommandLine(std::span<const std
   }
   if (!options.inputPath.empty() && !options.inputDir.empty()) {
     return Refusal{.text = "--input and --input-dir both name a recorded run; give one\n", .code = 2};
+  }
+  // A recorded run says what is in each port itself.
+  if (!options.inputPath.empty() || !options.inputDir.empty()) {
+    for (const Given option : line.given) {
+      if (option != Given::Port1 && option != Given::Port2) continue;
+      return Refusal{.text = std::string(option == Given::Port1 ? "--port1" : "--port2") +
+                             " names what is in a port, and a recorded run says that itself; give one or the other\n",
+                     .code = 2};
+    }
   }
   return line;
 }

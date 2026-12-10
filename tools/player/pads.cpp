@@ -163,6 +163,73 @@ std::optional<PadSource> padSourceFromName(std::string_view name) {
   return std::nullopt;
 }
 
+std::string_view portSettingName(PortSetting setting) noexcept {
+  switch (setting) {
+    case PortSetting::Automatic: return "automatic";
+    case PortSetting::Controller: return "controller";
+    case PortSetting::Multitap: return "multitap";
+    case PortSetting::None: return "none";
+  }
+  return "automatic";
+}
+
+std::optional<PortSetting> portSettingFromName(std::string_view name) {
+  const std::string wanted = normalized(name);
+  for (const PortSetting setting :
+       {PortSetting::Automatic, PortSetting::Controller, PortSetting::Multitap, PortSetting::None}) {
+    if (portSettingName(setting) == wanted) return setting;
+  }
+  return std::nullopt;
+}
+
+std::string socketName(Socket socket) {
+  std::string out = socket.port == JoypadPort::One ? "1" : "2";
+  if (socket.slot != 0) out.push_back(static_cast<char>('a' + socket.slot));
+  return out;
+}
+
+std::string_view portChoiceName(PortChoice choice) noexcept {
+  switch (choice) {
+    case PortChoice::Auto: return "auto";
+    case PortChoice::One: return "1";
+    case PortChoice::Two: return "2";
+    case PortChoice::OneB: return "1b";
+    case PortChoice::OneC: return "1c";
+    case PortChoice::OneD: return "1d";
+    case PortChoice::TwoB: return "2b";
+    case PortChoice::TwoC: return "2c";
+    case PortChoice::TwoD: return "2d";
+  }
+  return "auto";
+}
+
+std::optional<PortChoice> portChoiceFromName(std::string_view name) {
+  const std::string wanted = normalized(name);
+  if (wanted == "1a") return PortChoice::One;
+  if (wanted == "2a") return PortChoice::Two;
+  for (const PortChoice choice : {PortChoice::Auto, PortChoice::One, PortChoice::Two, PortChoice::OneB,
+                                  PortChoice::OneC, PortChoice::OneD, PortChoice::TwoB, PortChoice::TwoC,
+                                  PortChoice::TwoD}) {
+    if (portChoiceName(choice) == wanted) return choice;
+  }
+  return std::nullopt;
+}
+
+std::optional<Socket> pinnedSocket(PortChoice choice) noexcept {
+  switch (choice) {
+    case PortChoice::Auto: return std::nullopt;
+    case PortChoice::One: return Socket{.port = JoypadPort::One, .slot = 0};
+    case PortChoice::Two: return Socket{.port = JoypadPort::Two, .slot = 0};
+    case PortChoice::OneB: return Socket{.port = JoypadPort::One, .slot = 1};
+    case PortChoice::OneC: return Socket{.port = JoypadPort::One, .slot = 2};
+    case PortChoice::OneD: return Socket{.port = JoypadPort::One, .slot = 3};
+    case PortChoice::TwoB: return Socket{.port = JoypadPort::Two, .slot = 1};
+    case PortChoice::TwoC: return Socket{.port = JoypadPort::Two, .slot = 2};
+    case PortChoice::TwoD: return Socket{.port = JoypadPort::Two, .slot = 3};
+  }
+  return std::nullopt;
+}
+
 std::span<const PadFamily> padFamilies() noexcept { return kFamilies; }
 
 std::string_view padFamilyName(PadFamily family) noexcept {
@@ -236,69 +303,155 @@ Joypad either(const Joypad& a, const Joypad& b) noexcept {
   return both;
 }
 
-std::optional<JoypadPort> PortAssignment::plug(int controller, PortChoice wanted) {
-  for (std::size_t i = 0; i < ports_.size(); ++i) {
-    if (ports_[i] == controller) return static_cast<JoypadPort>(i);
+disasm::PortState portState(PortSetting kind, const std::array<std::optional<Joypad>, 4>& seated) {
+  disasm::PortState state;
+  switch (kind) {
+    case PortSetting::None:
+      break;
+    case PortSetting::Automatic:
+      if (seated[0]) {
+        state.kind = PortKind::Pad;
+        state.pads[0] = seated[0];
+      }
+      break;
+    case PortSetting::Controller:
+      state.kind = PortKind::Pad;
+      state.pads[0] = seated[0].value_or(Joypad{});
+      break;
+    case PortSetting::Multitap:
+      state.kind = PortKind::Multitap;
+      state.pads = seated;
+      break;
   }
-  const auto take = [&](std::size_t i) -> std::optional<JoypadPort> {
-    if (ports_[i].has_value()) return std::nullopt;  // pinned to a port already taken
-    ports_[i] = controller;
-    return static_cast<JoypadPort>(i);
-  };
-  if (wanted == PortChoice::One) return take(0);
-  if (wanted == PortChoice::Two) return take(1);
-  for (std::size_t i = 0; i < ports_.size(); ++i) {
-    if (!ports_[i].has_value()) return take(i);
+  return state;
+}
+
+void PortAssignment::setKinds(std::array<PortSetting, 2> kinds) {
+  kinds_ = kinds;
+  for (Seat& seat : seats_) seat.socket.reset();
+  for (Seat& seat : seats_) seat.socket = free(seat.wanted);
+}
+
+std::optional<Socket> PortAssignment::plug(int controller, PortChoice wanted) {
+  for (Seat& seat : seats_) {
+    if (seat.controller != controller) continue;
+    if (!seat.socket) {
+      seat.wanted = wanted;
+      seat.socket = free(wanted);
+    }
+    return seat.socket;
   }
-  return std::nullopt;  // both ports are full; the controller is left idle
+  const std::optional<Socket> socket = free(wanted);
+  seats_.push_back(Seat{.controller = controller, .wanted = wanted, .socket = socket});
+  return socket;
 }
 
 void PortAssignment::unplug(int controller) {
-  for (std::optional<int>& port : ports_) {
-    if (port == controller) port.reset();
-  }
+  std::erase_if(seats_, [controller](const Seat& seat) { return seat.controller == controller; });
 }
 
-std::optional<int> PortAssignment::on(JoypadPort port) const noexcept {
-  return ports_[static_cast<std::size_t>(port)];
+std::optional<int> PortAssignment::on(Socket socket) const noexcept {
+  if (!offers(socket)) return std::nullopt;
+  for (const Seat& seat : seats_) {
+    if (seat.socket == socket) return seat.controller;
+  }
+  return std::nullopt;
 }
 
-void PadRecorder::frame(std::uint32_t at, const std::optional<Joypad>& one,
-                        const std::optional<Joypad>& two) {
-  if (!started_) {
-    // Both ports are written whatever they hold, so a replay's ports are the live
-    // run's ports from power-on rather than from the first button pressed.
-    started_ = true;
-    port(at, JoypadPort::One, one);
-    port(at, JoypadPort::Two, two);
-    last_[0] = one;
-    last_[1] = two;
-    return;
+std::optional<Socket> PortAssignment::socketOf(int controller) const noexcept {
+  for (const Seat& seat : seats_) {
+    if (seat.controller == controller) return seat.socket;
   }
-  if (one != last_[0]) {
-    port(at, JoypadPort::One, one);
-    last_[0] = one;
-  }
-  if (two != last_[1]) {
-    port(at, JoypadPort::Two, two);
-    last_[1] = two;
-  }
+  return std::nullopt;
 }
 
-void PadRecorder::port(std::uint32_t at, JoypadPort which, const std::optional<Joypad>& held) {
-  const disasm::InputEvent event{.frame = at,
-                                 .port = which,
-                                 .plugged = held.has_value(),
-                                 .pad = held.value_or(Joypad{})};
-  // The script carries one line a port a frame, so a frame told again replaces the
-  // line it already holds for the port: what a frame holds is what it was told last.
-  for (auto e = script_.events.rbegin(); e != script_.events.rend() && e->frame == at; ++e) {
-    if (e->port == which) {
-      *e = event;
-      return;
+bool PortAssignment::offers(Socket socket) const noexcept {
+  switch (kinds_[static_cast<std::size_t>(socket.port)]) {
+    case PortSetting::Automatic:
+    case PortSetting::Controller: return socket.slot == 0;
+    case PortSetting::Multitap: return socket.slot < 4;
+    case PortSetting::None: return false;
+  }
+  return false;
+}
+
+bool PortAssignment::taken(Socket socket) const noexcept {
+  return std::any_of(seats_.begin(), seats_.end(), [socket](const Seat& seat) { return seat.socket == socket; });
+}
+
+std::optional<Socket> PortAssignment::free(PortChoice wanted) const noexcept {
+  if (const std::optional<Socket> pinned = pinnedSocket(wanted)) {
+    if (!offers(*pinned) || taken(*pinned)) return std::nullopt;  // the controller is left idle
+    return pinned;
+  }
+  for (const JoypadPort port : {JoypadPort::One, JoypadPort::Two}) {
+    for (std::uint8_t slot = 0; slot < 4; ++slot) {
+      const Socket socket{.port = port, .slot = slot};
+      if (offers(socket) && !taken(socket)) return socket;
     }
   }
-  script_.events.push_back(event);
+  return std::nullopt;  // every socket is full; the controller is left idle
+}
+
+void PadRecorder::frame(std::uint32_t at, const PortsHeld& held) {
+  if (!first_) first_ = at;
+  const bool again = !script_.events.empty() && at == at_;
+  at_ = at;
+  for (const JoypadPort which : {JoypadPort::One, JoypadPort::Two}) {
+    const std::size_t p = static_cast<std::size_t>(which);
+    if (!again) before_[p] = last_[p];
+    // The first frame writes every port whatever it holds, so a replay's ports are
+    // the live run's ports from power-on rather than from the first button pressed.
+    if (at == *first_ || held[which] != before_[p] || again) port(at, which, held[which], at == *first_);
+    last_[p] = held[which];
+  }
+}
+
+void PadRecorder::port(std::uint32_t at, JoypadPort which, const disasm::PortState& held, bool whole) {
+  const std::size_t p = static_cast<std::size_t>(which);
+  const disasm::PortState& was = before_[p];
+  std::vector<disasm::InputEvent> lines;
+  const auto socketLine = [&](std::uint8_t s) {
+    const std::optional<Joypad>& pad = held.pads[s];
+    lines.push_back(disasm::InputEvent{.frame = at,
+                                       .port = which,
+                                       .socket = s,
+                                       .multitap = false,
+                                       .plugged = pad.has_value(),
+                                       .pad = pad.value_or(Joypad{})});
+  };
+  switch (held.kind) {
+    case PortKind::Empty:
+      if (whole || was.kind != PortKind::Empty) {
+        lines.push_back(disasm::InputEvent{.frame = at, .port = which, .plugged = false, .pad = Joypad{}});
+      }
+      break;
+    case PortKind::Pad:
+      if (whole || was != held) {
+        lines.push_back(disasm::InputEvent{.frame = at, .port = which, .plugged = true, .pad = held.pads[0].value_or(Joypad{})});
+      }
+      break;
+    case PortKind::Multitap:
+      if (whole || was.kind != PortKind::Multitap) {
+        lines.push_back(disasm::InputEvent{.frame = at, .port = which, .multitap = true, .pad = Joypad{}});
+        for (std::uint8_t s = 0; s < 4; ++s) socketLine(s);
+      } else {
+        for (std::uint8_t s = 0; s < 4; ++s) {
+          if (held.pads[s] != was.pads[s]) socketLine(s);
+        }
+      }
+      break;
+  }
+  // A frame told again replaces the port's lines for it, in their place.
+  std::vector<disasm::InputEvent>& events = script_.events;
+  std::size_t place = events.size();
+  for (std::size_t i = events.size(); i > 0 && events[i - 1].frame == at; --i) {
+    if (events[i - 1].port != which) continue;
+    place = i - 1;
+    events.erase(events.begin() + static_cast<std::ptrdiff_t>(i - 1));
+  }
+  events.insert(events.begin() + static_cast<std::ptrdiff_t>(std::min(place, events.size())), lines.begin(),
+                lines.end());
 }
 
 }  // namespace snaggletooth::player

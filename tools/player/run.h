@@ -296,6 +296,13 @@ class GameSession {
   [[nodiscard]] Speed speed() const noexcept { return speed_; }
   // The sound stopped at once, its device closed, or opened again.
   void setMute(bool mute);
+  // What is in a controller port from the next sample point on, as `--port1` and
+  // `--port2` set it at the start: every pad is seated again in the order it
+  // arrived (`PortAssignment::setKinds`). Made on the window's thread, where the
+  // devices are read; a run read from a script leaves its ports to the script.
+  //
+  //   session.setPortKind(JoypadPort::Two, player::PortSetting::Multitap);
+  void setPortKind(JoypadPort port, PortSetting kind);
   // The window at `scale` times the frame's own shape, at once; 0 reads as 1.
   // With a fit, the preset `scale` chosen: the window at the picture times
   // `scale` at the pixel shape, held to it from then on, and in full screen at

@@ -54,7 +54,7 @@ struct Port final : FramePort {
       : trace(into), machine(watched), now(clock) {}
 
   // ---- what a case sets ----
-  PadPair held;                          // what the ports hold
+  PortsHeld held;                        // what the ports hold
   SpeedPlan plan;                        // the answer to takeSpeed
   bool close = false;
   bool pauseAsked = false;
@@ -110,7 +110,7 @@ struct Port final : FramePort {
     speeds.push_back(speed);
     return plan;
   }
-  [[nodiscard]] PadPair pads(std::uint32_t frame, bool live) override {
+  [[nodiscard]] PortsHeld pads(std::uint32_t frame, bool live) override {
     trace.push_back("pads " + std::to_string(frame));
     sampled.push_back(frame);
     sampledLive.push_back(live);
@@ -241,11 +241,10 @@ struct PlainRun final : FrameObserver {
       : machine(watched), script(input), at(std::move(recordingAt)), console(consoleClock(Region::Ntsc)) {}
 
   void present(std::uint32_t frame) {
-    const std::optional<Joypad> one = script.padAt(JoypadPort::One, frame);
-    const std::optional<Joypad> two = script.padAt(JoypadPort::Two, frame);
-    machine.setJoypad(JoypadPort::One, one);
-    machine.setJoypad(JoypadPort::Two, two);
-    recorder.frame(frame, one, two);
+    const PortsHeld held{.one = script.portAt(JoypadPort::One, frame), .two = script.portAt(JoypadPort::Two, frame)};
+    disasm::presentPort(machine, JoypadPort::One, held.one);
+    disasm::presentPort(machine, JoypadPort::Two, held.two);
+    recorder.frame(frame, held);
   }
 
   void frame(const VideoFrame& picture) override {
@@ -317,11 +316,22 @@ class PlayerGameLoop : public ::testing::Test {
   std::filesystem::path root_;
 };
 
+// A port holding `pad`, or an empty port where it is nothing.
+disasm::PortState portHolding(const std::optional<Joypad>& pad) {
+  if (!pad) return disasm::PortState{};
+  return disasm::PortState{.kind = PortKind::Pad, .pads = {pad, std::nullopt, std::nullopt, std::nullopt}};
+}
+
+// The two ports holding a pad each, or nothing.
+PortsHeld padsIn(const std::optional<Joypad>& one, const std::optional<Joypad>& two) {
+  return PortsHeld{.one = portHolding(one), .two = portHolding(two)};
+}
+
 }  // namespace
 
 TEST_F(PlayerGameLoop, AFrameShowsThenWaitsThenSamplesThePads) {
   Bench bench(examples::movingImage());
-  bench.port.held = PadPair{.one = holding(&Joypad::b), .two = std::nullopt};
+  bench.port.held = padsIn(holding(&Joypad::b), std::nullopt);
   GameLoop game(bench.machine, bench.port, bench.clock(), paced());
   bench.machine.setFrameObserver(&game);
 
@@ -335,7 +345,7 @@ TEST_F(PlayerGameLoop, AFrameShowsThenWaitsThenSamplesThePads) {
 
   // Each frame: the picture, the wait for the frame's deadline, the pads.
   const FrameDeadline deadline(Region::Ntsc);
-  bench.port.held.one = holding(&Joypad::start);
+  bench.port.held.one = portHolding(holding(&Joypad::start));
   runTo(game, 2u);
   EXPECT_EQ(bench.trace, (std::vector<std::string>{
                              "show",
@@ -362,6 +372,40 @@ TEST_F(PlayerGameLoop, AFrameShowsThenWaitsThenSamplesThePads) {
   EXPECT_EQ(bench.trace[bench.trace.size() - 2u], "pads 29");
   EXPECT_EQ(game.frames(), 30u);
   bench.machine.setFrameObserver(nullptr);
+}
+
+TEST_F(PlayerGameLoop, AMultitapHeldAtTheSamplePointReachesTheMachineAndTheRecorder) {
+  Bench bench(examples::movingImage());
+  const disasm::PortState tap{.kind = PortKind::Multitap,
+                              .pads = {Joypad{}, std::nullopt, std::nullopt, std::nullopt}};
+  bench.port.held = PortsHeld{.one = portHolding(Joypad{}), .two = tap};
+  // From the fifth pads call, frame 3's, socket C holds Y.
+  bench.port.onSample = [&bench] {
+    if (bench.port.sampled.size() == 5u) bench.port.held.two.pads[2] = holding(&Joypad::y);
+  };
+  GameLoop game(bench.machine, bench.port, bench.clock(), unthrottled(0u));
+  game.record(root_, "run", root_ / "run.snaginput");
+  bench.machine.setFrameObserver(&game);
+  game.beginRun();
+  EXPECT_EQ(bench.machine.portKind(JoypadPort::Two), PortKind::Multitap);
+  EXPECT_EQ(bench.machine.multitap(JoypadPort::Two), Multitap{.pads = tap.pads});
+  EXPECT_EQ(bench.machine.joypad(JoypadPort::One), std::optional<Joypad>(Joypad{}));
+  runTo(game, 3u);
+  EXPECT_FALSE(bench.machine.multitap(JoypadPort::Two).pads[2].has_value()) << "frame 2's sample";
+  runTo(game, 8u);
+  Multitap after{.pads = tap.pads};
+  after.pads[2] = holding(&Joypad::y);
+  EXPECT_EQ(bench.machine.multitap(JoypadPort::Two), after);
+  bench.machine.setFrameObserver(nullptr);
+  game.finish();
+  EXPECT_EQ(bytesOf(root_ / "run.snaginput"),
+            "frame 0 1 none\n"
+            "frame 0 2 multitap\n"
+            "frame 0 2a none\n"
+            "frame 0 2b unplugged\n"
+            "frame 0 2c unplugged\n"
+            "frame 0 2d unplugged\n"
+            "frame 3 2c y\n");
 }
 
 TEST_F(PlayerGameLoop, TheRunIsHeldToItsDeadlinesAndWritesOffLostTime) {
@@ -422,7 +466,7 @@ TEST_F(PlayerGameLoop, AScriptedRunTakesItsPadsFromTheScript) {
   Bench bench(examples::movingImage());
   const disasm::InputScript script = disasm::exampleScript();
   // What the devices hold is no part of a scripted run.
-  bench.port.held = PadPair{.one = holding(&Joypad::a), .two = holding(&Joypad::x)};
+  bench.port.held = padsIn(holding(&Joypad::a), holding(&Joypad::x));
   GameSetup setup = paced();
   setup.script = &script;
   GameLoop game(bench.machine, bench.port, bench.clock(), setup);
@@ -725,8 +769,7 @@ TEST_F(PlayerGameLoop, TheRecordingKeepsEveryFrameAndTheSoundEveryChunk) {
   Bench bench(examples::movingImage());
   bench.port.onSample = [&bench] {
     const std::size_t asked = bench.port.sampled.size();
-    bench.port.held.one = asked >= 4u && asked < 7u ? std::optional<Joypad>(holding(&Joypad::b))
-                                                    : std::optional<Joypad>(Joypad{});
+    bench.port.held.one = portHolding(asked >= 4u && asked < 7u ? holding(&Joypad::b) : Joypad{});
   };
   GameLoop game(bench.machine, bench.port, bench.clock(), unthrottled(0u));
   const std::filesystem::path live = root_ / "live";

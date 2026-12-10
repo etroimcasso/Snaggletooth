@@ -307,16 +307,18 @@ void GameLoop::endFrame(const std::uint8_t* pixels, unsigned width, unsigned hei
 
 void GameLoop::presentPads(std::uint32_t at) {
   // The port takes its events at every sample point, whoever drives the pads.
-  const PadPair held = port_.pads(at, script_ == nullptr);
-  const std::optional<Joypad> one = script_ != nullptr ? script_->padAt(JoypadPort::One, at) : held.one;
-  const std::optional<Joypad> two = script_ != nullptr ? script_->padAt(JoypadPort::Two, at) : held.two;
-  machine_.setJoypad(JoypadPort::One, one);
-  machine_.setJoypad(JoypadPort::Two, two);
+  const PortsHeld live = port_.pads(at, script_ == nullptr);
+  const PortsHeld held = script_ != nullptr
+                             ? PortsHeld{.one = script_->portAt(JoypadPort::One, at),
+                                         .two = script_->portAt(JoypadPort::Two, at)}
+                             : live;
+  disasm::presentPort(machine_, JoypadPort::One, held.one);
+  disasm::presentPort(machine_, JoypadPort::Two, held.two);
   if (live_ != nullptr) {
-    live_->joypad(JoypadPort::One, one);
-    live_->joypad(JoypadPort::Two, two);
+    live_->port(JoypadPort::One, held.one);
+    live_->port(JoypadPort::Two, held.two);
   }
-  if (!scriptAt_.empty()) recorder_.frame(at, one, two);
+  if (!scriptAt_.empty()) recorder_.frame(at, held);
 }
 
 void GameLoop::verify(const PpuTimeline& timeline) {
