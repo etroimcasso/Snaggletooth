@@ -790,7 +790,7 @@ if((SNAGGLETOOTH_BUILD_PLAYER AND SNAGGLETOOTH_BUILD_TOOLS) OR SNAGGLETOOTH_BUIL
   # menu bar is AppKit's, in Objective-C++.
   if(SNAGGLETOOTH_BUILD_SNAGGLES)
     set(SNAGGLES_SOURCES tools/snaggles/snaggles_main.cpp tools/snaggles/app.cpp tools/snaggles/settings.cpp
-      tools/snaggles/settings_view.cpp tools/snaggles/menu.cpp tools/snaggles/dialogs.cpp
+      tools/snaggles/settings_view.cpp tools/snaggles/mapping_view.cpp tools/snaggles/menu.cpp tools/snaggles/dialogs.cpp
       tools/snaggles/sha1.cpp tools/snaggles/project.cpp tools/snaggles/history.cpp tools/snaggles/stats_view.cpp
       tools/snaggles/new_disassembly_view.cpp tools/snaggles/menu_drawn.cpp tools/snaggles/alert_view.cpp
       tools/snaggles/alert_drawn.cpp)
@@ -1152,10 +1152,12 @@ if(SNAGGLETOOTH_BUILD_TESTS)
     add_executable(snaggletooth_player_tests
       tests/tools/panel_test.cpp
       tests/tools/snaggles_view_test.cpp
+      tests/tools/snaggles_mapping_test.cpp
       tools/player/panel.cpp
       tools/player/pause.cpp
       tools/snaggles/settings.cpp
       tools/snaggles/settings_view.cpp
+      tools/snaggles/mapping_view.cpp
       tools/snaggles/menu.cpp
       tools/snaggles/menu_drawn.cpp
       tools/snaggles/new_disassembly_view.cpp

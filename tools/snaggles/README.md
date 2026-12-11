@@ -12,6 +12,7 @@ Snaggles is Snaggletooth's emulator: a game in a window, with a menu bar, a Sett
 - [Opening another game](#opening-another-game)
 - [Speed](#speed)
 - [The Settings window](#the-settings-window)
+- [Your controller mapping](#your-controller-mapping)
 - [The settings file](#the-settings-file)
 - [Disassemblies](#disassemblies)
 - [The disassembly's stats](#the-disassemblys-stats)
@@ -74,7 +75,7 @@ Open Recent lists the games you opened most recently, then a separator and the d
 
 ## Playing a game
 
-The keyboard and every controller connected drive the game as they do in `snes_player`: the controllers connected before the game opens are taken as it opens, each in the lowest place free, and the keyboard drives the game while the game's window has the keyboard. What is in each port — a controller, a multitap or nothing — is the Input menu's ([The menus](#the-menus)). Your controller mapping is the one the Settings window names, the one in your files, or the built-in one ([pad-config.md](../../docs/pad-config.md)).
+The keyboard and every controller connected drive the game as they do in `snes_player`: the controllers connected before the game opens are taken as it opens, each in the lowest place free, and the keyboard drives the game while the game's window has the keyboard. What is in each port — a controller, a multitap or nothing — is the Input menu's ([The menus](#the-menus)). Your controller mapping is the one Settings ▸ Controls has in use ([Your controller mapping](#your-controller-mapping)), or for the launch's first game the file `--config` names ([pad-config.md](../../docs/pad-config.md)).
 
 Emulation ▸ Pause stops the game between two runs of the machine: no cycle runs, the last picture stays, and the title says `Paused`. Resume, or the pause chord, plays it on. While the game is being disassembled, Pause and Resume are the disassembly's own pause, with its panel over the game ([Disassembling as you play](../player/README.md#disassembling-as-you-play)). Reset is the console's reset button; a game replayed from a recorded script, or recording one, leaves it alone, as `snes_player` does. Stop ends the game.
 
@@ -110,18 +111,34 @@ Every game opens at 100%, or at Unlimited where the command line gave `--unthrot
 
 ## The Settings window
 
-Settings… opens a window of its own with six tabs. Each setting has a line under it saying what it does. Play Sound, Window Size, Pixel Shape, Interface Size and Pause When Snaggles Is in the Background apply at once; everything else applies to the next game you open, and while a game is open the window says `Changes take effect the next time you open a game.`
+Settings… opens a window of its own with six tabs. Each setting has a line under it saying what it does. Play Sound, Window Size, Pixel Shape, Interface Size, Pause When Snaggles Is in the Background and the controller mapping apply at once; everything else applies to the next game you open, and while a game is open the window says `Changes take effect the next time you open a game.`
 
 | Tab | Settings |
 |---|---|
 | General | Region (Automatic, NTSC, PAL) · Sync to Display (Automatic, On, Off) · Interlaced Games (Weave, Bob, Off) · Play Sound · Window Size (1× to 6×, Custom at a size of your own) · Pixel Shape (Square, TV) · Interface Size (Small, Medium, Large, Extra Large) · Pause When Snaggles Is in the Background |
-| Controls | Controller Mapping (Automatic, or a file you choose) · Replay a Recorded Run (Off, a script, or a folder of scripts) |
+| Controls | [The controller mapping](#your-controller-mapping) (Preset, Reset All to Default, Device, each button, Port, the hotkeys) · Replay a Recorded Run (Off, a script, or a folder of scripts) |
 | Recording | Record Each Game · Folder |
 | Performance | Draw the Picture on Its Own Thread · Run the Sound Chip on Its Own Thread · Draw the Picture on the GPU |
 | Disassembly | Create a Git Repository · Commit Each Session · RAM · Files · Snapshots · Buffer Folder · Threads · Resume At |
 | Diagnostics | Check Every Picture Line · Compare the GPU and CPU Pictures · Stop After · Print Status Lines |
 
-Each is the `snes_player` option of the same purpose: Region is `--region`, Sync to Display `--vsync`, Interlaced Games `--interlace`, Play Sound off is `--mute`, Window Size `--scale`, Controller Mapping `--config`, a replay `--input` or `--input-dir`, recording `--out`, the three Performance boxes `--ppu-thread`, `--apu-thread` and `--gpu-ppu`, the Disassembly sizes and folder the `--disasm-*` options, Check Every Picture Line `--ppu-verify`, Compare the GPU and CPU Pictures `--gpu-verify`, Stop After `--seconds`, and Print Status Lines off `--quiet`. Pixel Shape and Interface Size are Snaggles's own and have no option. While a disassembly is open, the two thread boxes show checked and dimmed: a disassembly runs both. The Disassembly tab's settings apply to every disassembly you open. A size field reads as the `--disasm-*` options do, in GB; one that does not read is marked in red and changes nothing.
+Each is the `snes_player` option of the same purpose: Region is `--region`, Sync to Display `--vsync`, Interlaced Games `--interlace`, Play Sound off is `--mute`, Window Size `--scale`, a mapping file `--config`, a replay `--input` or `--input-dir`, recording `--out`, the three Performance boxes `--ppu-thread`, `--apu-thread` and `--gpu-ppu`, the Disassembly sizes and folder the `--disasm-*` options, Check Every Picture Line `--ppu-verify`, Compare the GPU and CPU Pictures `--gpu-verify`, Stop After `--seconds`, and Print Status Lines off `--quiet`. Pixel Shape and Interface Size are Snaggles's own and have no option. While a disassembly is open, the two thread boxes show checked and dimmed: a disassembly runs both. The Disassembly tab's settings apply to every disassembly you open. A size field reads as the `--disasm-*` options do, in GB; one that does not read is marked in red and changes nothing.
+
+## Your controller mapping
+
+The Settings window's Controls tab holds the controller mapping: what holds each of the console's twelve buttons on the keyboard and on controllers, which port each goes to, and the reset and pause hotkeys. A change applies at once, to the running game and to the chords the menus show, and is kept.
+
+**Presets.** The Preset pop-up at the top shows the mapping in use. Default is the shipped mapping, and choosing it puts the shipped mapping in use. A change made while Default is selected is your own mapping, which the pop-up shows as Custom until you choose Default again or save it as a preset. Save as Preset… asks for a name, keeps the mapping in use under it and selects it; a preset already of that name is replaced, which the window says, and Default and Custom are the pop-up's own names. Import File… asks for a mapping file, keeps it as a preset named after the file and selects it. Choosing a preset puts it in use, and a change made while it is selected is made to that preset. Delete removes the preset selected, once you confirm, and selects Default. Reset All to Default selects Default, as choosing it does; a preset you were on is left as it was.
+
+**Devices.** The Device pop-up chooses what the rows show: Keyboard; Controller, every controller by where its buttons sit; or one family, Nintendo, Sony, Xbox, GameCube, Standard or Unknown. A family's row shows Controller's binding, dimmed, until the family binds that button itself. The shipped mapping binds the GameCube's A, B, X and Y by the letters printed on them.
+
+**Binding.** The rows go Up, Down, Left, Right, Start, Select, A, B, X, Y, L, R. Each button's row has a field showing what holds it — a key as the keyboard names it, `Z`; a place on a controller, `South`, `Dpad Up`, `Left Stick Up`; or a letter a controller prints, `B` — then Add and Reset. Click the field and it reads `Press a key or a controller button…`: the next key, or the next controller button, stick or trigger you press, replaces what holds the row. Add keeps what is there and adds the press. Escape stops without a change. With Keyboard shown only a key binds, and with a controller device shown only a controller does. For a family that binds by letters, as the GameCube does, a face button binds as the letter the controller prints there. Reset puts the row back to the shipped mapping's and is dimmed where the row already is; on a family's row that the shipped mapping leaves to Controller, Reset takes the family's own binding away.
+
+**Port and hotkeys.** Port is where the device's controllers go: for Keyboard a port or a multitap socket, `1`, `2`, `1a` to `2d`; for Controller Automatic or one of those; for a family Same as Controller, Automatic or one of those ([pad-config.md §5](../../docs/pad-config.md#5-ports)). Reset and Pause take the key you press with the modifier keys you hold, read as `Cmd+Shift+R`; a chord written `cmdorctrl` in the file reads `Cmd or Ctrl+R` and stays until you change it. Port and each hotkey have a Reset of their own.
+
+**What is refused.** A change the mapping cannot carry is not made, and the reason shows in red under its row: a hotkey with no modifier on a key that also holds a button, one chord given to both hotkeys, a family pinned to the same port or socket as the keyboard or another family, or a key whose name the mapping file cannot hold.
+
+**The files.** The mapping in use is your own `config/input/default.snagpad` under Default and Custom, and `config/input/presets/<name>.snagpad` under a preset ([user-files.md](../../docs/user-files.md)). Snaggles writes it whole, in the mapping file's form ([pad-config.md](../../docs/pad-config.md)), so comments you wrote in it are not kept; the Controls tab says so under the file's name. A mapping file `--config` names is the one in use, and the one written, while the launch's first game runs, until you choose a preset. A mapping that does not read shows why, with the Preset pop-up and Reset All to Default, so you can choose another or go back to Default.
 
 ## The settings file
 
@@ -181,7 +198,7 @@ game = /path/one.sfc
 disassembly = /path/to/a disassembly
 ```
 
-`window size` is the preset, 1 to 6. `window width` and `window height` are the size you gave the window, in points, which the next window opens at in the preset's place; both are `automatic` at a preset, and the two stand together or not at all. `full screen` is whether the last game was left in full screen. `pixel shape` is `square` or `tv`, and `interface size` one of `small`, `medium`, `large` and `extra large`. A `--scale` on the command line opens the first game at that preset over a size you gave. `port 1` and `port 2` are what is in each controller port, as Input sets it: `automatic`, `controller`, `multitap` or `none`.
+`window size` is the preset, 1 to 6. `window width` and `window height` are the size you gave the window, in points, which the next window opens at in the preset's place; both are `automatic` at a preset, and the two stand together or not at all. `full screen` is whether the last game was left in full screen. `pixel shape` is `square` or `tv`, and `interface size` one of `small`, `medium`, `large` and `extra large`. A `--scale` on the command line opens the first game at that preset over a size you gave. `port 1` and `port 2` are what is in each controller port, as Input sets it: `automatic`, `controller`, `multitap` or `none`. `mapping` is the mapping in use: `automatic` for Default and your own mapping, or the path of the preset selected.
 
 Sizes are in GB of a billion bytes. A path is the rest of its line, its spaces at either end dropped. A line Snaggles cannot read is skipped and its setting keeps its default, so a settings file never keeps Snaggles from opening.
 

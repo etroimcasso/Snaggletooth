@@ -786,6 +786,135 @@ TEST(PlayerConfig, TheKeyboardTakesASocket) {
   EXPECT_EQ(pinned, "`[gamepad sony]` and `[keyboard]` are both pinned to socket 1b");
 }
 
+namespace {
+
+// A configuration with every field the default leaves alone given something.
+PadConfig everyFieldChanged() {
+  PadConfig config = theDefault();
+  config.keyboard.port = PortChoice::TwoC;
+  config.keyboard.keys[static_cast<std::size_t>(Button::B)] = {"z", "space"};
+  config.keyboard.keys[static_cast<std::size_t>(Button::Start)] = {"Keypad Enter"};
+  config.gamepad.port = PortChoice::OneB;
+  config.gamepad.sources[static_cast<std::size_t>(Button::L)] = {
+      *padSourceFromName("left trigger"), *padSourceFromName("left stick click")};
+  GamepadSection sony;
+  sony.port = PortChoice::TwoD;
+  sony.given[static_cast<std::size_t>(Button::A)] = true;
+  sony.sources[static_cast<std::size_t>(Button::A)] = {*padSourceFromName("a"), *padSourceFromName("right stick up")};
+  config.families[PadFamily::Sony] = sony;
+  GamepadSection unknown;
+  unknown.port = PortChoice::Auto;
+  config.families[PadFamily::Unknown] = unknown;
+  config.hotkeys.reset = {ChordName{.modifiers = static_cast<std::uint8_t>(kModifierCmd | kModifierShift), .key = "r"},
+                          ChordName{.modifiers = 0, .key = "f9"}};
+  config.hotkeys.pause = {ChordName{.modifiers = static_cast<std::uint8_t>(kModifierCtrl | kModifierAlt), .key = "p"}};
+  return config;
+}
+
+}  // namespace
+
+TEST(PlayerConfig, TheWriterRoundTripsTheDefaultAndEveryChangedField) {
+  const std::string written = writePadConfig(theDefault());
+  EXPECT_EQ(written,
+            "# Your controller mapping. Snaggles writes this file; Settings > Controls changes it.\n"
+            "\n[keyboard]\nport = 1\n"
+            "b = z\ny = a\nselect = backspace\nstart = return\nup = up\ndown = down\n"
+            "left = left\nright = right\na = x\nx = s\nl = q\nr = w\n"
+            "\n[gamepad]\nport = auto\n"
+            "b = south\ny = west\nselect = back\nstart = start\nup = dpad up, left stick up\n"
+            "down = dpad down, left stick down\nleft = dpad left, left stick left\n"
+            "right = dpad right, left stick right\na = east\nx = north\nl = left shoulder\n"
+            "r = right shoulder\n"
+            "\n[gamepad gamecube]\nb = b\ny = y\na = a\nx = x\nl = left trigger\nr = right trigger\n"
+            "\n[hotkeys]\nreset = cmdorctrl+r\npause = cmdorctrl+p\n");
+  EXPECT_EQ(parsed(written), theDefault());
+
+  const PadConfig changed = everyFieldChanged();
+  const std::string changedText = writePadConfig(changed);
+  EXPECT_NE(changedText.find("\n[keyboard]\nport = 2c\nb = z, space\n"), std::string::npos) << changedText;
+  EXPECT_NE(changedText.find("\nstart = Keypad Enter\n"), std::string::npos) << changedText;
+  EXPECT_NE(changedText.find("\n[gamepad]\nport = 1b\n"), std::string::npos) << changedText;
+  EXPECT_NE(changedText.find("\nl = left trigger, left stick click\n"), std::string::npos) << changedText;
+  EXPECT_NE(changedText.find("\n[gamepad sony]\nport = 2d\na = a, right stick up\n\n[gamepad gamecube]\n"),
+            std::string::npos)
+      << "the families in their own order: " << changedText;
+  EXPECT_NE(changedText.find("\n[gamepad unknown]\nport = auto\n\n[hotkeys]\n"), std::string::npos) << changedText;
+  EXPECT_NE(changedText.find("\nreset = cmd+shift+r, f9\npause = ctrl+alt+p\n"), std::string::npos)
+      << changedText;
+  EXPECT_EQ(parsed(changedText), changed);
+
+  PadConfig sparse;
+  sparse.hotkeys.pause = {ChordName{.modifiers = kModifierCmdOrCtrl, .key = "p"}};
+  sparse.hotkeys.pauseGiven = true;
+  EXPECT_EQ(writePadConfig(sparse),
+            "# Your controller mapping. Snaggles writes this file; Settings > Controls changes it.\n"
+            "\n[hotkeys]\npause = cmdorctrl+p\n")
+      << "a section the configuration does not have is not written";
+  EXPECT_EQ(parsed(writePadConfig(sparse)), sparse);
+  EXPECT_EQ(parsed(writePadConfig(PadConfig{})), PadConfig{});
+}
+
+TEST(PlayerConfig, TheWriterAndTheParserAgreeOnEverySourceAndChordName) {
+  std::size_t sources = 0;
+  const auto roundTrips = [](const PadSource& source) {
+    PadConfig config = theDefault();
+    config.gamepad.sources[static_cast<std::size_t>(Button::X)] = {source};
+    return parsed(writePadConfig(config)) == config;
+  };
+  for (std::size_t b = 0; b < kPadButtonCount; ++b) {
+    const PadSource source{.kind = PadSource::Kind::Button,
+                           .button = static_cast<PadButton>(b),
+                           .axis = PadAxis::LeftX,
+                           .label = FaceLabel::None};
+    EXPECT_TRUE(roundTrips(source)) << padSourceName(source);
+    ++sources;
+  }
+  for (std::size_t a = 0; a < kPadAxisCount; ++a) {
+    for (const PadSource::Kind kind : {PadSource::Kind::AxisHigh, PadSource::Kind::AxisLow}) {
+      const PadSource source{
+          .kind = kind, .button = PadButton::South, .axis = static_cast<PadAxis>(a), .label = FaceLabel::None};
+      if (padSourceName(source).empty()) continue;  // a trigger has no negative direction
+      EXPECT_TRUE(roundTrips(source)) << padSourceName(source);
+      ++sources;
+    }
+  }
+  for (const FaceLabel label : {FaceLabel::A, FaceLabel::B, FaceLabel::X, FaceLabel::Y}) {
+    const PadSource source{
+        .kind = PadSource::Kind::Label, .button = PadButton::South, .axis = PadAxis::LeftX, .label = label};
+    EXPECT_TRUE(roundTrips(source)) << padSourceName(source);
+    ++sources;
+  }
+  EXPECT_EQ(sources, 29u) << "every phrase the file reads";
+
+  for (unsigned modifiers = 0; modifiers < 32; ++modifiers) {
+    PadConfig config = theDefault();
+    config.hotkeys.reset = {ChordName{.modifiers = static_cast<std::uint8_t>(modifiers), .key = "r"}};
+    EXPECT_EQ(parsed(writePadConfig(config)), config) << "modifiers " << modifiers;
+  }
+
+  for (const char* word : {"auto", "1", "2", "1b", "1c", "1d", "2b", "2c", "2d"}) {
+    PadConfig config = theDefault();
+    config.gamepad.port = portChoiceFromName(word);
+    EXPECT_EQ(parsed(writePadConfig(config)), config) << word;
+  }
+}
+
+TEST(PlayerConfig, WritingTheParseBackIsTheSameText) {
+  for (const PadConfig& config : {theDefault(), everyFieldChanged()}) {
+    const std::string once = writePadConfig(config);
+    EXPECT_EQ(writePadConfig(parsed(once)), once);
+  }
+  // A file a person wrote: comments, spacing, case and order are not kept.
+  const std::string theirs =
+      "# mine\n[HOTKEYS]\nPAUSE = Shift + F10   # stop\n[gamepad Sony]\nA = Left  Stick   Up\nport = 2B\n";
+  const std::string once = writePadConfig(parsed(theirs));
+  EXPECT_EQ(once,
+            "# Your controller mapping. Snaggles writes this file; Settings > Controls changes it.\n"
+            "\n[gamepad sony]\nport = 2b\na = left stick up\n"
+            "\n[hotkeys]\npause = shift+F10\n");
+  EXPECT_EQ(writePadConfig(parsed(once)), once);
+}
+
 // ---- the recording -----------------------------------------------------------------
 
 TEST(PlayerRecorder, ARecorderPlugsEveryPortAtFrameZero) {

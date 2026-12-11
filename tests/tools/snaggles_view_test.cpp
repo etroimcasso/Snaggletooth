@@ -8,17 +8,23 @@
 // attached one's collapse, close and move; and the alert Linux draws.
 
 #include <algorithm>
+#include <cctype>
+#include <cstddef>
 #include <filesystem>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
 #include "gtest/gtest.h"
 #include "imgui.h"
+#include "player/default_snagpad.h"
 #include "player/live_disasm.h"
+#include "player/pad_config.h"
 #include "player/panel.h"
 #include "snaggles/alert_view.h"
+#include "snaggles/mapping_view.h"
 #include "snaggles/menu.h"
 #include "snaggles/menu_drawn.h"
 #include "snaggles/new_disassembly_view.h"
@@ -93,6 +99,7 @@ class Context {
     if (from.changed) into.changed = from.changed;
     if (from.choose) into.choose = from.choose;
     if (from.preset) into.preset = from.preset;
+    if (from.mapping.changed) into.mapping.changed = from.mapping.changed;
   }
 
   ImGuiContext* context_;
@@ -108,7 +115,8 @@ TEST(SnagglesSettingsView, EachTabDrawsItsCopy) {
   Context context;
   SettingsEdits edits;
   const Settings shown;
-  const SettingsView view{.gameOpen = false, .disassembling = false, .cores = 8, .customSize = false};
+  const SettingsView view{.gameOpen = false, .disassembling = false, .cores = 8, .customSize = false,
+                          .mapping = nullptr, .capture = nullptr, .mappingFile = ""};
   struct Tab {
     SettingsTab tab;
     std::vector<std::string> copy;
@@ -121,9 +129,7 @@ TEST(SnagglesSettingsView, EachTabDrawsItsCopy) {
         "Play Sound", "Window Size:", "Pause When Snaggles Is in the Background",
         "The game pauses when you switch to another app, and resumes when you come back."}},
       {SettingsTab::Controls,
-       {"Controller Mapping:",
-        "Automatic uses default.snagpad in your Snaggles files if it's there, and the built-in mapping if not.",
-        "Replay a Recorded Run:",
+       {"Replay a Recorded Run:",
         "A replay plays the game from a recorded script. The keyboard and controllers do nothing while it plays."}},
       {SettingsTab::Recording,
        {"Record Each Game", "Folder:", "None chosen",
@@ -158,7 +164,8 @@ TEST(SnagglesSettingsView, TheNextGameLineShowsWhileAGameIsOpen) {
   Context context;
   SettingsEdits edits;
   const Settings shown;
-  const SettingsView view{.gameOpen = true, .disassembling = false, .cores = 8, .customSize = false};
+  const SettingsView view{.gameOpen = true, .disassembling = false, .cores = 8, .customSize = false,
+                          .mapping = nullptr, .capture = nullptr, .mappingFile = ""};
   for (const SettingsTab tab : {SettingsTab::General, SettingsTab::Controls, SettingsTab::Recording,
                                 SettingsTab::Performance, SettingsTab::Disassembly, SettingsTab::Diagnostics}) {
     const SettingsLayout layout = context.tab(tab, shown, edits, view);
@@ -177,7 +184,8 @@ TEST(SnagglesSettingsView, ABoxClickedChangesItsSetting) {
   Context context;
   SettingsEdits edits;
   const Settings shown;
-  const SettingsView view{.gameOpen = true, .disassembling = false, .cores = 8, .customSize = false};
+  const SettingsView view{.gameOpen = true, .disassembling = false, .cores = 8, .customSize = false,
+                          .mapping = nullptr, .capture = nullptr, .mappingFile = ""};
   SettingsLayout layout = context.tab(SettingsTab::General, shown, edits, view);
   ASSERT_TRUE(layout.controls["Play Sound"].drawn());
   SettingsActions did = context.click(shown, edits, view, layout.controls["Play Sound"]);
@@ -198,7 +206,8 @@ TEST(SnagglesSettingsView, GeneralShowsThePixelShapeAndTheInterfaceSize) {
   Context context;
   SettingsEdits edits;
   const Settings shown;
-  const SettingsView view{.gameOpen = true, .disassembling = false, .cores = 8, .customSize = false};
+  const SettingsView view{.gameOpen = true, .disassembling = false, .cores = 8, .customSize = false,
+                          .mapping = nullptr, .capture = nullptr, .mappingFile = ""};
   const SettingsLayout layout = context.tab(SettingsTab::General, shown, edits, view);
   const auto at = [&](const std::string& text) {
     return std::find(layout.said.begin(), layout.said.end(), text) - layout.said.begin();
@@ -253,7 +262,8 @@ TEST(SnagglesSettingsView, WindowSizeReadsCustomAtASizeOfThePersons) {
   Settings shown;
   shown.windowWidth = 900.0f;
   shown.windowHeight = 700.0f;
-  const SettingsView custom{.gameOpen = true, .disassembling = false, .cores = 8, .customSize = true};
+  const SettingsView custom{.gameOpen = true, .disassembling = false, .cores = 8, .customSize = true,
+                          .mapping = nullptr, .capture = nullptr, .mappingFile = ""};
   SettingsLayout layout = context.tab(SettingsTab::General, shown, edits, custom);
   EXPECT_TRUE(says(layout, "Custom"));
   EXPECT_FALSE(says(layout, "3×"));
@@ -268,7 +278,8 @@ TEST(SnagglesSettingsView, WindowSizeReadsCustomAtASizeOfThePersons) {
   expected.windowHeight.reset();
   EXPECT_EQ(*did.changed, expected);
   // At a preset the menu shows it.
-  const SettingsView preset{.gameOpen = true, .disassembling = false, .cores = 8, .customSize = false};
+  const SettingsView preset{.gameOpen = true, .disassembling = false, .cores = 8, .customSize = false,
+                          .mapping = nullptr, .capture = nullptr, .mappingFile = ""};
   layout = context.tab(SettingsTab::General, Settings{}, edits, preset);
   EXPECT_TRUE(says(layout, "3×"));
   EXPECT_FALSE(says(layout, "Custom"));
@@ -284,7 +295,8 @@ TEST(SnagglesSettingsView, ChooseAsksForTheRecordingFolder) {
   SettingsEdits edits;
   Settings shown;
   shown.recordFolder = "/recordings";
-  const SettingsView view{.gameOpen = false, .disassembling = false, .cores = 8, .customSize = false};
+  const SettingsView view{.gameOpen = false, .disassembling = false, .cores = 8, .customSize = false,
+                          .mapping = nullptr, .capture = nullptr, .mappingFile = ""};
   SettingsLayout layout = context.tab(SettingsTab::Recording, shown, edits, view);
   EXPECT_TRUE(says(layout, "/recordings"));
   EXPECT_FALSE(says(layout, "None chosen"));
@@ -294,18 +306,79 @@ TEST(SnagglesSettingsView, ChooseAsksForTheRecordingFolder) {
   EXPECT_FALSE(did.changed.has_value());
 }
 
+TEST(SnagglesSettingsView, TheControlsTabCarriesTheMapping) {
+  Context context;
+  SettingsEdits edits;
+  const Settings shown;
+  std::string error;
+  MappingView mapping;
+  mapping.config = player::parsePadConfig(player::kDefaultPadConfig, error).value_or(player::PadConfig{});
+  mapping.builtIn = mapping.config;
+  const std::vector<std::string> names{"z", "x", "a", "s", "q", "w", "return", "backspace",
+                                       "up", "down", "left", "right", "r", "p", "space"};
+  mapping.keyName = [names](player::KeyId key) { return names.at(static_cast<std::size_t>(key)); };
+  mapping.idFor = [names](std::string_view name) -> std::optional<player::KeyId> {
+    std::string lower(name);
+    for (char& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    const auto at = std::find(names.begin(), names.end(), lower);
+    if (at == names.end()) return std::nullopt;
+    return static_cast<player::KeyId>(at - names.begin());
+  };
+  CaptureInput input;
+  SettingsView view{.gameOpen = true,
+                    .disassembling = false,
+                    .cores = 8,
+                    .customSize = false,
+                    .mapping = &mapping,
+                    .capture = &input,
+                    .mappingFile = ""};
+  SettingsLayout layout = context.tab(SettingsTab::Controls, shown, edits, view);
+  const auto at = [&](const std::string& text) {
+    return std::find(layout.said.begin(), layout.said.end(), text) - layout.said.begin();
+  };
+  for (const char* text : {"Preset:", "Reset All to Default", "Device:", "B", "Port:", "Hotkeys", "Reset:", "Pause:"}) {
+    EXPECT_TRUE(says(layout, text)) << text;
+  }
+  EXPECT_LT(at("Pause:"), at("Replay a Recorded Run:")) << "the mapping first, then the replay";
+  EXPECT_LT(at("Replay a Recorded Run:"), at(kNextGame)) << "the next-game line under the replay";
+
+  ASSERT_TRUE(layout.controls["B Field"].drawn());
+  static_cast<void>(context.click(shown, edits, view, layout.controls["B Field"]));
+  input.keysDown = {14};  // space
+  SettingsActions did = context.frame(shown, edits, view);
+  ASSERT_TRUE(did.mapping.changed.has_value());
+  EXPECT_EQ(did.mapping.changed->keyboard.keys[static_cast<std::size_t>(Button::B)], std::vector<std::string>{"space"});
+  EXPECT_FALSE(did.changed.has_value()) << "the mapping is its own answer, not a setting";
+
+  // A file of the person's in use: the tab says Snaggles writes it whole.
+  const std::string whole =
+      "Snaggles writes default.snagpad whole when you change the mapping. Comments in it are not kept.";
+  EXPECT_FALSE(says(layout, whole));
+  view.mappingFile = "/somewhere/config/input/default.snagpad";
+  layout = context.tab(SettingsTab::Controls, shown, edits, view);
+  EXPECT_TRUE(says(layout, whole));
+
+  // With no mapping given the tab shows none.
+  view.mapping = nullptr;
+  layout = context.tab(SettingsTab::Controls, shown, edits, view);
+  EXPECT_FALSE(says(layout, "Preset:"));
+  EXPECT_TRUE(says(layout, "Replay a Recorded Run:"));
+}
+
 TEST(SnagglesSettingsView, TheThreadBoxesAreOnWhileDisassembling) {
   Context context;
   SettingsEdits edits;
   const Settings shown;  // both threads off
-  const SettingsView view{.gameOpen = true, .disassembling = true, .cores = 8, .customSize = false};
+  const SettingsView view{.gameOpen = true, .disassembling = true, .cores = 8, .customSize = false,
+                          .mapping = nullptr, .capture = nullptr, .mappingFile = ""};
   SettingsLayout layout = context.tab(SettingsTab::Performance, shown, edits, view);
   EXPECT_EQ(std::count(layout.said.begin(), layout.said.end(), "On while disassembling."), 2);
   // Dimmed, so a click changes nothing.
   const SettingsActions did = context.click(shown, edits, view, layout.controls["Draw the Picture on Its Own Thread"]);
   EXPECT_FALSE(did.changed.has_value());
   // Without a disassembly neither line shows and the box answers.
-  const SettingsView plain{.gameOpen = true, .disassembling = false, .cores = 8, .customSize = false};
+  const SettingsView plain{.gameOpen = true, .disassembling = false, .cores = 8, .customSize = false,
+                          .mapping = nullptr, .capture = nullptr, .mappingFile = ""};
   layout = context.tab(SettingsTab::Performance, shown, edits, plain);
   EXPECT_FALSE(says(layout, "On while disassembling."));
   const SettingsActions clicked =
@@ -318,7 +391,8 @@ TEST(SnagglesSettingsView, ASizeThatDoesNotReadIsRedAndChangesNothing) {
   Context context;
   SettingsEdits edits;
   const Settings shown;
-  const SettingsView view{.gameOpen = false, .disassembling = false, .cores = 8, .customSize = false};
+  const SettingsView view{.gameOpen = false, .disassembling = false, .cores = 8, .customSize = false,
+                          .mapping = nullptr, .capture = nullptr, .mappingFile = ""};
   SettingsLayout layout = context.tab(SettingsTab::Disassembly, shown, edits, view);
   EXPECT_TRUE(edits.seeded);
   EXPECT_EQ(edits.ram, "1");

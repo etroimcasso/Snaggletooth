@@ -24,6 +24,7 @@ struct Drawing {
   std::optional<unsigned> preset;
   SettingsLayout* layout = nullptr;
   float labels = 0.0f;  // where a labelled control begins, past its label
+  MappingActions mapping;
 };
 
 constexpr ImVec4 kHint{0.62f, 0.62f, 0.66f, 1.0f};
@@ -199,20 +200,25 @@ void general(Drawing& d, const Settings& s, const SettingsView& view) {
   hint(d, "The game pauses when you switch to another app, and resumes when you come back.");
 }
 
-void controls(Drawing& d, const Settings& s) {
+void controls(Drawing& d, const Settings& s, SettingsEdits& edits, const SettingsView& view) {
   Settings& a = d.after;
-  const std::vector<std::string> mappings{"Automatic", "Choose File…"};
-  if (const auto picked =
-          choice(d, "Controller Mapping:", "##mapping", s.mapping.empty() ? "Automatic" : fileName(s.mapping), mappings)) {
-    if (*picked == 0) {
-      a.mapping.clear();
-      d.changed = true;
-    } else {
-      d.choose = Ask::Mapping;
+  if (view.mapping != nullptr) {
+    static const CaptureInput kNothingHeld;
+    MappingLayout drawn;
+    d.mapping = drawMapping(*view.mapping, edits.mapping, view.capture != nullptr ? *view.capture : kNothingHeld,
+                            d.labels, d.layout != nullptr ? &drawn : nullptr);
+    if (d.layout != nullptr) {
+      d.layout->said.insert(d.layout->said.end(), drawn.said.begin(), drawn.said.end());
+      d.layout->controls.insert(drawn.controls.begin(), drawn.controls.end());
     }
   }
-  if (!s.mapping.empty()) hint(d, s.mapping.c_str());
-  hint(d, "Automatic uses default.snagpad in your Snaggles files if it's there, and the built-in mapping if not.");
+  if (!view.mappingFile.empty()) {
+    const std::string whole = "Snaggles writes " + fileName(view.mappingFile) +
+                              " whole when you change the mapping. Comments in it are not kept.";
+    hint(d, whole.c_str());
+  }
+  gap();
+  ImGui::Separator();
   gap();
   const std::vector<std::string> replays{"Off", "Choose Script…", "Choose Folder…"};
   const std::string replay = s.replay == Replay::Off ? "Off" : fileName(s.replayPath);
@@ -359,7 +365,8 @@ SettingsActions drawSettings(const Settings& shown, SettingsEdits& edits, const 
             .choose = std::nullopt,
             .preset = std::nullopt,
             .layout = layout,
-            .labels = 0.0f};
+            .labels = 0.0f,
+            .mapping = {}};
   if (layout != nullptr) *layout = SettingsLayout{};
   d.labels = ImGui::GetFontSize() * 11.0f;
 
@@ -367,7 +374,8 @@ SettingsActions drawSettings(const Settings& shown, SettingsEdits& edits, const 
   ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f));
   ImGui::SetNextWindowSize(io.DisplaySize);
   ImGui::Begin("##settings", nullptr,
-               ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
+               ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse |
+                   ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
                    ImGuiWindowFlags_NoBringToFrontOnFocus);
   if (ImGui::BeginTabBar("##tabs")) {
     const std::optional<SettingsTab> show = std::exchange(edits.show, std::nullopt);
@@ -385,7 +393,7 @@ SettingsActions drawSettings(const Settings& shown, SettingsEdits& edits, const 
       ImGui::EndTabItem();
     };
     tab(SettingsTab::General, "General", [&] { general(d, shown, view); });
-    tab(SettingsTab::Controls, "Controls", [&] { controls(d, shown); });
+    tab(SettingsTab::Controls, "Controls", [&] { controls(d, shown, edits, view); });
     tab(SettingsTab::Recording, "Recording", [&] { recording(d, shown); });
     tab(SettingsTab::Performance, "Performance", [&] { performance(d, shown, view); });
     tab(SettingsTab::Disassembly, "Disassembly", [&] { disassembly(d, shown, edits, view); });
@@ -398,6 +406,7 @@ SettingsActions drawSettings(const Settings& shown, SettingsEdits& edits, const 
   if (d.changed && d.after != shown) did.changed = d.after;
   did.choose = d.choose;
   did.preset = d.preset;
+  did.mapping = std::move(d.mapping);
   return did;
 }
 

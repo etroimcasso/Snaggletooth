@@ -86,6 +86,7 @@
 #include <vector>
 
 #include "SDL3/SDL_events.h"
+#include "SDL3/SDL_gamepad.h"
 #include "SDL3/SDL_init.h"
 #include "SDL3/SDL_video.h"
 #include "player/close_requests.h"
@@ -195,6 +196,22 @@ struct SessionStatus {
 // names them, `Cmd+P` on a Mac and `Ctrl+P` elsewhere.
 [[nodiscard]] std::string chordText(const Chord& chord);
 
+// A gamepad SDL opened, read as a run reads it: its family by SDL's type for it,
+// the letters it prints at the four face positions (south, east, west, north;
+// `FaceLabel::None` where it prints a symbol or nothing), and where each of its
+// buttons and axes stands now, an axis from -1 to 1 and a trigger from 0 to 1.
+// The pad's state is what SDL last read (`SDL_UpdateGamepads`, or the event loop).
+// A host that shows what a pad presses reads it through these, so a press it
+// binds is the press a game takes:
+//
+//   SDL_Gamepad* pad = SDL_OpenGamepad(id);
+//   const player::GamepadMap map = player::resolve(config, player::padFamilyOf(SDL_GetGamepadType(pad)),
+//                                                  player::faceLabelsOf(pad));
+//   const Joypad held = player::padFromGamepad(player::padInputOf(pad), map);
+[[nodiscard]] PadFamily padFamilyOf(SDL_GamepadType type);
+[[nodiscard]] FaceLabels faceLabelsOf(SDL_Gamepad* pad);
+[[nodiscard]] PadInput padInputOf(SDL_Gamepad* pad);
+
 // Where the platform keeps a person's files: SNAGGLETOOTH_USER_FILES where it is
 // set and not empty, and SDL_GetPrefPath's answer otherwise. Nothing, with
 // `error` set, where the platform does not say. Needs no SDL subsystem.
@@ -303,6 +320,19 @@ class GameSession {
   //
   //   session.setPortKind(JoypadPort::Two, player::PortSetting::Multitap);
   void setPortKind(JoypadPort port, PortSetting kind);
+  // The controller mapping from the next sample point on, in place of the one the
+  // run opened with: the keyboard's keys and the hotkeys resolved again, each pad
+  // open resolved again with its family and letters, and every pad seated again
+  // in the order it arrived, each by its new `port`. False, with `error` naming
+  // the key, and nothing changed, where the keyboard's keys or the hotkeys do not
+  // resolve. Made on the window's thread, where the devices are read. A host
+  // hands the mapping filled as a run fills it (`fillFrom`):
+  //
+  //   player::PadConfig config = edited;
+  //   player::fillFrom(config, builtIn);
+  //   std::string error;
+  //   if (!session.setMapping(config, error)) alert(error);
+  [[nodiscard]] bool setMapping(const PadConfig& config, std::string& error);
   // The window at `scale` times the frame's own shape, at once; 0 reads as 1.
   // With a fit, the preset `scale` chosen: the window at the picture times
   // `scale` at the pixel shape, held to it from then on, and in full screen at

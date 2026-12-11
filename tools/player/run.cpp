@@ -119,7 +119,9 @@ std::string howToEndThePlayer() {
 #endif
 }
 
-[[nodiscard]] PadFamily familyOf(SDL_GamepadType type) {
+}  // namespace
+
+PadFamily padFamilyOf(SDL_GamepadType type) {
   switch (type) {
     case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO:
     case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_LEFT:
@@ -142,10 +144,7 @@ std::string howToEndThePlayer() {
   }
 }
 
-// The four letters this pad prints at its four face positions. A pad that prints
-// something else there — a cross, a circle — prints none of these, which is an
-// ordinary answer: it is read by its positions instead.
-[[nodiscard]] FaceLabels labelsOf(SDL_Gamepad* pad) {
+FaceLabels faceLabelsOf(SDL_Gamepad* pad) {
   const auto letter = [pad](SDL_GamepadButton at) {
     switch (SDL_GetGamepadButtonLabel(pad, at)) {
       case SDL_GAMEPAD_BUTTON_LABEL_A: return FaceLabel::A;
@@ -159,7 +158,7 @@ std::string howToEndThePlayer() {
                              letter(SDL_GAMEPAD_BUTTON_WEST), letter(SDL_GAMEPAD_BUTTON_NORTH)}};
 }
 
-[[nodiscard]] PadInput readPad(SDL_Gamepad* pad) {
+PadInput padInputOf(SDL_Gamepad* pad) {
   constexpr std::pair<PadButton, SDL_GamepadButton> kButtons[] = {
       {PadButton::South, SDL_GAMEPAD_BUTTON_SOUTH},
       {PadButton::East, SDL_GAMEPAD_BUTTON_EAST},
@@ -193,8 +192,6 @@ std::string howToEndThePlayer() {
   }
   return input;
 }
-
-}  // namespace
 
 // Where the player keeps a person's files. The platform is asked — the one call
 // that decides it, on every OS, with no path of ours written down anywhere — and
@@ -294,6 +291,29 @@ class Devices {
     return true;
   }
 
+  // A new mapping for the devices already open: the keyboard and the hotkeys
+  // resolved again, each pad resolved again with the family and letters it was
+  // opened with, and every controller seated again in the order it arrived, each
+  // by its new choice. Nothing changes where the keyboard or the hotkeys do not
+  // resolve.
+  [[nodiscard]] bool reconfigure(const PadConfig& config, std::string& error) {
+    const std::optional<KeyboardMap> keys = resolveKeyboard(config, keyIdFor, error);
+    if (!keys) return false;
+    const std::optional<HotkeyMap> hotkeys = resolveHotkeys(config, *keys, thisKeyboard(), keyIdFor, error);
+    if (!hotkeys) return false;
+    config_ = config;
+    keyboard_ = *keys;
+    hotkeys_ = *hotkeys;
+    PortAssignment seated;
+    seated.setKinds(ports_.kinds());
+    for (Pad& pad : pads_) {
+      pad.map = resolve(config_, pad.family, pad.labels);
+      (void)seated.plug(static_cast<int>(pad.id), pad.map.port);
+    }
+    ports_ = seated;
+    return true;
+  }
+
   // Whether `key`, pressed with `held`, is a chord the configuration gives to the
   // console's reset button, or to the pause chord. Left and right of a modifier are
   // one, and the locks are no part of a chord.
@@ -330,8 +350,8 @@ class Devices {
       std::cerr << "a controller could not be opened: " << SDL_GetError() << "\n";
       return;
     }
-    const PadFamily family = familyOf(SDL_GetGamepadType(handle));
-    const FaceLabels labels = labelsOf(handle);
+    const PadFamily family = padFamilyOf(SDL_GetGamepadType(handle));
+    const FaceLabels labels = faceLabelsOf(handle);
     const GamepadMap map = resolve(config_, family, labels);
     // A pad with no socket free is kept, idle, and takes one when the ports' kinds
     // next change (`setKinds`).
@@ -384,7 +404,7 @@ class Devices {
       if (keyboard_.port == here) pad = keysDown();
       for (const Pad& one : pads_) {
         if (ports_.socketOf(static_cast<int>(one.id)) != here) continue;
-        const snaggletooth::Joypad from = padFromGamepad(readPad(one.handle), one.map);
+        const snaggletooth::Joypad from = padFromGamepad(padInputOf(one.handle), one.map);
         pad = pad ? either(*pad, from) : from;
       }
     }
@@ -1891,6 +1911,16 @@ void GameSession::setPortKind(JoypadPort port, PortSetting kind) {
   std::array<PortSetting, 2> kinds = devices_->kinds();
   kinds[static_cast<std::size_t>(port)] = kind;
   devices_->setKinds(kinds);
+}
+
+bool GameSession::setMapping(const PadConfig& config, std::string& error) {
+  if (!devices_) {
+    padConfig_ = config;
+    return true;
+  }
+  if (!devices_->reconfigure(config, error)) return false;
+  padConfig_ = config;
+  return true;
 }
 
 void GameSession::setScale(unsigned scale) {

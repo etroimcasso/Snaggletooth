@@ -3,7 +3,9 @@
 #include <algorithm>
 #include <cmath>
 #include <exception>
+#include <fstream>
 #include <iostream>
+#include <iterator>
 #include <span>
 #include <string>
 #include <system_error>
@@ -11,6 +13,7 @@
 
 #include "SDL3/SDL.h"
 #include "imgui.h"
+#include "player/default_snagpad.h"
 #include "player/display.h"
 #include "player/user_files.h"
 #include "snaggles/dialogs.h"
@@ -38,7 +41,9 @@ constexpr std::uint64_t kKeepSizeNanos = 500'000'000u;
 
 // Snaggles's own windows, in points.
 constexpr int kSettingsWidth = 680;
-constexpr int kSettingsHeight = 480;
+constexpr int kSettingsHeight = 760;
+// Where the controller mapping's presets are kept in the person's files, one `<name>.snagpad` each.
+constexpr const char* kPresetsDir = "config/input/presets";
 constexpr int kNewDisassemblyWidth = 480;
 constexpr int kNewDisassemblyHeight = 200;
 constexpr int kStatsWidth = 460;
@@ -196,6 +201,7 @@ App::App(player::CommandLine launch) : launch_(std::move(launch)) {
 
 App::~App() {
   SDL_RemoveEventWatch(redrawWhileResized, this);
+  releasePads();
   stats_.close();
   settings_.close();
   newDisassembly_.close();
@@ -289,6 +295,7 @@ int App::run() {
   }
   keepWindowSize(true);
   settings_.close();
+  releasePads();
   newDisassembly_.close();
   return 0;
 }
@@ -769,8 +776,8 @@ void App::answered(const Answer& answer) {
       }
       return;
     case Ask::Mapping:
-      after.mapping = path.string();
-      break;
+      importMapping(path);
+      return;
     case Ask::ReplayScript:
       after.replay = Replay::Script;
       after.replayPath = path.string();
@@ -820,7 +827,15 @@ void App::change(const Settings& after) {
     if (session_) session_->setInterfaceScale(factor);
     if (emptyHost_ != nullptr) emptyHost_->scaleText(factor);
   }
-  if (!session_ && now.mapping != before.mapping) refreshHotkeys();
+  // Another mapping, a preset chosen or a file the launch named, applies at once.
+  if (now.mapping != before.mapping) {
+    readMapping();
+    std::string error;
+    if (session_ && mapping_.error.empty() && !session_->setMapping(mapping_.config, error)) {
+      std::cerr << "the mapping could not be applied: " << error << "\n";
+    }
+    refreshHotkeys();
+  }
   // The typed fields take the new values at the next drawing.
   settingsEdits_.seeded = false;
   save();
@@ -915,24 +930,263 @@ void App::openSettings() {
     return;
   }
   settingsEdits_ = SettingsEdits{};
+  readMapping();
   shownMenus_.reset();
 }
 
+std::vector<MappingPreset> App::readPresets(const player::PadConfig& shipped) const {
+  std::vector<MappingPreset> presets;
+  if (!filesRoot_) return presets;
+  const std::filesystem::path folder = player::UserFiles(*filesRoot_).pathFor(kPresetsDir);
+  std::error_code error;
+  for (const std::filesystem::directory_entry& entry : std::filesystem::directory_iterator(folder, error)) {
+    if (entry.path().extension() != ".snagpad") continue;
+    std::ifstream in(entry.path(), std::ios::binary);
+    const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    std::string refusal;
+    std::optional<player::PadConfig> config = player::parsePadConfig(text, refusal);
+    if (!config) {
+      std::cerr << entry.path().string() << ": " << refusal << "\n";
+      continue;
+    }
+    player::fillFrom(*config, shipped);
+    presets.push_back(MappingPreset{.name = entry.path().stem().string(), .config = *config});
+  }
+  std::sort(presets.begin(), presets.end(),
+            [](const MappingPreset& a, const MappingPreset& b) { return a.name < b.name; });
+  return presets;
+}
+
+void App::selectPreset(const std::string& name) {
+  Settings after = shown();
+  after.mapping = name.empty() || !filesRoot_ ? std::string() : presetPath(name).string();
+  if (after.mapping == shown().mapping) return;
+  change(after);
+}
+
+std::filesystem::path App::presetPath(const std::string& name) const {
+  return player::UserFiles(*filesRoot_).pathFor(std::string(kPresetsDir) + "/" + name + ".snagpad");
+}
+
+void App::importMapping(const std::filesystem::path& path) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in) {
+    alert(quoted(path) + " Can't Be Imported", "Snaggles couldn't read it.", settings_.window);
+    return;
+  }
+  const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  std::string error;
+  const std::optional<player::PadConfig> theirs = player::parsePadConfig(text, error);
+  if (!theirs) {
+    alert(quoted(path) + " Can't Be Imported", error, settings_.window);
+    return;
+  }
+  if (!filesRoot_) {
+    static_cast<void>(player::userFilesRoot(error));
+    alert(quoted(path) + " Can't Be Imported", error, settings_.window);
+    return;
+  }
+  // The preset is named after the file; a name the Preset pop-up keeps for itself
+  // (`default.snagpad`) is told apart by a word in front.
+  std::string name = path.stem().string();
+  if (!presetNameReads(name)) name = "Imported " + name;
+  try {
+    player::UserFiles(*filesRoot_).write(std::string(kPresetsDir) + "/" + name + ".snagpad", bytesOf(text));
+  } catch (const std::exception& e) {
+    alert(quoted(path) + " Can't Be Imported", e.what(), settings_.window);
+    return;
+  }
+  selectPreset(name);
+  readMapping();
+}
+
+void App::savePreset(const std::string& name) {
+  if (!filesRoot_) {
+    std::string error;
+    static_cast<void>(player::userFilesRoot(error));
+    alert("The Preset Can't Be Saved", error, settings_.window);
+    return;
+  }
+  try {
+    player::UserFiles(*filesRoot_)
+        .write(std::string(kPresetsDir) + "/" + name + ".snagpad", bytesOf(player::writePadConfig(mapping_.config)));
+  } catch (const std::exception& e) {
+    alert("The Preset Can't Be Saved", e.what(), settings_.window);
+    return;
+  }
+  selectPreset(name);
+  readMapping();
+}
+
+void App::deletePreset(const std::string& name) {
+  if (!filesRoot_) return;
+  if (!confirm("Delete the Preset " + quoted(std::filesystem::path(name)) + "?", "This can't be undone.", "Delete", settings_.window)) {
+    return;
+  }
+  static_cast<void>(player::UserFiles(*filesRoot_).remove(std::string(kPresetsDir) + "/" + name + ".snagpad"));
+  if (shown().mapping == presetPath(name).string()) selectPreset(std::string());
+  readMapping();
+}
+
+void App::readMapping() {
+  mapping_ = MappingView{};
+  mapping_.keyName = [](player::KeyId key) { return std::string(SDL_GetScancodeName(static_cast<SDL_Scancode>(key))); };
+  mapping_.idFor = [](std::string_view name) -> std::optional<player::KeyId> {
+    const SDL_Scancode code = SDL_GetScancodeFromName(std::string(name).c_str());
+    if (code == SDL_SCANCODE_UNKNOWN) return std::nullopt;
+    return static_cast<player::KeyId>(code);
+  };
+  mapping_.keyboard = player::thisKeyboard();
+  mapping_.escape = SDL_SCANCODE_ESCAPE;
+  mapping_.modifierKeys = {SDL_SCANCODE_LCTRL, SDL_SCANCODE_RCTRL, SDL_SCANCODE_LSHIFT, SDL_SCANCODE_RSHIFT,
+                           SDL_SCANCODE_LALT,  SDL_SCANCODE_RALT,  SDL_SCANCODE_LGUI,   SDL_SCANCODE_RGUI};
+  std::string error;
+  const std::optional<player::PadConfig> shipped = player::parsePadConfig(player::kDefaultPadConfig, error);
+  const std::optional<player::UserFiles> files =
+      filesRoot_ ? std::optional<player::UserFiles>(player::UserFiles(*filesRoot_)) : std::nullopt;
+  mappingPath_ = player::chooseConfigPath(shown().mapping, files ? &*files : nullptr);
+  if (!shown().mapping.empty()) {
+    const std::filesystem::path named(shown().mapping);
+    mapping_.presetName = filesRoot_ && named.parent_path() == player::UserFiles(*filesRoot_).pathFor(kPresetsDir)
+                              ? named.stem().string()
+                              : named.filename().string();
+  }
+  mapping_.config = shipped.value_or(player::PadConfig{});
+  mapping_.builtIn = mapping_.config;
+  mapping_.presets = readPresets(shipped.value_or(player::PadConfig{}));
+  if (mappingPath_.empty()) return;
+  std::ifstream in(mappingPath_, std::ios::binary);
+  if (!in) {
+    mapping_.error = "cannot open " + mappingPath_;
+    return;
+  }
+  const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  std::optional<player::PadConfig> theirs = player::parsePadConfig(text, error);
+  if (!theirs) {
+    mapping_.error = mappingPath_ + ": " + error;
+    return;
+  }
+  if (shipped) player::fillFrom(*theirs, *shipped);
+  mapping_.config = *theirs;
+  // The person's own mapping, changed from the shipped one, reads as Custom.
+  if (shown().mapping.empty() && mapping_.config != mapping_.builtIn) mapping_.presetName = "Custom";
+}
+
+void App::writeMapping(const std::string& text) {
+  std::filesystem::path target = mappingPath_;
+  if (target.empty()) {
+    std::string error;
+    if (!filesRoot_) {
+      static_cast<void>(player::userFilesRoot(error));
+      alert("The Mapping Can't Be Written", error, settings_.window);
+      return;
+    }
+    target = player::UserFiles(*filesRoot_).pathFor(player::kDefaultPadConfigName);
+  }
+  try {
+    player::UserFiles(target.parent_path()).write(target.filename().string(), bytesOf(text));
+  } catch (const std::exception& e) {
+    alert("The Mapping Can't Be Written", e.what(), settings_.window);
+    return;
+  }
+  readMapping();
+  if (session_ && mapping_.error.empty()) {
+    std::string error;
+    if (!session_->setMapping(mapping_.config, error)) std::cerr << "the mapping could not be applied: " << error << "\n";
+  }
+  refreshHotkeys();
+}
+
+void App::holdPads() {
+  int count = 0;
+  SDL_JoystickID* const ids = SDL_GetGamepads(&count);
+  const std::span<const SDL_JoystickID> connected(ids, ids != nullptr ? static_cast<std::size_t>(count) : 0u);
+  std::erase_if(heldPads_, [&](const HeldPad& pad) {
+    if (std::find(connected.begin(), connected.end(), pad.id) != connected.end()) return false;
+    SDL_CloseGamepad(pad.handle);
+    return true;
+  });
+  for (const SDL_JoystickID id : connected) {
+    if (std::any_of(heldPads_.begin(), heldPads_.end(), [id](const HeldPad& pad) { return pad.id == id; })) continue;
+    if (SDL_Gamepad* const handle = SDL_OpenGamepad(id)) heldPads_.push_back(HeldPad{.id = id, .handle = handle});
+  }
+  SDL_free(ids);
+}
+
+void App::releasePads() {
+  for (const HeldPad& pad : heldPads_) SDL_CloseGamepad(pad.handle);
+  heldPads_.clear();
+}
+
+CaptureInput App::captureInput() const {
+  CaptureInput input;
+  if (settings_.isOpen() && SDL_GetKeyboardFocus() == settings_.window) {
+    int count = 0;
+    const bool* const state = SDL_GetKeyboardState(&count);
+    for (int code = 0; code < count; ++code) {
+      if (state[code]) input.keysDown.push_back(static_cast<player::KeyId>(code));
+    }
+    const SDL_Keymod held = SDL_GetModState();
+    unsigned modifiers = 0;
+    if ((held & SDL_KMOD_GUI) != 0) modifiers |= player::kModifierCmd;
+    if ((held & SDL_KMOD_CTRL) != 0) modifiers |= player::kModifierCtrl;
+    if ((held & SDL_KMOD_ALT) != 0) modifiers |= player::kModifierAlt;
+    if ((held & SDL_KMOD_SHIFT) != 0) modifiers |= player::kModifierShift;
+    input.modifiers = static_cast<std::uint8_t>(modifiers);
+  }
+  for (const HeldPad& pad : heldPads_) {
+    const char* const name = SDL_GetGamepadName(pad.handle);
+    input.pads.push_back(CapturePad{.input = player::padInputOf(pad.handle),
+                                    .family = player::padFamilyOf(SDL_GetGamepadType(pad.handle)),
+                                    .labels = player::faceLabelsOf(pad.handle),
+                                    .name = name != nullptr ? name : ""});
+  }
+  return input;
+}
+
 void App::paintSettings() {
-  if (!settings_.isOpen()) return;
+  if (!settings_.isOpen()) {
+    releasePads();
+    return;
+  }
   const std::uint64_t now = SDL_GetTicksNS();
   if (now - settings_.drawnAt < kOwnFrameNanos) return;
   settings_.drawnAt = now;
+  CaptureInput input;
+  if (settingsOnControls_) {
+    holdPads();
+    input = captureInput();
+  } else {
+    releasePads();
+  }
   const SettingsView view{.gameOpen = session_ != nullptr,
                           .disassembling = session_ && session_->status().disassembling,
                           .cores = static_cast<unsigned>(std::max(SDL_GetNumLogicalCPUCores(), 1)),
-                          .customSize = !currentPreset().has_value()};
+                          .customSize = !currentPreset().has_value(),
+                          .mapping = &mapping_,
+                          .capture = &input,
+                          .mappingFile = mappingPath_};
   settings_.host->begin();
-  const SettingsActions did = drawSettings(shown(), settingsEdits_, view);
+  SettingsLayout layout;
+  const SettingsActions did = drawSettings(shown(), settingsEdits_, view, &layout);
+  settingsOnControls_ = layout.tab == SettingsTab::Controls;
   SDL_SetRenderDrawColor(settings_.renderer, 28, 28, 32, 255);
   SDL_RenderClear(settings_.renderer);
   settings_.host->end(settings_.renderer);
   SDL_RenderPresent(settings_.renderer);
+  const MappingActions& mapped = did.mapping;
+  if (mapped.changed) writeMapping(player::writePadConfig(*mapped.changed));
+  if (mapped.importFile) askForFile(Ask::Mapping, settings_.window);
+  if (mapped.choosePreset) selectPreset(*mapped.choosePreset);
+  // Default, chosen or by Reset All to Default, is the shipped mapping: it is
+  // selected and the person's own mapping takes the shipped one again. A preset
+  // selected before is left as it was.
+  if (mapped.resetToBuiltIn || (mapped.choosePreset && mapped.choosePreset->empty())) {
+    selectPreset(std::string());
+    writeMapping(std::string(player::kDefaultPadConfig));
+  }
+  if (mapped.savePreset) savePreset(*mapped.savePreset);
+  if (mapped.deletePreset) deletePreset(*mapped.deletePreset);
   if (did.changed) change(*did.changed);
   if (did.preset) applyPreset(*did.preset);
   if (did.choose) {

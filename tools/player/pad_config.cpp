@@ -240,6 +240,63 @@ std::optional<PadConfig> parsePadConfig(std::string_view text, std::string& erro
   return config;
 }
 
+namespace {
+
+std::string chordText(const ChordName& chord);
+
+// A section's `port` line and its button lines, the buttons in the machine's order.
+template <typename Name>
+void writeSection(std::string& out, const std::optional<PortChoice>& port,
+                  const std::array<bool, kButtonCount>& given, const Name& sourcesOf) {
+  if (port) out += "port = " + std::string(portChoiceName(*port)) + "\n";
+  for (const Button button : buttons()) {
+    const std::size_t at = static_cast<std::size_t>(button);
+    if (!given[at]) continue;
+    out += std::string(buttonName(button)) + " = " + sourcesOf(at) + "\n";
+  }
+}
+
+template <typename T, typename Name>
+std::string joined(const std::vector<T>& items, const Name& name) {
+  std::string out;
+  for (const T& item : items) {
+    if (!out.empty()) out += ", ";
+    out += name(item);
+  }
+  return out;
+}
+
+}  // namespace
+
+std::string writePadConfig(const PadConfig& config) {
+  std::string out = "# Your controller mapping. Snaggles writes this file; Settings > Controls changes it.\n";
+  const auto padSources = [](const GamepadSection& section) {
+    return [&section](std::size_t at) { return joined(section.sources[at], padSourceName); };
+  };
+  if (config.hasKeyboard) {
+    out += "\n[keyboard]\n";
+    writeSection(out, config.keyboard.port, config.keyboard.given, [&](std::size_t at) {
+      return joined(config.keyboard.keys[at], [](const std::string& key) { return key; });
+    });
+  }
+  if (config.hasGamepad) {
+    out += "\n[gamepad]\n";
+    writeSection(out, config.gamepad.port, config.gamepad.given, padSources(config.gamepad));
+  }
+  for (const PadFamily family : padFamilies()) {
+    const auto found = config.families.find(family);
+    if (found == config.families.end()) continue;
+    out += "\n[gamepad " + std::string(padFamilyName(family)) + "]\n";
+    writeSection(out, found->second.port, found->second.given, padSources(found->second));
+  }
+  if (config.hotkeys.resetGiven || config.hotkeys.pauseGiven) {
+    out += "\n[hotkeys]\n";
+    if (config.hotkeys.resetGiven) out += "reset = " + joined(config.hotkeys.reset, chordText) + "\n";
+    if (config.hotkeys.pauseGiven) out += "pause = " + joined(config.hotkeys.pause, chordText) + "\n";
+  }
+  return out;
+}
+
 void fillFrom(PadConfig& config, const PadConfig& defaults) {
   if (!config.hasKeyboard) {
     config.keyboard = defaults.keyboard;

@@ -336,7 +336,8 @@ TEST(InputScript, TheWriterAndTheParserAgreeOnEveryButtonName) {
     InputScript one;
     Joypad pad;
     pad.hold(button, true);
-    one.events.push_back(InputEvent{.frame = 7, .port = JoypadPort::One, .plugged = true, .pad = pad});
+    one.events.push_back(InputEvent{
+        .frame = 7, .port = JoypadPort::One, .socket = std::nullopt, .multitap = false, .plugged = true, .pad = pad});
     const std::string text = writeInputScript(one);
     EXPECT_EQ(text, "frame 7 1 " + std::string(buttonName(button)) + "\n");
     const InputScript back = script(text);

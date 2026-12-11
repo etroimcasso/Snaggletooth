@@ -52,6 +52,8 @@ $ snes_player --default-config > "$(snes_player --user-files)/config/input/defau
 
 A `--config` on the command line still stands over it, and the tool says at the start which mapping it took.
 
+Snaggles edits a configuration on its Settings window's Controls tab and writes the file whole in this form, `default.snagpad` and each preset under `config/input/presets/`; a comment in a file it writes is not kept ([Snaggles](../tools/snaggles/README.md#your-controller-mapping)).
+
 The twelve buttons are named as the machine names them, which is also how a [recorded run](input-script.md) names them:
 
 ```
@@ -255,6 +257,14 @@ snaggletooth::disasm::presentPort(machine, snaggletooth::JoypadPort::Two,
 ```
 
 Nothing in the library opens a device, reads an event or touches a file: it holds no reference to any windowing or input library, and an application supplies the state. The machine's own `Button`, `Joypad` and `JoypadPort` are the [machine's](snes-machine.md#the-controller-ports).
+
+`writePadConfig` writes a configuration as a file in the form the shipped one has: a comment saying Snaggles writes it, then `[keyboard]`, `[gamepad]`, each family's section in the order Nintendo, Sony, Xbox, GameCube, Standard, Unknown, and `[hotkeys]`, each where the configuration has it, a section's `port` first and its buttons in the machine's order. Two laws hold: `parsePadConfig` reads what it writes back to an equal configuration, wherever no key name holds a `#` or a `,`, and writing that again gives the same text. A file's comments, order and spelling are not kept.
+
+```cpp
+snaggletooth::player::PadConfig edited = *config;
+edited.keyboard.keys[static_cast<std::size_t>(snaggletooth::Button::B)] = {"z", "space"};
+const std::string text = snaggletooth::player::writePadConfig(edited);  // `b = z, space` under [keyboard]
+```
 
 The library target is `snaggletooth_player_pads`.
 

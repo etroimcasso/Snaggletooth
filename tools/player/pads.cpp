@@ -423,17 +423,32 @@ void PadRecorder::port(std::uint32_t at, JoypadPort which, const disasm::PortSta
   switch (held.kind) {
     case PortKind::Empty:
       if (whole || was.kind != PortKind::Empty) {
-        lines.push_back(disasm::InputEvent{.frame = at, .port = which, .plugged = false, .pad = Joypad{}});
+        lines.push_back(disasm::InputEvent{.frame = at,
+                                           .port = which,
+                                           .socket = std::nullopt,
+                                           .multitap = false,
+                                           .plugged = false,
+                                           .pad = Joypad{}});
       }
       break;
     case PortKind::Pad:
       if (whole || was != held) {
-        lines.push_back(disasm::InputEvent{.frame = at, .port = which, .plugged = true, .pad = held.pads[0].value_or(Joypad{})});
+        lines.push_back(disasm::InputEvent{.frame = at,
+                                           .port = which,
+                                           .socket = std::nullopt,
+                                           .multitap = false,
+                                           .plugged = true,
+                                           .pad = held.pads[0].value_or(Joypad{})});
       }
       break;
     case PortKind::Multitap:
       if (whole || was.kind != PortKind::Multitap) {
-        lines.push_back(disasm::InputEvent{.frame = at, .port = which, .multitap = true, .pad = Joypad{}});
+        lines.push_back(disasm::InputEvent{.frame = at,
+                                           .port = which,
+                                           .socket = std::nullopt,
+                                           .multitap = true,
+                                           .plugged = true,
+                                           .pad = Joypad{}});
         for (std::uint8_t s = 0; s < 4; ++s) socketLine(s);
       } else {
         for (std::uint8_t s = 0; s < 4; ++s) {
