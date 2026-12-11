@@ -544,6 +544,21 @@ TEST_F(PlayerEmulationThread, ThePadsAreAskedAtTheSamplePointAndTheLastAnswerSta
     return script.value_or(disasm::InputScript{});
   };
   {
+    // An answer clears the ask it answers: one sample point asks, is answered and
+    // returns, and nothing asks after it.
+    PostedPort port(PostedSetup{.plan = notHeld(), .wake = {}, .padWaitNanos = kLongWait, .showWaitNanos = kLongWait});
+    port.begin();
+    PortsHeld taken;
+    Joined asker{.release = [&port] { port.close(); },
+                 .thread = std::thread([&port, &taken] { taken = port.pads(0u, true); })};
+    ASSERT_TRUE(eventually([&port] { return port.padsAsked(); }));
+    port.answerPads(padsIn(holding(&Joypad::b), std::nullopt));
+    asker.thread.join();
+    EXPECT_FALSE(port.padsAsked());
+    EXPECT_EQ(taken, padsIn(holding(&Joypad::b), std::nullopt));
+    port.close();
+  }
+  {
     // The window answers each ask, B down from the third.
     Bench bench(examples::movingImage());
     PostedPort port(PostedSetup{.plan = notHeld(), .wake = {}, .padWaitNanos = kLongWait, .showWaitNanos = kLongWait});
@@ -559,10 +574,10 @@ TEST_F(PlayerEmulationThread, ThePadsAreAskedAtTheSamplePointAndTheLastAnswerSta
 
     EmulationThread thread(game, port);
     thread.start();
+    // Each ask is answered; the game, unthrottled, may ask again at once.
     for (unsigned ask = 1; ask <= 5u; ++ask) {
       ASSERT_TRUE(eventually([&port] { return port.padsAsked(); })) << ask;
       port.answerPads(padsIn(ask >= 3u ? holding(&Joypad::b) : Joypad{}, std::nullopt));
-      EXPECT_FALSE(port.padsAsked()) << ask;
     }
     // The sixth ask is left unanswered and the game closed: the wait ends, and the
     // sample point takes the last answer there is.
