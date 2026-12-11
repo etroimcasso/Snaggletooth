@@ -381,6 +381,41 @@ TEST_F(PlayerEmulationThread, TheNewestPictureIsTheOneTaken) {
   EXPECT_EQ(port.showsUnpresented(), 0u);
 }
 
+TEST_F(PlayerEmulationThread, AShowWaitsNoLongerThanItsFrameIsDue) {
+  constexpr std::uint64_t kShowWait = 300'000'000u;
+  const Flat flat(256u, 224u, 0x44u);
+  PostedPort port(PostedSetup{.plan = heldToTheDisplay(), .wake = {}, .padWaitNanos = kLongWait, .showWaitNanos = kShowWait});
+  port.begin();
+  // A show its frame's deadline cuts short goes on at the deadline, no present come.
+  steady_clock::time_point before = steady_clock::now();
+  port.presentWithin(20'000'000u);
+  port.show(flat.shown());
+  EXPECT_GE(steady_clock::now() - before, milliseconds(15));
+  EXPECT_LT(steady_clock::now() - before, milliseconds(200));
+  EXPECT_EQ(port.showsUnpresented(), 0u) << "a deadline is not a present that never came; the shows wait on";
+
+  // A frame already due waits for nothing.
+  before = steady_clock::now();
+  port.presentWithin(0u);
+  port.show(flat.shown());
+  EXPECT_LT(steady_clock::now() - before, milliseconds(10));
+
+  // What a show is told is its own: the next, told nothing, waits its whole wait.
+  before = steady_clock::now();
+  port.show(flat.shown());
+  EXPECT_GE(steady_clock::now() - before, milliseconds(250));
+  EXPECT_EQ(port.showsUnpresented(), 1u);
+
+  // Under --gpu-ppu the device's show is cut short the same way.
+  port.presented(3u);
+  before = steady_clock::now();
+  port.presentWithin(20'000'000u);
+  port.showDevice(256u, 224u);
+  EXPECT_LT(steady_clock::now() - before, milliseconds(200));
+  EXPECT_GE(steady_clock::now() - before, milliseconds(15));
+  port.close();
+}
+
 TEST_F(PlayerEmulationThread, AShowWaitsForItsPresentAndStopsWaitingOnceNoneComes) {
   constexpr std::uint64_t kShowWait = 300'000'000u;
   const Flat flat(256u, 224u, 0x44u);

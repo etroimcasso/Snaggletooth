@@ -196,6 +196,10 @@ class GameLoop final : public FrameObserver, public PpuTimelineObserver {
   // the plan gave one, and the console's otherwise.
   [[nodiscard]] std::uint64_t owedAt(std::uint64_t frames) const;
   [[nodiscard]] std::uint64_t interval() const;
+  // The nanoseconds from `now` until the frame being shown is due, 0 where it is
+  // already due or the run is unthrottled: the longest its present is waited for
+  // (`FramePort::presentWithin`).
+  [[nodiscard]] std::uint64_t untilDue(std::uint64_t now) const;
   // A frame is shown only once the show interval has passed since the last: an
   // unthrottled run, or one at a speed other than the console's.
   [[nodiscard]] bool thinned() const noexcept { return unthrottled_ || scaled_; }

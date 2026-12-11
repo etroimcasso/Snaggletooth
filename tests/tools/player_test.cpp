@@ -21,6 +21,7 @@
 #include "player/display.h"
 #include "player/pad_config.h"
 #include "player/pads.h"
+#include "player/sound_cushion.h"
 #include "rom/input_script.h"
 
 namespace snaggletooth::player {
@@ -913,6 +914,40 @@ TEST(PlayerConfig, WritingTheParseBackIsTheSameText) {
             "\n[gamepad sony]\nport = 2b\na = left stick up\n"
             "\n[hotkeys]\npause = shift+F10\n");
   EXPECT_EQ(writePadConfig(parsed(once)), once);
+}
+
+// ---- the sound's cushion ------------------------------------------------------------
+
+TEST(PlayerSound, TheSoundPlaysOnceItsCushionIsQueued) {
+  SoundCushion cushion(4800);
+  EXPECT_FALSE(cushion.playing());
+  EXPECT_FALSE(cushion.dry(0)) << "a device that has not played has not run dry";
+  EXPECT_FALSE(cushion.full(4799));
+  EXPECT_FALSE(cushion.playing());
+  EXPECT_TRUE(cushion.full(4800));
+  EXPECT_TRUE(cushion.playing());
+  EXPECT_FALSE(cushion.full(9600)) << "a device playing is not told to play again";
+  EXPECT_EQ(kCushionMillis, 60);
+}
+
+TEST(PlayerSound, ADeviceThatRunsDryWaitsForTheCushionAgain) {
+  SoundCushion cushion(4800);
+  ASSERT_TRUE(cushion.full(4800));
+  EXPECT_FALSE(cushion.dry(1)) << "sound left: it plays on";
+  EXPECT_TRUE(cushion.playing());
+  EXPECT_TRUE(cushion.dry(0));
+  EXPECT_FALSE(cushion.playing());
+  EXPECT_FALSE(cushion.dry(0)) << "told once";
+  EXPECT_FALSE(cushion.full(2400)) << "half the cushion is not enough";
+  EXPECT_TRUE(cushion.full(4800));
+
+  // A device opened again waits for a cushion of the size it is told.
+  cushion.stopped();
+  EXPECT_FALSE(cushion.playing());
+  cushion.setBytes(9600);
+  EXPECT_EQ(cushion.bytes(), 9600);
+  EXPECT_FALSE(cushion.full(4800));
+  EXPECT_TRUE(cushion.full(9600));
 }
 
 // ---- the recording -----------------------------------------------------------------

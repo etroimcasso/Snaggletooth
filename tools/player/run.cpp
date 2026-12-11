@@ -47,6 +47,7 @@
 #include "player/pads.h"
 #include "player/panel.h"
 #include "player/panel_sdl.h"
+#include "player/sound_cushion.h"
 #include "player/pause.h"
 #include "snaggletooth/snes/cartridge.h"
 #include "spc/wav_writer.h"
@@ -513,13 +514,17 @@ class Sound {
 
   // The frames the machine has just made, handed to the device — unless the sound
   // already queued has run far enough ahead of the speakers that keeping this chunk
-  // would only add to the delay.
+  // would only add to the delay. The device plays once the cushion is queued, and a
+  // device that runs dry waits for the cushion again (`SoundCushion`).
   void put(const std::vector<snaggletooth::StereoFrame>& frames) {
     const std::lock_guard lock(mutex_);
     if (stream_ == nullptr || frames.empty()) return;
-    if (SDL_GetAudioStreamQueued(stream_) > bound_) return;
+    const int queued = SDL_GetAudioStreamQueued(stream_);
+    if (cushion_.dry(queued)) SDL_PauseAudioStreamDevice(stream_);
+    if (queued > bound_) return;
     SDL_PutAudioStreamData(stream_, frames.data(),
                            static_cast<int>(frames.size() * sizeof(snaggletooth::StereoFrame)));
+    if (cushion_.full(SDL_GetAudioStreamQueued(stream_))) SDL_ResumeAudioStreamDevice(stream_);
   }
 
   // The stream told it arrives at `rate` and played `ratio` times as fast, its
@@ -537,6 +542,7 @@ class Sound {
     const std::lock_guard lock(mutex_);
     if (stream_ != nullptr) SDL_DestroyAudioStream(stream_);
     stream_ = nullptr;
+    cushion_.stopped();
   }
   [[nodiscard]] bool opened() const {
     const std::lock_guard lock(mutex_);
@@ -551,17 +557,20 @@ class Sound {
     // slowly; dropping a chunk costs a tenth of a frame of sound and puts the queue back
     // where it belongs.
     bound_ = rate_ * kBytesPerSample / 4;
+    cushion_.setBytes(rate_ * kBytesPerSample * kCushionMillis / 1000);
+    cushion_.stopped();
     const SDL_AudioSpec spec{.format = SDL_AUDIO_S16, .channels = kChannels, .freq = rate_};
+    // The device opens paused, and plays once the cushion is queued (`put`).
     stream_ = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, nullptr, nullptr);
     if (stream_ == nullptr) {
       std::cerr << "no sound: " << SDL_GetError() << "\n";
       return;
     }
-    SDL_ResumeAudioStreamDevice(stream_);
   }
 
   void tune() {
     bound_ = static_cast<int>(static_cast<float>(rate_ * kBytesPerSample / 4) * ratio_);
+    cushion_.setBytes(static_cast<int>(static_cast<float>(rate_ * kBytesPerSample * kCushionMillis / 1000) * ratio_));
     if (stream_ == nullptr) return;
     const SDL_AudioSpec spec{.format = SDL_AUDIO_S16, .channels = kChannels, .freq = rate_};
     SDL_SetAudioStreamFormat(stream_, &spec, nullptr);
@@ -571,6 +580,7 @@ class Sound {
   mutable std::mutex mutex_;
   SDL_AudioStream* stream_ = nullptr;
   int bound_ = 0;
+  SoundCushion cushion_;  // what is queued before the device plays, and whether it plays
   int rate_;            // the rate the stream arrives at
   float ratio_ = 1.0f;  // and the speed it is played at over that
 };

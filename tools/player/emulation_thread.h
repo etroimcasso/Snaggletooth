@@ -47,9 +47,11 @@
 // to be taken replaces it, and the window presents the one it takes. A run held
 // to its display (`Pacing::locked`) waits in each show until the window reports
 // that picture presented, as a run on the window's thread waits in its present
-// for the display; where no report comes within the wait, that show goes on,
-// and no show waits again until a present is next reported. A run not held to
-// its display never waits.
+// for the display, and never past the frame's own deadline (`presentWithin`),
+// so a display that presents late or seldom never holds the run under its rate;
+// where no report comes within the wait, that show goes on, and no show waits
+// again until a present is next reported. A run not held to its display never
+// waits.
 //
 // The pads cross at each frame's sample point. A run its devices drive asks,
 // and waits up to `PostedSetup::padWaitNanos` for an answer made after it
@@ -191,6 +193,9 @@ class PostedPort final : public FramePort {
   void show(const Shown& picture) override;
   void shape(unsigned width, unsigned rows) override;
   void showDevice(unsigned width, unsigned rows) override;
+  // The next show waits for its present no longer than `nanos`, nor than
+  // `PostedSetup::showWaitNanos`; a wait cut short by this leaves the waits on.
+  void presentWithin(std::uint64_t nanos) override;
   [[nodiscard]] SpeedPlan takeSpeed(const Speed& speed) override;
   [[nodiscard]] PortsHeld pads(std::uint32_t frame, bool live) override;
   void rate(const std::string& text, std::uint64_t nanos) override;
@@ -217,6 +222,7 @@ class PostedPort final : public FramePort {
   void awaitPresent(std::uint64_t sequence);
 
   const PostedSetup setup_;
+  std::optional<std::uint64_t> within_;  // the time the next show has until its frame is due
   mutable std::mutex mutex_;
   std::condition_variable changed_;  // an answer, a present or the close arrived
 

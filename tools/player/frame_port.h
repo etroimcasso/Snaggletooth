@@ -82,6 +82,11 @@ class FramePort {
   // Under --gpu-ppu: the top-left `width` by `rows` texels of the device's
   // texture to present, in place of `show`.
   virtual void showDevice(unsigned width, unsigned rows) = 0;
+  // Told before each `show` and `showDevice`: the nanoseconds left until the frame
+  // is due by the run's clock, 0 where it is already due. A port that waits for its
+  // present waits no longer than this, so the display never holds the run under its
+  // rate; a port that does not wait leaves it.
+  virtual void presentWithin(std::uint64_t nanos) { static_cast<void>(nanos); }
   // A speed asked for (`takeSpeedAsked`), taken at this frame's end: the window
   // sets its present for it and answers what the run paces by from here.
   [[nodiscard]] virtual SpeedPlan takeSpeed(const Speed& speed) = 0;

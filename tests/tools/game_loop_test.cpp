@@ -75,6 +75,7 @@ struct Port final : FramePort {
   std::vector<bool> sampledLive;
   std::vector<std::uint64_t> sampledAt;  // the clock at each
   std::vector<std::size_t> shownAfter;   // the pads calls made before each show
+  std::vector<std::uint64_t> within;      // what each show was told it had until its frame is due
   unsigned shownWidth = 0;
   unsigned shownHeight = 0;
   bool shownPixels = false;
@@ -98,6 +99,7 @@ struct Port final : FramePort {
     shownPixels = picture.pixels != nullptr;
     if (onShow) onShow();
   }
+  void presentWithin(std::uint64_t nanos) override { within.push_back(nanos); }
   void shape(unsigned width, unsigned rows) override {
     trace.push_back("shape " + std::to_string(width) + "x" + std::to_string(rows));
   }
@@ -443,6 +445,36 @@ TEST_F(PlayerGameLoop, TheRunIsHeldToItsDeadlinesAndWritesOffLostTime) {
   EXPECT_EQ(sampleOf(9u), sampleOf(8u));
   EXPECT_EQ(sampleOf(11u), kStart + lost + owed(11u));
   bench.machine.setFrameObserver(nullptr);
+}
+
+TEST_F(PlayerGameLoop, EachShowIsToldTheTimeUntilItsFrameIsDue) {
+  Bench bench(examples::movingImage());
+  const FrameDeadline deadline(Region::Ntsc);
+  const std::uint64_t interval = deadline.wholeNanos();
+  const auto owed = [&deadline](std::uint64_t frames) { return deadline.owedAt(frames); };
+  // Frame 2's sample point leaves the run four intervals late.
+  bench.port.onSample = [&] {
+    if (bench.port.sampled.size() == 3u) bench.now += 4u * interval;
+  };
+  GameLoop game(bench.machine, bench.port, bench.clock(), paced());
+  bench.machine.setFrameObserver(&game);
+  game.beginRun();
+  runTo(game, 4u);
+  ASSERT_EQ(bench.port.within.size(), 4u);
+  EXPECT_EQ(bench.port.within[0], owed(1u));
+  EXPECT_EQ(bench.port.within[1], owed(2u) - owed(1u));
+  EXPECT_EQ(bench.port.within[2], 0u) << "a frame already due waits for no present";
+  EXPECT_EQ(bench.port.within[3], owed(4u) - owed(3u)) << "the lost time written off, owed from where the run stands";
+  bench.machine.setFrameObserver(nullptr);
+
+  // An unthrottled run has no deadline to keep.
+  Bench flat(examples::movingImage());
+  GameLoop loose(flat.machine, flat.port, flat.clock(), unthrottled(0u));
+  flat.machine.setFrameObserver(&loose);
+  loose.beginRun();
+  runTo(loose, 3u);
+  EXPECT_EQ(flat.port.within, (std::vector<std::uint64_t>{0u, 0u, 0u}));
+  flat.machine.setFrameObserver(nullptr);
 }
 
 TEST_F(PlayerGameLoop, AThinnedRunShowsNoFasterThanItsInterval) {

@@ -190,6 +190,7 @@ void GameLoop::frame(const VideoFrame& picture) {
   // other run shows every frame.
   const std::uint64_t at = clock_.now();
   if (!thinned() || at - lastShown_ >= showEvery_) {
+    port_.presentWithin(untilDue(at));
     port_.show(shown);
     lastShown_ = at;
   }
@@ -207,6 +208,7 @@ void GameLoop::frame(const PpuTimeline& timeline) {
   port_.shape(timeline.width, shownRows);
   const std::uint64_t at = clock_.now();
   if (!thinned() || at - lastShown_ >= showEvery_) {
+    port_.presentWithin(untilDue(at));
     port_.showDevice(timeline.width, shownRows);
     lastShown_ = at;
   }
@@ -381,5 +383,12 @@ std::uint64_t GameLoop::owedAt(std::uint64_t frames) const {
 }
 
 std::uint64_t GameLoop::interval() const { return panel_ ? panel_->wholeNanos() : deadline_.wholeNanos(); }
+
+std::uint64_t GameLoop::untilDue(std::uint64_t now) const {
+  // The frame being shown ends as `frames_ + 1`, owed where `endFrame` will hold it.
+  if (unthrottled_) return 0u;
+  const std::uint64_t due = anchor_ + owedAt(frames_ + 1u - anchorFrames_);
+  return due > now ? due - now : 0u;
+}
 
 }  // namespace snaggletooth::player
