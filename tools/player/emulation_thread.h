@@ -14,18 +14,17 @@
 //   player::PostedSetup posted;
 //   posted.plan = opened;                  // what the window opened with
 //   posted.wake = wakeTheWindow;
+//   posted.readPads = heldNow;             // read at each sample point
 //   player::PostedPort port(posted);
 //   player::GameLoop game(machine, port, clock, setup);
 //   machine.setFrameObserver(&game);
-//   port.answerPads(heldNow());            // frame zero's pads
-//   game.beginRun();
+//   game.beginRun();                       // frame zero's pads, read here
 //   player::EmulationThread thread(game, port);
 //   thread.start();
 //   player::PostedPicture picture;
 //   while (!port.ended()) {                // the window's thread
 //     waitForAnEvent();                    // which `wake` ends
 //     port.beginPass();
-//     if (port.padsAsked()) port.answerPads(heldNow());
 //     if (port.takePicture(picture)) {
 //       present(picture);
 //       port.presented(picture.sequence);
@@ -53,10 +52,10 @@
 // again until a present is next reported. A run not held to its display never
 // waits.
 //
-// The pads cross at each frame's sample point. A run its devices drive asks,
-// and waits up to `PostedSetup::padWaitNanos` for an answer made after it
-// asked; it takes the newest answer there is, whether or not one came in that
-// time. A run a script drives asks nothing.
+// The pads do not cross. At each frame's sample point the game's thread reads
+// what each port holds itself, through `PostedSetup::readPads`, as a run on the
+// window's thread reads its devices there; nothing is asked of the window and
+// nothing is waited for. A run a script drives reads nothing.
 //
 // The window's requests are taken by the game between two runs of the machine.
 // A close stays. A chord, a toggle or a reset asked twice before it is taken is
@@ -117,8 +116,11 @@ struct PostedSetup {
   // pass (`beginPass`) since the last call: however many posts are waiting, the
   // window is woken once. May be empty.
   std::function<void()> wake;
-  // The longest the game waits at a sample point for the window's answer.
-  std::uint64_t padWaitNanos = 2'000'000u;
+  // What each port holds at this moment: nothing, a pad, or a multitap and its
+  // four sockets. Called at each sample point of a run its devices drive, on the
+  // game's thread once it runs and on the window's for frame zero
+  // (`GameLoop::beginRun`). Empty: every port holds nothing.
+  std::function<PortsHeld()> readPads;
   // The longest a show waits for its present; 0 is two frame intervals of the
   // rate the run is held to.
   std::uint64_t showWaitNanos = 0;
@@ -146,10 +148,6 @@ class PostedPort final : public FramePort {
   // The window presented show `sequence`, or a later one: a show waiting for it
   // goes on, and the shows after it wait for theirs.
   void presented(std::uint64_t sequence);
-  // Whether the game asked for the pads since they were last answered.
-  [[nodiscard]] bool padsAsked() const;
-  // What each port holds now. An answer nobody asked for is kept as the newest.
-  void answerPads(const PortsHeld& held);
   // The rate told since the last one taken.
   [[nodiscard]] std::optional<PostedRate> takeRate();
   // Whether the game asked for the eye since this last said so (`attention`).
@@ -224,7 +222,7 @@ class PostedPort final : public FramePort {
   const PostedSetup setup_;
   std::optional<std::uint64_t> within_;  // the time the next show has until its frame is due
   mutable std::mutex mutex_;
-  std::condition_variable changed_;  // an answer, a present or the close arrived
+  std::condition_variable changed_;  // a present or the close arrived
 
   std::vector<std::uint8_t> drawing_;  // the game's own buffer, filled outside the lock
   PostedPicture ready_;                // the newest picture shown
@@ -237,10 +235,6 @@ class PostedPort final : public FramePort {
   std::uint64_t presented_ = 0;  // the newest show the window reported presented
   bool presentsCome_ = true;     // no show's wait has run out since the last report
   std::uint64_t unpresented_ = 0;
-
-  PortsHeld held_;                // the newest answer
-  std::uint64_t padAsks_ = 0;     // the sample points that asked
-  std::uint64_t padAnswered_ = 0; // the ask the newest answer was made after
 
   std::optional<PostedRate> rate_;
   bool attention_ = false;

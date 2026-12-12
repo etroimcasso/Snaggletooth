@@ -2,8 +2,8 @@
 // that posts between the two sides, and the thread. The run records what a run
 // on the calling thread records; the newest picture is the one the window
 // takes; a show waits for its present and stops waiting once none comes; the
-// pads are asked for at each sample point and the last answer stands when none
-// comes; the window's requests reach the run in the order made; a stop is
+// pads are read at each sample point on the game's thread, and nothing is
+// waited for; the window's requests reach the run in the order made; a stop is
 // published and the panel's actions reach it; stopping ends the thread from a
 // run, a stop and a wait; many posts wake the window once; and the bound ends
 // the thread.
@@ -252,11 +252,10 @@ TEST_F(PlayerEmulationThread, TheThreadedRunRecordsWhatTheInlineRunRecords) {
 
       // The same run stepped on a thread of its own, this thread its window.
       Bench there(rom, machineThreads);
-      PostedPort port(PostedSetup{.plan = setup.plan, .wake = {}, .padWaitNanos = kLongWait, .showWaitNanos = kLongWait});
+      PostedPort port(PostedSetup{.plan = setup.plan, .wake = {}, .readPads = {}, .showWaitNanos = kLongWait});
       GameLoop game(there.machine, port, there.clock(), setup);
       game.record(threadedAt, "run", threadedAt / "run.snaginput");
       there.machine.setFrameObserver(&game);
-      port.answerPads(PortsHeld{});
       game.beginRun();
       EXPECT_FALSE(port.ended()) << what;
       EmulationThread thread(game, port);
@@ -384,7 +383,7 @@ TEST_F(PlayerEmulationThread, TheNewestPictureIsTheOneTaken) {
 TEST_F(PlayerEmulationThread, AShowWaitsNoLongerThanItsFrameIsDue) {
   constexpr std::uint64_t kShowWait = 300'000'000u;
   const Flat flat(256u, 224u, 0x44u);
-  PostedPort port(PostedSetup{.plan = heldToTheDisplay(), .wake = {}, .padWaitNanos = kLongWait, .showWaitNanos = kShowWait});
+  PostedPort port(PostedSetup{.plan = heldToTheDisplay(), .wake = {}, .readPads = {}, .showWaitNanos = kShowWait});
   port.begin();
   // A show its frame's deadline cuts short goes on at the deadline, no present come.
   steady_clock::time_point before = steady_clock::now();
@@ -420,7 +419,7 @@ TEST_F(PlayerEmulationThread, AShowWaitsForItsPresentAndStopsWaitingOnceNoneCome
   constexpr std::uint64_t kShowWait = 300'000'000u;
   const Flat flat(256u, 224u, 0x44u);
   {
-    PostedPort port(PostedSetup{.plan = heldToTheDisplay(), .wake = {}, .padWaitNanos = kLongWait, .showWaitNanos = kShowWait});
+    PostedPort port(PostedSetup{.plan = heldToTheDisplay(), .wake = {}, .readPads = {}, .showWaitNanos = kShowWait});
     // Before the thread begins, a show waits for nothing.
     PostedPicture mine;
     port.show(flat.shown());
@@ -528,7 +527,7 @@ TEST_F(PlayerEmulationThread, AShowWaitsForItsPresentAndStopsWaitingOnceNoneCome
   }
   {
     // A run not held to the display never waits.
-    PostedPort port(PostedSetup{.plan = notHeld(), .wake = {}, .padWaitNanos = kLongWait, .showWaitNanos = kLongWait});
+    PostedPort port(PostedSetup{.plan = notHeld(), .wake = {}, .readPads = {}, .showWaitNanos = kLongWait});
     port.begin();
     port.show(flat.shown());
     port.showDevice(256u, 224u);
@@ -536,62 +535,77 @@ TEST_F(PlayerEmulationThread, AShowWaitsForItsPresentAndStopsWaitingOnceNoneCome
   }
 }
 
-TEST_F(PlayerEmulationThread, ThePadsAreAskedAtTheSamplePointAndTheLastAnswerStandsWhenNoneComes) {
+TEST_F(PlayerEmulationThread, ThePadsAreReadAtEachSamplePointOnTheGamesThread) {
   const auto scriptOf = [](const std::filesystem::path& path) {
     std::string error;
     const std::optional<disasm::InputScript> script = disasm::parseInputScript(bytesOf(path), error);
     EXPECT_TRUE(script.has_value()) << error;
     return script.value_or(disasm::InputScript{});
   };
+  // What the port reads at each sample point, and on which thread: the port's
+  // `readPads` stands for the run's devices, read where the sample point is.
+  struct Reads {
+    std::mutex mutex;
+    std::vector<std::thread::id> on;  // the thread each read was made on, in order
+    [[nodiscard]] std::size_t count() {
+      const std::lock_guard lock(mutex);
+      return on.size();
+    }
+    [[nodiscard]] std::thread::id at(std::size_t which) {
+      const std::lock_guard lock(mutex);
+      return on[which];
+    }
+    // Records a read and answers its number, the first being 1.
+    [[nodiscard]] std::size_t made() {
+      const std::lock_guard lock(mutex);
+      on.push_back(std::this_thread::get_id());
+      return on.size();
+    }
+  };
+  const std::thread::id here = std::this_thread::get_id();
   {
-    // An answer clears the ask it answers: one sample point asks, is answered and
-    // returns, and nothing asks after it.
-    PostedPort port(PostedSetup{.plan = notHeld(), .wake = {}, .padWaitNanos = kLongWait, .showWaitNanos = kLongWait});
-    port.begin();
-    PortsHeld taken;
-    Joined asker{.release = [&port] { port.close(); },
-                 .thread = std::thread([&port, &taken] { taken = port.pads(0u, true); })};
-    ASSERT_TRUE(eventually([&port] { return port.padsAsked(); }));
-    port.answerPads(padsIn(holding(&Joypad::b), std::nullopt));
-    asker.thread.join();
-    EXPECT_FALSE(port.padsAsked());
-    EXPECT_EQ(taken, padsIn(holding(&Joypad::b), std::nullopt));
-    port.close();
-  }
-  {
-    // The window answers each ask, B down from the third.
+    // Frame zero's pads are read as the run begins, on the thread that begins it,
+    // and reach the machine before its first step. Each frame's end then reads
+    // once more, on the game's thread, for the frame whose sample point it is:
+    // Start down at the first read, nothing for the two after, B down from the
+    // fourth read on, which is frame 2's.
     Bench bench(examples::movingImage());
-    PostedPort port(PostedSetup{.plan = notHeld(), .wake = {}, .padWaitNanos = kLongWait, .showWaitNanos = kLongWait});
-    GameLoop game(bench.machine, port, bench.clock(), unthrottled());
-    game.record(root_, "answered", root_ / "answered.snaginput");
+    Reads reads;
+    PostedPort port(PostedSetup{.plan = notHeld(),
+                                .wake = {},
+                                .readPads =
+                                    [&reads] {
+                                      const std::size_t read = reads.made();
+                                      if (read == 1u) return padsIn(holding(&Joypad::start), std::nullopt);
+                                      return padsIn(read >= 4u ? holding(&Joypad::b) : Joypad{}, std::nullopt);
+                                    },
+                                .showWaitNanos = kLongWait});
+    GameSetup setup = unthrottled();
+    setup.seconds = 1u;
+    GameLoop game(bench.machine, port, bench.clock(), setup);
+    game.record(root_, "read", root_ / "read.snaginput");
     bench.machine.setFrameObserver(&game);
-    // Frame zero's pads are the answer left before the run begins, with nothing asked.
-    port.answerPads(padsIn(holding(&Joypad::start), std::nullopt));
     game.beginRun();
-    EXPECT_FALSE(port.padsAsked());
+    EXPECT_EQ(reads.count(), 1u);
+    EXPECT_EQ(reads.at(0u), here);
     EXPECT_EQ(bench.machine.joypad(JoypadPort::One), std::optional<Joypad>(holding(&Joypad::start)));
     EXPECT_FALSE(bench.machine.joypad(JoypadPort::Two).has_value());
 
     EmulationThread thread(game, port);
     thread.start();
-    // Each ask is answered; the game, unthrottled, may ask again at once.
-    for (unsigned ask = 1; ask <= 5u; ++ask) {
-      ASSERT_TRUE(eventually([&port] { return port.padsAsked(); })) << ask;
-      port.answerPads(padsIn(ask >= 3u ? holding(&Joypad::b) : Joypad{}, std::nullopt));
-    }
-    // The sixth ask is left unanswered and the game closed: the wait ends, and the
-    // sample point takes the last answer there is.
-    ASSERT_TRUE(eventually([&port] { return port.padsAsked(); }));
-    port.close();
     thread.join();
-    EXPECT_TRUE(port.padsAsked());
     bench.machine.setFrameObserver(nullptr);
     game.finish();
-    // Each ask is one frame's sample point: the first is frame zero's again, at
-    // the first frame's end.
-    EXPECT_EQ(game.frames(), 6u);
-    const disasm::InputScript written = scriptOf(root_ / "answered.snaginput");
-    for (std::uint32_t frame = 0; frame < 6u; ++frame) {
+    // Sixty frames, one read at each frame's end, every one of them on the game's
+    // thread.
+    EXPECT_EQ(game.frames(), 60u);
+    ASSERT_EQ(reads.count(), 61u);
+    for (std::size_t read = 1; read < 61u; ++read) EXPECT_NE(reads.at(read), here) << read;
+    EXPECT_EQ(bench.machine.joypad(JoypadPort::One), std::optional<Joypad>(holding(&Joypad::b)));
+    // The script holds what each frame's sample point read. Frame zero's line is
+    // the read at the first frame's end, so Start is on no line.
+    const disasm::InputScript written = scriptOf(root_ / "read.snaginput");
+    for (std::uint32_t frame = 0; frame < 60u; ++frame) {
       const std::optional<Joypad> pad = written.padAt(JoypadPort::One, frame);
       ASSERT_TRUE(pad.has_value()) << frame;
       EXPECT_EQ(pad->b, frame >= 2u) << frame;
@@ -600,87 +614,99 @@ TEST_F(PlayerEmulationThread, ThePadsAreAskedAtTheSamplePointAndTheLastAnswerSta
     }
   }
   {
-    // No answer comes: each sample point waits its short wait and takes the last
-    // answer there is.
-    Bench bench(examples::movingImage());
-    PostedPort port(PostedSetup{.plan = notHeld(), .wake = {}, .padWaitNanos = 1'000'000u, .showWaitNanos = kLongWait});
-    GameSetup setup = unthrottled();
-    setup.seconds = 1u;
-    GameLoop game(bench.machine, port, bench.clock(), setup);
-    game.record(root_, "unanswered", root_ / "unanswered.snaginput");
-    bench.machine.setFrameObserver(&game);
-    port.answerPads(padsIn(holding(&Joypad::a), holding(&Joypad::x)));
-    game.beginRun();
-    EmulationThread thread(game, port);
-    thread.start();
-    const steady_clock::time_point before = steady_clock::now();
-    thread.join();
-    EXPECT_GE(steady_clock::now() - before, milliseconds(50)) << "sixty sample points, a millisecond's wait at each";
-    EXPECT_TRUE(port.ended());
-    EXPECT_TRUE(port.padsAsked());
-    bench.machine.setFrameObserver(nullptr);
-    game.finish();
-    EXPECT_EQ(game.frames(), 60u);
-    const disasm::InputScript written = scriptOf(root_ / "unanswered.snaginput");
-    for (const std::uint32_t frame : {0u, 1u, 30u, 59u}) {
-      EXPECT_EQ(written.padAt(JoypadPort::One, frame), std::optional<Joypad>(holding(&Joypad::a))) << frame;
-      EXPECT_EQ(written.padAt(JoypadPort::Two, frame), std::optional<Joypad>(holding(&Joypad::x))) << frame;
-    }
-  }
-  {
-    // A run a script drives asks nothing, and what the window answered is no part of it.
+    // A run a script drives reads nothing, and what the devices hold is no part of it.
     const disasm::InputScript script = disasm::exampleScript();
     Bench bench(examples::movingImage());
-    PostedPort port(PostedSetup{.plan = notHeld(), .wake = {}, .padWaitNanos = kLongWait, .showWaitNanos = kLongWait});
+    Reads reads;
+    PostedPort port(PostedSetup{.plan = notHeld(),
+                                .wake = {},
+                                .readPads =
+                                    [&reads] {
+                                      static_cast<void>(reads.made());
+                                      return padsIn(holding(&Joypad::a), holding(&Joypad::x));
+                                    },
+                                .showWaitNanos = kLongWait});
     GameSetup setup = unthrottled();
     setup.script = &script;
     setup.seconds = 1u;
     GameLoop game(bench.machine, port, bench.clock(), setup);
     bench.machine.setFrameObserver(&game);
-    port.answerPads(padsIn(holding(&Joypad::a), holding(&Joypad::x)));
     game.beginRun();
     EmulationThread thread(game, port);
     thread.start();
     thread.join();
     bench.machine.setFrameObserver(nullptr);
-    EXPECT_FALSE(port.padsAsked());
+    EXPECT_EQ(reads.count(), 0u);
     EXPECT_EQ(game.frames(), 60u);
     EXPECT_EQ(bench.machine.joypad(JoypadPort::One), script.padAt(JoypadPort::One, 59u));
     EXPECT_EQ(bench.machine.joypad(JoypadPort::Two), script.padAt(JoypadPort::Two, 59u));
   }
   {
-    // A multitap answered crosses to the game whole, its four sockets with it.
+    // A multitap read reaches the game whole, its four sockets with it: socket B
+    // holds L throughout, and socket D holds R from frame 2's read on.
     Bench bench(examples::movingImage());
-    PostedPort port(PostedSetup{.plan = notHeld(), .wake = {}, .padWaitNanos = kLongWait, .showWaitNanos = kLongWait});
-    GameLoop game(bench.machine, port, bench.clock(), unthrottled());
+    Reads reads;
+    const disasm::PortState tap{.kind = PortKind::Multitap,
+                                .pads = {Joypad{}, holding(&Joypad::l), std::nullopt, std::nullopt}};
+    disasm::PortState later = tap;
+    later.pads[3] = holding(&Joypad::r);
+    PostedPort port(PostedSetup{.plan = notHeld(),
+                                .wake = {},
+                                .readPads =
+                                    [&reads, &tap, &later] {
+                                      const std::size_t read = reads.made();
+                                      return PortsHeld{.one = disasm::PortState{}, .two = read >= 4u ? later : tap};
+                                    },
+                                .showWaitNanos = kLongWait});
+    GameSetup setup = unthrottled();
+    setup.seconds = 1u;
+    GameLoop game(bench.machine, port, bench.clock(), setup);
     game.record(root_, "multitap", root_ / "multitap.snaginput");
     bench.machine.setFrameObserver(&game);
-    disasm::PortState tap{.kind = PortKind::Multitap,
-                          .pads = {Joypad{}, holding(&Joypad::l), std::nullopt, std::nullopt}};
-    port.answerPads(PortsHeld{.one = disasm::PortState{}, .two = tap});
     game.beginRun();
     EXPECT_EQ(bench.machine.multitap(JoypadPort::Two), Multitap{.pads = tap.pads});
     EmulationThread thread(game, port);
     thread.start();
-    for (unsigned ask = 1; ask <= 3u; ++ask) {
-      ASSERT_TRUE(eventually([&port] { return port.padsAsked(); })) << ask;
-      if (ask == 3u) tap.pads[3] = holding(&Joypad::r);
-      port.answerPads(PortsHeld{.one = disasm::PortState{}, .two = tap});
-    }
-    ASSERT_TRUE(eventually([&port] { return port.padsAsked(); }));
-    port.close();
     thread.join();
     bench.machine.setFrameObserver(nullptr);
     game.finish();
-    EXPECT_EQ(game.frames(), 4u);
-    EXPECT_EQ(bench.machine.multitap(JoypadPort::Two), Multitap{.pads = tap.pads});
+    EXPECT_EQ(game.frames(), 60u);
+    EXPECT_EQ(reads.count(), 61u);
+    EXPECT_EQ(bench.machine.multitap(JoypadPort::Two), Multitap{.pads = later.pads});
     EXPECT_FALSE(bench.machine.joypad(JoypadPort::One).has_value());
     const disasm::InputScript written = scriptOf(root_ / "multitap.snaginput");
     EXPECT_EQ(written.portAt(JoypadPort::Two, 0u).pads[1], std::optional<Joypad>(holding(&Joypad::l)));
     EXPECT_FALSE(written.portAt(JoypadPort::Two, 1u).pads[3].has_value());
     EXPECT_EQ(written.portAt(JoypadPort::Two, 2u).pads[3], std::optional<Joypad>(holding(&Joypad::r)))
-        << "the third ask is frame 2's";
-    EXPECT_EQ(written.portAt(JoypadPort::Two, 3u), tap) << "the last answer stands";
+        << "the fourth read is frame 2's";
+    EXPECT_EQ(written.portAt(JoypadPort::Two, 59u), later);
+  }
+  {
+    // A port given nothing to read answers empty ports. One given a reader calls
+    // it for a live sample point alone, on the calling thread, running or not,
+    // and waits for nothing.
+    PostedPort bare(quiet(notHeld()));
+    EXPECT_EQ(bare.pads(0u, true), PortsHeld{});
+    EXPECT_EQ(bare.pads(0u, false), PortsHeld{});
+    Reads reads;
+    PostedPort port(PostedSetup{.plan = notHeld(),
+                                .wake = {},
+                                .readPads =
+                                    [&reads] {
+                                      static_cast<void>(reads.made());
+                                      return padsIn(holding(&Joypad::y), std::nullopt);
+                                    },
+                                .showWaitNanos = kLongWait});
+    EXPECT_EQ(port.pads(7u, false), PortsHeld{});
+    EXPECT_EQ(reads.count(), 0u);
+    const steady_clock::time_point before = steady_clock::now();
+    EXPECT_EQ(port.pads(7u, true), padsIn(holding(&Joypad::y), std::nullopt));
+    EXPECT_LT(steady_clock::now() - before, milliseconds(100));
+    ASSERT_EQ(reads.count(), 1u);
+    EXPECT_EQ(reads.at(0u), here);
+    port.begin();
+    EXPECT_EQ(port.pads(8u, true), padsIn(holding(&Joypad::y), std::nullopt));
+    EXPECT_EQ(reads.count(), 2u);
   }
 }
 
@@ -955,7 +981,7 @@ TEST_F(PlayerEmulationThread, StopEndsTheThreadFromARunAStopAndAWait) {
   {
     // From a show's wait for its present.
     Bench bench(examples::movingImage());
-    PostedPort port(PostedSetup{.plan = heldToTheDisplay(), .wake = {}, .padWaitNanos = kLongWait, .showWaitNanos = kLongWait});
+    PostedPort port(PostedSetup{.plan = heldToTheDisplay(), .wake = {}, .readPads = {}, .showWaitNanos = kLongWait});
     GameSetup setup = paced();
     setup.plan = heldToTheDisplay();
     setup.script = &script;
@@ -969,20 +995,6 @@ TEST_F(PlayerEmulationThread, StopEndsTheThreadFromARunAStopAndAWait) {
     EXPECT_TRUE(joinsSoon(thread));
     EXPECT_TRUE(port.ended());
     EXPECT_EQ(port.showsUnpresented(), 0u) << "a wait the close ends has not run out";
-    bench.machine.setFrameObserver(nullptr);
-  }
-  {
-    // From a sample point's wait for the pads.
-    Bench bench(examples::movingImage());
-    PostedPort port(PostedSetup{.plan = notHeld(), .wake = {}, .padWaitNanos = kLongWait, .showWaitNanos = kLongWait});
-    GameLoop game(bench.machine, port, bench.clock(), unthrottled());
-    bench.machine.setFrameObserver(&game);
-    game.beginRun();
-    EmulationThread thread(game, port);
-    thread.start();
-    ASSERT_TRUE(eventually([&port] { return port.padsAsked(); }));
-    EXPECT_TRUE(joinsSoon(thread));
-    EXPECT_TRUE(port.ended());
     bench.machine.setFrameObserver(nullptr);
   }
   {
@@ -1015,7 +1027,15 @@ TEST_F(PlayerEmulationThread, TheWindowIsWokenOnceForManyFrames) {
   std::atomic<unsigned> wakes{0};
   std::atomic<bool> classSet{false};
   Bench bench(examples::movingImage());
-  PostedPort port(PostedSetup{.plan = notHeld(), .wake = [&wakes] { ++wakes; }, .padWaitNanos = 1u, .showWaitNanos = 1u});
+  std::atomic<unsigned> reads{0};
+  PostedPort port(PostedSetup{.plan = notHeld(),
+                              .wake = [&wakes] { ++wakes; },
+                              .readPads =
+                                  [&reads] {
+                                    ++reads;
+                                    return padsIn(holding(&Joypad::a), std::nullopt);
+                                  },
+                              .showWaitNanos = 1u});
   GameSetup setup = unthrottled();
   setup.script = &script;
   setup.seconds = 1u;
@@ -1066,16 +1086,15 @@ TEST_F(PlayerEmulationThread, TheWindowIsWokenOnceForManyFrames) {
   EXPECT_EQ(wakes.load(), expected);
   port.shape(512u, 224u);
   EXPECT_EQ(wakes.load(), ++expected);
-  // A sample point wakes it while the thread runs.
+  // A sample point wakes nothing and posts nothing: it reads the ports where it
+  // is, and a scripted run's reads nothing.
+  EXPECT_EQ(reads.load(), 0u) << "the scripted run read no port";
   port.beginPass();
-  static_cast<void>(port.pads(0u, true));
-  EXPECT_EQ(wakes.load(), expected) << "nothing is asked of a thread not running";
-  port.begin();
-  static_cast<void>(port.pads(0u, true));
-  EXPECT_EQ(wakes.load(), ++expected);
-  port.beginPass();
-  static_cast<void>(port.pads(0u, false));
-  EXPECT_EQ(wakes.load(), expected) << "a scripted sample point asks nothing";
+  EXPECT_EQ(port.pads(0u, true), padsIn(holding(&Joypad::a), std::nullopt));
+  EXPECT_EQ(reads.load(), 1u);
+  EXPECT_EQ(port.pads(0u, false), PortsHeld{});
+  EXPECT_EQ(reads.load(), 1u);
+  EXPECT_EQ(wakes.load(), expected);
   // What was posted is there to take.
   EXPECT_TRUE(port.takeAttention());
   EXPECT_FALSE(port.takeAttention());

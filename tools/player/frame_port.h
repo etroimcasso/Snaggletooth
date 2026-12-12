@@ -90,8 +90,8 @@ class FramePort {
   // A speed asked for (`takeSpeedAsked`), taken at this frame's end: the window
   // sets its present for it and answers what the run paces by from here.
   [[nodiscard]] virtual SpeedPlan takeSpeed(const Speed& speed) = 0;
-  // The sample point of frame `frame`, after the frame's wait: every event
-  // waiting is taken, and with `live` the answer is what each port holds now:
+  // The sample point of frame `frame`, after the frame's wait: with `live` the
+  // answer is what each port holds at this moment, read from the devices here:
   // nothing, a pad, or a multitap and its four sockets (`PortsHeld`). A run
   // driven by a script passes `live` false and reads no part of the answer.
   [[nodiscard]] virtual PortsHeld pads(std::uint32_t frame, bool live) = 0;

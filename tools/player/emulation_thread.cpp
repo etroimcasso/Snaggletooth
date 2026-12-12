@@ -54,20 +54,6 @@ void PostedPort::presented(std::uint64_t sequence) {
   changed_.notify_all();
 }
 
-bool PostedPort::padsAsked() const {
-  const std::lock_guard lock(mutex_);
-  return padAsks_ > padAnswered_;
-}
-
-void PostedPort::answerPads(const PortsHeld& held) {
-  {
-    const std::lock_guard lock(mutex_);
-    held_ = held;
-    padAnswered_ = padAsks_;
-  }
-  changed_.notify_all();
-}
-
 std::optional<PostedRate> PostedPort::takeRate() {
   const std::lock_guard lock(mutex_);
   return std::exchange(rate_, std::nullopt);
@@ -216,15 +202,10 @@ SpeedPlan PostedPort::takeSpeed(const Speed&) {
 }
 
 PortsHeld PostedPort::pads(std::uint32_t, bool live) {
-  if (!live) return PortsHeld{};
-  std::unique_lock lock(mutex_);
-  if (!running_ || closed_) return held_;
-  const std::uint64_t ask = ++padAsks_;
-  wake(lock);
-  lock.lock();
-  changed_.wait_for(lock, std::chrono::nanoseconds(setup_.padWaitNanos),
-                    [this, ask] { return closed_ || padAnswered_ >= ask; });
-  return held_;
+  // The devices are read here, on the thread at the sample point, and nothing
+  // is posted or waited for.
+  if (!live || !setup_.readPads) return PortsHeld{};
+  return setup_.readPads();
 }
 
 void PostedPort::rate(const std::string& text, std::uint64_t nanos) {
