@@ -316,7 +316,8 @@ class GameSession {
   // What is in a controller port from the next sample point on, as `--port1` and
   // `--port2` set it at the start: every pad is seated again in the order it
   // arrived (`PortAssignment::setKinds`). Made on the window's thread, where the
-  // devices are read; a run read from a script leaves its ports to the script.
+  // controllers are opened and closed; a run read from a script leaves its ports
+  // to the script.
   //
   //   session.setPortKind(JoypadPort::Two, player::PortSetting::Multitap);
   void setPortKind(JoypadPort port, PortSetting kind);
@@ -325,8 +326,8 @@ class GameSession {
   // open resolved again with its family and letters, and every pad seated again
   // in the order it arrived, each by its new `port`. False, with `error` naming
   // the key, and nothing changed, where the keyboard's keys or the hotkeys do not
-  // resolve. Made on the window's thread, where the devices are read. A host
-  // hands the mapping filled as a run fills it (`fillFrom`):
+  // resolve. Made on the window's thread, where the controllers are opened and
+  // closed. A host hands the mapping filled as a run fills it (`fillFrom`):
   //
   //   player::PadConfig config = edited;
   //   player::fillFrom(config, builtIn);
