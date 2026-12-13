@@ -1,7 +1,10 @@
 // The player's input: the pad vocabulary, the mapping a configuration resolves to,
-// which port a controller takes, and the run recorded as a script. None of it opens
-// a device — a pad's state is a value handed in, and the letters a pad prints are
-// reported by whoever owns it — so every case here runs on every platform.
+// which port a controller takes, and the run recorded as a script; the rates a run
+// is held to, the ratio the sound follows its queue at, and how the game's thread
+// is scheduled. None of it opens a device — a pad's state is a value handed in, and
+// the letters a pad prints are reported by whoever owns it — so every case here runs
+// on every platform; the time-constraint policy is macOS's, and its case skips
+// elsewhere.
 
 #include <algorithm>
 #include <array>
@@ -13,6 +16,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -21,6 +25,8 @@
 #include "player/display.h"
 #include "player/pad_config.h"
 #include "player/pads.h"
+#include "player/sound_follow.h"
+#include "player/thread_schedule.h"
 #include "rom/input_script.h"
 
 namespace snaggletooth::player {
@@ -1213,6 +1219,101 @@ TEST(PlayerDisplay, TheWindowIsTheFramesOwnPixelsTimesTheScale) {
       EXPECT_EQ(window.height % h, 0u) << "a whole factor down, scale " << scale;
     }
   }
+}
+
+TEST(PlayerSound, TheRatioFollowsTheQueueTowardItsTarget) {
+  constexpr int kTarget = 1000;
+  SoundFollow follow(kTarget);
+  EXPECT_FLOAT_EQ(follow.current(), 1.0f) << "before any chunk";
+  EXPECT_FLOAT_EQ(follow.ratio(kTarget), 1.0f) << "at the target the device plays at the rate it is told";
+
+  // A queue standing above the target plays faster, climbing toward half a percent
+  // and never past it.
+  float before = follow.current();
+  for (int chunk = 0; chunk < 1000; ++chunk) {
+    const float now = follow.ratio(2 * kTarget);
+    EXPECT_GE(now, before) << chunk;
+    EXPECT_LE(now, 1.005f) << chunk;
+    before = now;
+  }
+  EXPECT_GT(before, 1.0049f);
+
+  // Back at the target, the ratio returns to 1 within five times the chunks it averages over.
+  for (int chunk = 0; chunk < 5 * SoundFollow::kAveragedOver; ++chunk) static_cast<void>(follow.ratio(kTarget));
+  EXPECT_NEAR(follow.current(), 1.0f, 0.00005f);
+
+  // A queue standing below plays slower, toward half a percent and never under it.
+  before = follow.current();
+  for (int chunk = 0; chunk < 1000; ++chunk) {
+    const float now = follow.ratio(0);
+    EXPECT_LE(now, before) << chunk;
+    EXPECT_GE(now, 0.995f) << chunk;
+    before = now;
+  }
+  EXPECT_LT(before, 0.9951f);
+
+  // A reset puts the ratio at 1 at once.
+  follow.reset();
+  EXPECT_FLOAT_EQ(follow.current(), 1.0f);
+  EXPECT_FLOAT_EQ(follow.ratio(kTarget), 1.0f);
+
+  // A new target keeps the average: what stood at the old target now stands below
+  // the new one, and after a reset the new target is where the ratio is 1.
+  follow.setTarget(2 * kTarget);
+  EXPECT_EQ(follow.target(), 2 * kTarget);
+  EXPECT_LT(follow.ratio(kTarget), 1.0f);
+  follow.reset();
+  EXPECT_FLOAT_EQ(follow.ratio(2 * kTarget), 1.0f);
+
+  // With no target the ratio is 1, whatever is queued.
+  SoundFollow none(0);
+  EXPECT_FLOAT_EQ(none.ratio(5000), 1.0f);
+}
+
+TEST(PlayerSound, TheTargetFollowsTheRateAndTheSpeed) {
+  // Two and a half frames of what plays, in a stream's bytes, four bytes a sample:
+  // 31,947 Hz over a 16,666,666 ns frame is 5,324 bytes, about 42 ms.
+  EXPECT_EQ(followTargetBytes(31947, 16'666'666u, 1.0f), 5324);
+  EXPECT_EQ(followTargetBytes(32000, 20'000'000u, 1.0f), 6400);
+  // A stream played at half speed drains at half the rate: half the bytes.
+  EXPECT_EQ(followTargetBytes(31947, 16'666'666u, 0.5f), 2662);
+  EXPECT_EQ(followTargetBytes(32000, 20'000'000u, 2.0f), 12800);
+}
+
+TEST(PlayerThread, TheGamesThreadTakesTheTimeConstraintPolicy) {
+#if defined(__APPLE__)
+  bool took = false;
+  std::optional<GameSchedule> fresh;
+  std::optional<GameSchedule> set;
+  std::thread ntsc([&] {
+    fresh = gameSchedule();
+    took = scheduleAsGame(16'666'666u);
+    set = gameSchedule();
+  });
+  ntsc.join();
+  EXPECT_FALSE(fresh.has_value()) << "a thread as created runs under no such policy";
+  EXPECT_TRUE(took);
+  ASSERT_TRUE(set.has_value());
+  const auto within = [](std::uint64_t got, std::uint64_t want) { return got + 1'000u >= want && got <= want + 1'000u; };
+  EXPECT_TRUE(within(set->periodNanos, 16'666'666u)) << set->periodNanos;
+  EXPECT_TRUE(within(set->constraintNanos, 16'666'666u * 3u / 4u)) << set->constraintNanos;
+  // Three tenths is asked for; macOS holds a computation at no less than half the
+  // constraint, three eighths of the frame.
+  EXPECT_TRUE(within(set->computationNanos, 16'666'666u * 3u / 8u)) << set->computationNanos;
+
+  std::optional<GameSchedule> pal;
+  std::thread other([&pal] {
+    static_cast<void>(scheduleAsGame(20'000'000u));
+    pal = gameSchedule();
+  });
+  other.join();
+  ASSERT_TRUE(pal.has_value());
+  EXPECT_TRUE(within(pal->periodNanos, 20'000'000u)) << pal->periodNanos;
+#else
+  EXPECT_FALSE(scheduleAsGame(16'666'666u));
+  EXPECT_FALSE(gameSchedule().has_value());
+  GTEST_SKIP() << "the time-constraint policy is macOS's";
+#endif
 }
 
 }  // namespace snaggletooth::player

@@ -51,6 +51,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -521,6 +522,22 @@ struct SnesConfig {
   // a host; apuThread joins it only where it alone does not hold the console's frame
   // rate.
   bool ppuThread = false;
+
+  // Called on each of the machine's own threads as it starts, before the thread
+  // runs anything: the audio thread under apuThread and the picture thread under
+  // ppuThread. It is for a host that sets how the two are scheduled, as it does for
+  // the thread it calls the machine from; a thread started at a default class can
+  // be left waiting for a core while the calling thread waits for it. The machine
+  // starts its threads at its first call and again at the first call after a move,
+  // so the call is made once for each start, on the thread starting. Empty, the
+  // default, the threads run as they are created; with neither thread on it is never
+  // called. It must not call into the machine.
+  //
+  //   SnesConfig config;
+  //   config.apuThread = true;
+  //   config.ppuThread = true;
+  //   config.threadStart = [] { scheduleThisThread(); };
+  std::function<void()> threadStart = {};
 
   // Whether every picture line is drawn and checked against the frame before. Off,
   // the default, a picture line is taken from the frame before when everything it
@@ -2120,6 +2137,7 @@ class Snes {
     std::array<SpriteLine, kLineRing> lines{};
   };
   std::unique_ptr<PictureLink> picture_;
+  std::function<void()> threadStart_;  // called on each of the two threads as it starts (SnesConfig::threadStart)
 
   // What a picture line read, and what it produced, kept so the next frame's same
   // line is taken from it when it reads the same: the registers the picture reads

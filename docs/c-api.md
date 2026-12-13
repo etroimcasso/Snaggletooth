@@ -129,6 +129,7 @@ The image and the boot ROM are copied in, so neither need outlive `snag_snes_cre
 | `apu_thread` | 0 | 1 runs the audio unit's cycles on a thread the machine owns, during each call ([snes-machine.md §The audio thread](snes-machine.md#the-audio-thread)) |
 | `ppu_thread` | 0 | 1 draws the picture on a thread the machine owns, during each call; the first thread to turn on for a host whose cores are each too slow |
 | `ppu_verify` | 0 | 1 draws every picture line and checks it against the frame before: for proving the machine, never for running it |
+| `thread_start`, `thread_start_context` | `NULL`, `NULL` | Called with the context on each of the machine's own threads as it starts, before the thread runs anything, for a host that schedules them as it schedules its calling thread ([snes-machine.md §Scheduling the machine's threads](snes-machine.md#scheduling-the-machines-threads)). Once for each start: at the first call, and at the first call after a move; never with neither thread on. It must not call into the machine. `NULL` runs the threads as they are created. |
 
 A flag field is 0 or 1, and any other value is `SNAG_BAD_ARGUMENT`. The bytes, the pictures and the audio are the same with each thread on or off.
 
@@ -854,7 +855,7 @@ The program sees one picture a frame and about 532 stereo frames of audio a fram
 - **No picture is drawn with no frame callback set**, and the state is the same either way, so a callback set part-way through a run sees the next frame the machine finishes.
 - **The three video memories are read in place.** The pointers `snag_snes_vram`, `snag_snes_cgram` and `snag_snes_oam` answer are the machine's own storage, valid for the handle's life, and their bytes move as the machine runs and are replaced by a restore: copy what you keep.
 - **A poke to the image is not in the state's bytes**, which never carry the image, and a poke to the save is not reported to the save callback.
-- **A handle is driven from one thread at a time.** The machine's own threads, where `apu_thread` or `ppu_thread` turns them on, are inside the calls; every callback arrives on the thread that made the call, except the audio unit's two on a machine built with `apu_thread` 1.
+- **A handle is driven from one thread at a time.** The machine's own threads, where `apu_thread` or `ppu_thread` turns them on, are inside the calls; every callback arrives on the thread that made the call, except the audio unit's two on a machine built with `apu_thread` 1, and `thread_start`, which arrives on each of the machine's threads as it starts.
 - **An audio callback on the audio thread calls only the two audio peeks on the handle**, `snag_snes_peek_apu` and `snag_snes_peek_apu_register`, and must itself be safe to run on that thread.
 - **A stand-in or a `returns` past the last is refused, not reported**: `snag_snes_watch_instruction` answers `SNAG_BAD_ARGUMENT`, and the two calls into the guest answer 0 with nothing done.
 - **`*instead` holds the access's own byte on entry**, so a callback that answers `SNAG_ACCESS_INSTEAD` without writing it puts the same byte back.

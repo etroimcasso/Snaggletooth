@@ -269,7 +269,7 @@ TEST_F(PlayerEmulationThread, TheThreadedRunRecordsWhatTheInlineRunRecords) {
         inOrder = inOrder && picture.sequence > lastSequence;
         lastSequence = picture.sequence;
         ++taken;
-        port.presented(picture.sequence);
+        port.presented(picture.sequence, 0u);
       };
       ASSERT_TRUE(eventually([&] {
         port.beginPass();
@@ -406,7 +406,7 @@ TEST_F(PlayerEmulationThread, AShowWaitsNoLongerThanItsFrameIsDue) {
   EXPECT_EQ(port.showsUnpresented(), 1u);
 
   // Under --gpu-ppu the device's show is cut short the same way.
-  port.presented(3u);
+  port.presented(3u, 0u);
   before = steady_clock::now();
   port.presentWithin(20'000'000u);
   port.showDevice(256u, 224u);
@@ -461,10 +461,10 @@ TEST_F(PlayerEmulationThread, AShowWaitsForItsPresentAndStopsWaitingOnceNoneCome
     ASSERT_TRUE(shown(2u));
     std::this_thread::sleep_for(milliseconds(30));
     EXPECT_EQ(returned.load(), 0u);
-    port.presented(1u);  // an earlier show's present is not this one's
+    port.presented(1u, 0u);  // an earlier show's present is not this one's
     std::this_thread::sleep_for(milliseconds(30));
     EXPECT_EQ(returned.load(), 0u);
-    port.presented(2u);
+    port.presented(2u, 0u);
     EXPECT_TRUE(returns(1u));
     EXPECT_EQ(port.showsUnpresented(), 0u);
 
@@ -481,12 +481,12 @@ TEST_F(PlayerEmulationThread, AShowWaitsForItsPresentAndStopsWaitingOnceNoneCome
     EXPECT_EQ(port.showsUnpresented(), 1u);
 
     // A present reported, the shows wait again.
-    port.presented(4u);
+    port.presented(4u, 0u);
     let.store(4u);
     ASSERT_TRUE(shown(5u));
     std::this_thread::sleep_for(milliseconds(30));
     EXPECT_EQ(returned.load(), 3u);
-    port.presented(5u);
+    port.presented(5u, 0u);
     EXPECT_TRUE(returns(4u));
     EXPECT_EQ(port.showsUnpresented(), 1u);
 
@@ -505,7 +505,7 @@ TEST_F(PlayerEmulationThread, AShowWaitsForItsPresentAndStopsWaitingOnceNoneCome
     std::this_thread::sleep_for(milliseconds(30));
     EXPECT_EQ(returned.load(), 5u);
     EXPECT_EQ(speedsTaken.load(), 2u);
-    port.presented(8u);
+    port.presented(8u, 0u);
     EXPECT_TRUE(returns(6u));
     EXPECT_EQ(port.showsUnpresented(), 1u);
     game.thread.join();
@@ -519,7 +519,7 @@ TEST_F(PlayerEmulationThread, AShowWaitsForItsPresentAndStopsWaitingOnceNoneCome
     EXPECT_GE(steady_clock::now() - before, milliseconds(30));
     EXPECT_EQ(port.showsUnpresented(), 1u);
     // A device's show waits as a picture's does.
-    port.presented(1u);
+    port.presented(1u, 0u);
     const steady_clock::time_point again = steady_clock::now();
     port.showDevice(256u, 224u);
     EXPECT_GE(steady_clock::now() - again, milliseconds(30));
@@ -533,6 +533,48 @@ TEST_F(PlayerEmulationThread, AShowWaitsForItsPresentAndStopsWaitingOnceNoneCome
     port.showDevice(256u, 224u);
     EXPECT_EQ(port.showsUnpresented(), 0u);
   }
+}
+
+TEST_F(PlayerEmulationThread, APresentIsTakenWithItsNumberAndTime) {
+  const Flat flat(256u, 224u, 0x44u);
+  PostedPort port(quiet(heldToTheDisplay()));
+  // Before any present, nothing.
+  EXPECT_FALSE(port.takePresent().has_value());
+
+  // A present is taken once, with its number and the time it was reported.
+  port.presented(3u, 500u);
+  const std::optional<Present> first = port.takePresent();
+  ASSERT_TRUE(first.has_value());
+  EXPECT_EQ(first->sequence, 3u);
+  EXPECT_EQ(first->nanos, 500u);
+  EXPECT_FALSE(port.takePresent().has_value()) << "a present is taken once";
+
+  // Two reported before a take: the newer is the one taken, whichever came last.
+  port.presented(5u, 900u);
+  port.presented(4u, 950u);
+  const std::optional<Present> newest = port.takePresent();
+  ASSERT_TRUE(newest.has_value());
+  EXPECT_EQ(newest->sequence, 5u);
+  EXPECT_EQ(newest->nanos, 900u);
+
+  // The report that ends a show's wait is the one the game takes after it.
+  port.begin();
+  std::atomic<bool> returned{false};
+  Joined game{.release = [&port] { port.close(); },
+              .thread = std::thread([&] {
+                port.show(flat.shown());
+                returned.store(true);
+              })};
+  PostedPicture mine;
+  ASSERT_TRUE(eventually([&] { return port.takePicture(mine); }));
+  port.presented(mine.sequence, 1'200u);
+  EXPECT_TRUE(eventually([&returned] { return returned.load(); }));
+  game.thread.join();
+  const std::optional<Present> ended = port.takePresent();
+  ASSERT_TRUE(ended.has_value());
+  EXPECT_EQ(ended->sequence, mine.sequence);
+  EXPECT_EQ(ended->nanos, 1'200u);
+  port.close();
 }
 
 TEST_F(PlayerEmulationThread, ThePadsAreReadAtEachSamplePointOnTheGamesThread) {

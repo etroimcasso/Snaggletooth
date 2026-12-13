@@ -45,10 +45,11 @@ std::optional<PostedShape> PostedPort::takeShape() {
   return shape_;
 }
 
-void PostedPort::presented(std::uint64_t sequence) {
+void PostedPort::presented(std::uint64_t sequence, std::uint64_t nanos) {
   {
     const std::lock_guard lock(mutex_);
     if (sequence > presented_) presented_ = sequence;
+    if (!present_ || sequence >= present_->sequence) present_ = Present{.sequence = sequence, .nanos = nanos};
     presentsCome_ = true;
   }
   changed_.notify_all();
@@ -176,6 +177,11 @@ void PostedPort::showDevice(unsigned width, unsigned rows) {
 }
 
 void PostedPort::presentWithin(std::uint64_t nanos) { within_ = nanos; }
+
+std::optional<Present> PostedPort::takePresent() {
+  const std::lock_guard lock(mutex_);
+  return std::exchange(present_, std::nullopt);
+}
 
 void PostedPort::awaitPresent(std::uint64_t sequence) {
   // The frame's deadline bounds the wait, so a display that presents late, or seldom,

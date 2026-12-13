@@ -33,6 +33,7 @@
 // and begun on the window's thread, stepped on its own, and finished on the
 // window's once that thread has ended.
 
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -173,6 +174,16 @@ class GameLoop final : public FrameObserver, public PpuTimelineObserver {
   static constexpr std::uint64_t kForgivenDebt = 2u;
   // The wait between two passes of a stop.
   static constexpr std::uint64_t kStopPassNanos = 20'000'000u;
+  // The shows whose clock is kept, so a present reported this many shows late is
+  // still read against its own show.
+  static constexpr std::uint64_t kShownKept = 16u;
+  // A run held to its display moves its schedule a sixteenth of how far a present
+  // stood from half a frame after its show, and never more than a four-hundredth of
+  // a frame in one frame: the run keeps within a quarter of a percent of its own
+  // clock, inside what the sound's ratio follows (`SoundFollow`), so a window that
+  // presents late never slows the machine past what its sound can take.
+  static constexpr std::int64_t kNudgeGain = 16;
+  static constexpr std::uint64_t kNudgeBound = 400u;
 
   // The frame-end work every frame does, whichever side drew it: the line
   // counts, the recording, a speed taken, the wait for the frame's share of the
@@ -187,6 +198,11 @@ class GameLoop final : public FrameObserver, public PpuTimelineObserver {
   // machine's frame of the same cycle, then the texture drawn again under the
   // run's field placement.
   void verify(const PpuTimeline& timeline);
+  // A run held to its display follows it: the newest present the port reports
+  // moves the frames' deadlines a bounded step toward showing each frame half a
+  // frame ahead of the refresh that presents it. A run not held to its display, an
+  // unthrottled one and one at another speed take no present.
+  void follow();
   // The window's plan taken as what the run paces by.
   void pace(const SpeedPlan& plan);
   // A stop of `nanos` is over: every time the run counts from is moved past it
@@ -232,6 +248,8 @@ class GameLoop final : public FrameObserver, public PpuTimelineObserver {
   bool scaled_ = false;              // the run plays at a speed other than the console's
   std::uint64_t showEvery_ = 0;      // a thinned run's least interval between presents, ns
   std::uint64_t lastShown_ = 0;      // when the picture was last shown
+  std::uint64_t shows_ = 0;          // the shows made, numbered as the port numbers them
+  std::array<std::uint64_t, kShownKept> shownAt_{};  // when each of the last shows was made, by number
   std::optional<Speed> pendingSpeed_;               // a speed asked for, taken at the next frame's end
   std::function<void(const Speed&)> speedApplied_;  // told each speed as it is taken
   std::uint64_t anchor_ = 0;         // the moment the deadlines count from

@@ -99,6 +99,10 @@ snag_status snag_snes_options_default(snag_snes_options* options) {
   options->apu_thread = flagOf(defaults.apuThread);
   options->ppu_thread = flagOf(defaults.ppuThread);
   options->ppu_verify = flagOf(defaults.ppuVerify);
+  if (options->size >= kThreadStartOptionsBytes) {
+    options->thread_start = nullptr;
+    options->thread_start_context = nullptr;
+  }
   return SNAG_OK;
 }
 
@@ -137,6 +141,9 @@ snag_status snag_snes_create(const snag_snes_options* options, snag_snes** out) 
   config.apuThread = options->apu_thread == 1u;
   config.ppuThread = options->ppu_thread == 1u;
   config.ppuVerify = options->ppu_verify == 1u;
+  if (options->size >= kThreadStartOptionsBytes && options->thread_start != nullptr) {
+    config.threadStart = [start = options->thread_start, context = options->thread_start_context] { start(context); };
+  }
 
   try {
     snag_snes* snes = new (std::nothrow) snag_snes(std::move(config));

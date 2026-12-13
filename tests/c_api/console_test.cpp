@@ -11,9 +11,11 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -51,6 +53,9 @@ TEST(SnagConsole, TheDefaultsAreTheConfigurations) {
   EXPECT_EQ(options.apu_thread, 0u);
   EXPECT_EQ(options.ppu_thread, 0u);
   EXPECT_EQ(options.ppu_verify, 0u);
+  EXPECT_EQ(options.thread_start, nullptr);
+  EXPECT_EQ(options.thread_start_context, nullptr);
+  EXPECT_FALSE(static_cast<bool>(defaults.threadStart));
 
   // A size shorter than the first version's is refused, and nothing past `size` is written.
   snag_snes_options short_;
@@ -74,6 +79,17 @@ TEST(SnagConsole, TheDefaultsAreTheConfigurations) {
   exact.size = kFirstOptionsBytes;
   EXPECT_EQ(snag_snes_options_default(&exact), SNAG_OK);
   EXPECT_EQ(exact.ppu_verify, 0u);
+  // The fields after the first version's are a caller's of that size to keep: neither is
+  // written, and a machine built from it makes no call through them.
+  const auto* past = reinterpret_cast<const std::uint8_t*>(&exact) + kFirstOptionsBytes;
+  for (std::size_t i = 0; i < sizeof exact - kFirstOptionsBytes; ++i) EXPECT_EQ(past[i], 0xA5u) << i;
+  exact.rom = rom.data();
+  exact.rom_size = rom.size();
+  exact.apu_thread = 1u;
+  snag_snes* firstVersion = nullptr;
+  ASSERT_EQ(snag_snes_create(&exact, &firstVersion), SNAG_OK);
+  EXPECT_GT(snag_snes_run(firstVersion, 1000u), 0u);
+  snag_snes_destroy(firstVersion);
 
   // A size past the library's is read as the library's: the fields are filled and the bytes past
   // them are left alone.
@@ -96,6 +112,52 @@ TEST(SnagConsole, TheDefaultsAreTheConfigurations) {
   EXPECT_EQ(snag_snes_create(&longer.options, &built), SNAG_OK);
   EXPECT_NE(built, nullptr);
   snag_snes_destroy(built);
+}
+
+TEST(SnagConsole, EachOfTheMachinesThreadsIsHandedToTheHostAsItStarts) {
+  const std::vector<std::uint8_t> rom = litCartridge();
+  struct Starts {
+    std::mutex mutex;
+    std::vector<std::thread::id> on;
+  };
+  const auto record = [](void* context) {
+    Starts& starts = *static_cast<Starts*>(context);
+    const std::lock_guard lock(starts.mutex);
+    starts.on.push_back(std::this_thread::get_id());
+  };
+  const auto built = [&](std::uint8_t audio, std::uint8_t picture, Starts& starts) {
+    snag_snes_options options = litOptions(rom);
+    options.apu_thread = audio;
+    options.ppu_thread = picture;
+    options.thread_start = record;
+    options.thread_start_context = &starts;
+    snag_snes* snes = nullptr;
+    EXPECT_EQ(snag_snes_create(&options, &snes), SNAG_OK);
+    return snes;
+  };
+
+  // Both threads: one call on each, with the context, on two threads apart from the caller,
+  // at the first call into the machine and not again at the next.
+  Starts both;
+  snag_snes* two = built(1u, 1u, both);
+  EXPECT_TRUE(both.on.empty());
+  EXPECT_GT(snag_snes_run(two, 89341u), 0u);
+  EXPECT_GT(snag_snes_run(two, 89341u), 0u);
+  {
+    const std::lock_guard lock(both.mutex);
+    ASSERT_EQ(both.on.size(), 2u);
+    EXPECT_NE(both.on[0], both.on[1]);
+    EXPECT_NE(both.on[0], std::this_thread::get_id());
+    EXPECT_NE(both.on[1], std::this_thread::get_id());
+  }
+  snag_snes_destroy(two);
+
+  // With neither thread on, it is never called.
+  Starts none;
+  snag_snes* inline_ = built(0u, 0u, none);
+  EXPECT_GT(snag_snes_run(inline_, 89341u), 0u);
+  EXPECT_TRUE(none.on.empty());
+  snag_snes_destroy(inline_);
 }
 
 // ---- one machine, two surfaces --------------------------------------------------------------

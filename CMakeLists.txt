@@ -742,13 +742,14 @@ if((SNAGGLETOOTH_BUILD_PLAYER AND SNAGGLETOOTH_BUILD_TOOLS) OR SNAGGLETOOTH_BUIL
   # requests to close it counts: none of the three calls into SDL, and the suite compiles
   # them too. The panel over a stopped game is two files: its model and drawing over Dear
   # ImGui's core, which the panel's suite compiles, and the context over SDL's backends.
-  # The run itself is four more, which Snaggles compiles as well: its options, the game's
-  # session over the window, the game's side of the session, and the thread that side runs
-  # on with the port that posts between the two; the last two call into neither SDL nor
-  # Dear ImGui, and the suite compiles them too.
+  # The run itself is five more, which Snaggles compiles as well: its options, the game's
+  # session over the window, the game's side of the session, the thread that side runs
+  # on with the port that posts between the two, and how that thread is scheduled; the
+  # last three call into neither SDL nor Dear ImGui, and the suite compiles them too.
   set(SNAGGLETOOTH_PLAYER_RUN_SOURCES tools/player/run.cpp tools/player/run_options.cpp tools/player/game_loop.cpp
-    tools/player/emulation_thread.cpp tools/player/user_files.cpp tools/player/sdl_gpu_device.cpp tools/player/pause.cpp
-    tools/player/close_requests.cpp tools/player/live_disasm.cpp tools/player/panel.cpp tools/player/panel_sdl.cpp)
+    tools/player/emulation_thread.cpp tools/player/thread_schedule.cpp tools/player/user_files.cpp
+    tools/player/sdl_gpu_device.cpp tools/player/pause.cpp tools/player/close_requests.cpp tools/player/live_disasm.cpp
+    tools/player/panel.cpp tools/player/panel_sdl.cpp)
   if(SNAGGLETOOTH_BUILD_PLAYER AND SNAGGLETOOTH_BUILD_TOOLS)
     add_executable(snes_player tools/player/snes_player_main.cpp ${SNAGGLETOOTH_PLAYER_RUN_SOURCES})
     # The pad library reaches the cartridge tools publicly, which reach the .spc tooling
@@ -1063,6 +1064,7 @@ if(SNAGGLETOOTH_BUILD_TESTS)
     tools/player/run_options.cpp
     tools/player/game_loop.cpp
     tools/player/emulation_thread.cpp
+    tools/player/thread_schedule.cpp
     tools/snaggles/settings.cpp
     tools/snaggles/menu.cpp
     tools/snaggles/sha1.cpp

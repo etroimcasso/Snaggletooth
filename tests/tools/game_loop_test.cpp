@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -63,6 +64,7 @@ struct Port final : FramePort {
   bool handPause = false;
   std::optional<Speed> speedAsked;       // the answer to the next takeSpeedAsked
   std::optional<PanelActions> panel;     // the answer to the next takePanel
+  std::deque<Present> presents;          // the answers to takePresent, front first
   std::function<void()> onShow;
   std::function<void()> onSample;        // every pads call
   std::function<void(unsigned pass)> onStopped;
@@ -100,6 +102,12 @@ struct Port final : FramePort {
     if (onShow) onShow();
   }
   void presentWithin(std::uint64_t nanos) override { within.push_back(nanos); }
+  [[nodiscard]] std::optional<Present> takePresent() override {
+    if (presents.empty()) return std::nullopt;
+    const Present front = presents.front();
+    presents.pop_front();
+    return front;
+  }
   void shape(unsigned width, unsigned rows) override {
     trace.push_back("shape " + std::to_string(width) + "x" + std::to_string(rows));
   }
@@ -195,6 +203,15 @@ struct Bench {
 [[nodiscard]] GameSetup paced() {
   GameSetup setup;
   setup.plan.pacing = Pacing{.rate = consoleRate(), .locked = false};
+  return setup;
+}
+
+// A run held to a 60 Hz display, every frame shown.
+[[nodiscard]] GameSetup heldToADisplay() {
+  constexpr FrameRate kPanel{.numerator = 60u, .denominator = 1u};
+  GameSetup setup;
+  setup.plan.pacing = Pacing{.rate = kPanel, .locked = true};
+  setup.plan.paced = kPanel;
   return setup;
 }
 
@@ -475,6 +492,97 @@ TEST_F(PlayerGameLoop, EachShowIsToldTheTimeUntilItsFrameIsDue) {
   runTo(loose, 3u);
   EXPECT_EQ(flat.port.within, (std::vector<std::uint64_t>{0u, 0u, 0u}));
   flat.machine.setFrameObserver(nullptr);
+}
+
+TEST_F(PlayerGameLoop, ARunHeldToTheDisplayFollowsItsPresents) {
+  Bench bench(examples::movingImage());
+  const FramePace pace(FrameRate{.numerator = 60u, .denominator = 1u});
+  const std::uint64_t interval = pace.wholeNanos();
+  const std::int64_t half = static_cast<std::int64_t>(interval / 2u);
+  const std::int64_t bound = static_cast<std::int64_t>(interval / 400u);
+  // What the window reports for each show, by the show's number: the number it
+  // reports and how long after the show it reports it.
+  struct Report {
+    std::uint64_t show;
+    std::uint64_t sequence;
+    std::int64_t after;
+  };
+  std::vector<Report> reports{
+      {.show = 1u, .sequence = 1u, .after = half},                 // half a frame: nothing moves
+      {.show = 2u, .sequence = 2u, .after = half + 400'000},       // 400 µs late: a sixteenth of it
+      {.show = 3u, .sequence = 3u, .after = half + 12'000'000},    // 12 ms late: the bound, not more
+      {.show = 4u, .sequence = 4u, .after = 100'000},              // 100 µs after: the bound earlier
+      {.show = 5u, .sequence = 5u, .after = half - 160'000},       // 160 µs early: a sixteenth of it
+      {.show = 6u, .sequence = 7u, .after = half + 4'000'000},     // a show not yet made
+      {.show = 7u, .sequence = 7u, .after = -1},                   // dated before its show
+      {.show = 26u, .sequence = 6u, .after = half + 4'000'000}};   // twenty shows back
+  // A window presenting late for ten shows running.
+  for (std::uint64_t show = 30u; show < 40u; ++show) {
+    reports.push_back(Report{.show = show, .sequence = show, .after = half + 12'000'000});
+  }
+  bench.port.onShow = [&] {
+    const std::uint64_t show = bench.port.shownAfter.size();
+    for (const Report& report : reports) {
+      if (report.show != show) continue;
+      bench.port.presents.push_back(Present{
+          .sequence = report.sequence,
+          .nanos = static_cast<std::uint64_t>(static_cast<std::int64_t>(bench.now) + report.after)});
+    }
+  };
+  GameLoop game(bench.machine, bench.port, bench.clock(), heldToADisplay());
+  bench.machine.setFrameObserver(&game);
+  game.beginRun();
+  runTo(game, 41u);
+  ASSERT_EQ(bench.port.sampledAt.size(), 42u);
+  EXPECT_TRUE(bench.port.presents.empty()) << "a held run takes a present every frame";
+  // A frame's sample point is where its deadline put it; a present moves the
+  // deadlines of the frames after the one it was taken in.
+  const auto moved = [&](std::uint64_t frame) {
+    return static_cast<std::int64_t>(bench.port.sampledAt[frame]) - static_cast<std::int64_t>(kStart + pace.owedAt(frame));
+  };
+  EXPECT_EQ(moved(1u), 0);
+  EXPECT_EQ(moved(2u), 0) << "a present half a frame after its show leaves the schedule";
+  EXPECT_EQ(moved(3u), 25'000) << "400 µs late moves the next deadline later by a sixteenth of it";
+  EXPECT_EQ(moved(4u), 25'000 + bound) << "12 ms late moves it by the bound alone, a four-hundredth of a frame";
+  EXPECT_EQ(moved(5u), 25'000) << "a present early in the frame moves it earlier, by the bound alone";
+  EXPECT_EQ(moved(6u), 15'000) << "160 µs early moves it earlier by a sixteenth of it";
+  for (std::uint64_t frame = 7u; frame <= 30u; ++frame) {
+    EXPECT_EQ(moved(frame), 15'000)
+        << "frame " << frame << ": no present, a present ahead of the shows, one dated before its show and one "
+        << "twenty shows back move nothing";
+  }
+  // Ten late presents running move the run ten bounds: a quarter of a percent of
+  // its time, whatever the window does.
+  for (std::uint64_t frame = 31u; frame <= 40u; ++frame) {
+    EXPECT_EQ(moved(frame), 15'000 + static_cast<std::int64_t>(frame - 30u) * bound) << frame;
+  }
+  EXPECT_EQ(moved(41u), moved(40u));
+  bench.machine.setFrameObserver(nullptr);
+
+  // A run not held to its display, one at another speed and an unthrottled one take
+  // no present, and a not-held run keeps its plain deadlines.
+  const auto untaken = [](const GameSetup& setup, std::vector<std::uint64_t>* sampledAt) {
+    Bench other(examples::movingImage());
+    other.port.onShow = [&other] {
+      other.port.presents.push_back(Present{.sequence = other.port.shownAfter.size(), .nanos = other.now + 12'000'000u});
+    };
+    GameLoop loop(other.machine, other.port, other.clock(), setup);
+    other.machine.setFrameObserver(&loop);
+    loop.beginRun();
+    runTo(loop, 4u);
+    other.machine.setFrameObserver(nullptr);
+    if (sampledAt != nullptr) *sampledAt = other.port.sampledAt;
+    return other.port.presents.size();
+  };
+  std::vector<std::uint64_t> plain;
+  EXPECT_EQ(untaken(paced(), &plain), 4u);
+  const FrameDeadline deadline(Region::Ntsc);
+  ASSERT_EQ(plain.size(), 5u);
+  for (std::uint64_t frame = 1u; frame <= 4u; ++frame) EXPECT_EQ(plain[frame], kStart + deadline.owedAt(frame)) << frame;
+  GameSetup scaled = heldToADisplay();
+  scaled.plan.scaled = true;
+  EXPECT_EQ(untaken(scaled, nullptr), 4u);
+  EXPECT_EQ(untaken(unthrottled(0u), nullptr), 4u);
 }
 
 TEST_F(PlayerGameLoop, AThinnedRunShowsNoFasterThanItsInterval) {

@@ -235,6 +235,7 @@ Snes::Snes(SnesConfig config)
       ppuVerify_(config.ppuVerify),
       slowStep_(config.apuThread || config.ppuThread) {
   gpuPpu_ = config.gpuPpu;
+  threadStart_ = std::move(config.threadStart);
   // The board is the header's, with the map and the save the caller overrides.
   board_ = cartridgeBoard(rom_);
   if (config.map.has_value()) board_.map = *config.map;
@@ -342,6 +343,7 @@ Snes::Snes(Snes&& moved) noexcept
       inFlightPad_{},
       link_(),
       picture_(std::move(moved.picture_)),
+      threadStart_(std::move(moved.threadStart_)),
       cache_(std::move(moved.cache_)),
       timeline_(std::move(moved.timeline_)),
       instructionObserver_(moved.instructionObserver_),
@@ -3279,7 +3281,10 @@ void Snes::Worker::waitSleeping(std::uint64_t target) noexcept {
 void Snes::startApuThread() {
   // The id is set before the flight's flag goes up, so before the first audio cycle
   // is released and before any report of the audio machine's observer.
-  link_.worker.start([this] { apuThreadBody(); });
+  link_.worker.start([this] {
+    if (threadStart_) threadStart_();
+    apuThreadBody();
+  });
 }
 
 void Snes::stopApuThread() noexcept { link_.worker.stopAndJoin(); }
@@ -3370,7 +3375,10 @@ void Snes::apuThreadBody() noexcept {
 // ---- the picture thread ----
 
 void Snes::startPictureThread() {
-  picture_->worker.start([this] { pictureThreadBody(); });
+  picture_->worker.start([this] {
+    if (threadStart_) threadStart_();
+    pictureThreadBody();
+  });
 }
 
 void Snes::stopPictureThread() noexcept {

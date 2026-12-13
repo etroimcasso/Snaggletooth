@@ -16,6 +16,7 @@ The machine is the system minus the picture. It does not draw. What it has is a 
 - [The APU clock](#the-apu-clock)
   - [The audio thread](#the-audio-thread)
   - [The picture thread](#the-picture-thread)
+  - [Scheduling the machine's threads](#scheduling-the-machines-threads)
   - [A line drawn again only when it changes](#a-line-drawn-again-only-when-it-changes)
 - [The audio upload stub](#the-audio-upload-stub)
   - [Running a console's own boot ROM](#running-a-consoles-own-boot-rom)
@@ -80,7 +81,7 @@ Construction seeds the power-on state: work RAM cleared, the APU in its post-boo
 
 `SnesConfig::iplStub` seeds the APU's upload stub, on by default. With it on, the APU boots the small program that runs the upload handshake, the way the console does; with it off, the APU boots straight into its ready state and a host loads a program into audio RAM directly. See [The audio upload stub](#the-audio-upload-stub).
 
-`SnesConfig::apuThread` runs the audio machine's cycles on a thread the machine owns, off by default. With it off they run inside the console's cycles on the calling thread; the bytes are the same either way. See [The audio thread](#the-audio-thread). `SnesConfig::ppuThread` draws the picture on a second thread the machine owns the same way, off by default; see [The picture thread](#the-picture-thread). The picture thread is the one to turn on first; the audio thread joins it only where the picture thread alone does not hold the console's frame rate. `SnesConfig::ppuVerify`, off by default, makes the machine draw every picture line and check it against the frame before, which it otherwise takes a line from when nothing the line reads has changed; see [A line drawn again only when it changes](#a-line-drawn-again-only-when-it-changes). `SnesConfig::gpuPpu`, null by default, takes a GPU device the host implements, and the machine then draws every frame on it with the core's own compute shader, its own option beside the two threads; see [gpu-ppu.md](gpu-ppu.md).
+`SnesConfig::apuThread` runs the audio machine's cycles on a thread the machine owns, off by default. With it off they run inside the console's cycles on the calling thread; the bytes are the same either way. See [The audio thread](#the-audio-thread). `SnesConfig::ppuThread` draws the picture on a second thread the machine owns the same way, off by default; see [The picture thread](#the-picture-thread). The picture thread is the one to turn on first; the audio thread joins it only where the picture thread alone does not hold the console's frame rate. `SnesConfig::ppuVerify`, off by default, makes the machine draw every picture line and check it against the frame before, which it otherwise takes a line from when nothing the line reads has changed; see [A line drawn again only when it changes](#a-line-drawn-again-only-when-it-changes). `SnesConfig::threadStart`, empty by default, is called on each of the two threads as it starts, for a host that schedules them as it schedules its calling thread; see [Scheduling the machine's threads](#scheduling-the-machines-threads). `SnesConfig::gpuPpu`, null by default, takes a GPU device the host implements, and the machine then draws every frame on it with the core's own compute shader, its own option beside the two threads; see [gpu-ppu.md](gpu-ppu.md).
 
 ## The memory map
 
@@ -255,6 +256,18 @@ The console waits for the thread, and sleeps while it waits, at a call's return,
 The thread starts at a machine's first call and parks, as the audio thread does, once it has had nothing to draw for a short while, inside a call — through a host's sleep in a frame report — or between calls; the next entry logged wakes it. Moving a machine stops the moved machine's thread, and the machine in its new place starts its own at its first call. Destroying a machine stops its thread and waits for it to end. The two switches combine: a machine built with both on runs the audio unit on one thread and draws the picture on another, beside the calling thread.
 
 The pixels are the same as on a machine built with it off, the default: every frame handed over is the frame the calling thread would have drawn, and every byte a program reads is the same, since nothing a program can read comes from a drawn pixel. The thread takes the drawing off the calling thread and adds work to the process: the thread's own, its wakes, and the waits where the two meet. The process as a whole spends a little more CPU in total, and each thread has less to do, so each core carries a lighter load; a host whose cores are each too slow to run the whole machine at speed keeps up by running the work in parallel. A host whose one core runs the machine at speed leaves the thread off.
+
+### Scheduling the machine's threads
+
+The calling thread waits for the audio thread at every port read and for the picture thread before every report, so a machine's own thread left waiting for a core holds the calling thread for as long. A host that schedules the thread it calls the machine from — a real-time class, a priority, a core — schedules the machine's two the same way through `threadStart`, which the machine calls on each of its threads as it starts, before the thread runs anything:
+
+```cpp
+SnesConfig config{.rom = rom, .apuThread = true, .ppuThread = true};
+config.threadStart = [] { scheduleThisThreadAsTheCallersIs(); };  // the host's own call
+Snes machine(config);
+```
+
+The call is made once for each start: at the machine's first call, and at the first call after a move, which starts the threads again. With neither thread on it is never made, and left empty, the default, the threads run as the system creates them. On macOS a thread a program starts takes no scheduling class from a thread under a real-time policy, so a host that puts its calling thread under one sets the machine's threads here. The call must not call into the machine. From C it is `thread_start` and `thread_start_context` in [`snag_snes_options`](c-api.md#building-a-machine).
 
 ### A line drawn again only when it changes
 

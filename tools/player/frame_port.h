@@ -25,9 +25,10 @@
 //   while (game.step()) {
 //   }
 //
-// Every call arrives on the thread the game's side is stepped on. `show`,
-// `shape`, `showDevice`, `takeSpeed`, `pads` and `rate` arrive from inside the
-// machine's frame report, in that order within a frame, and `pads` once more
+// Every call arrives on the thread the game's side is stepped on. `shape`,
+// `presentWithin`, `show` or `showDevice`, `takeSpeed`, `takePresent`, `pads` and
+// `rate` arrive from inside the machine's frame report, in that order within a
+// frame, and `pads` once more
 // from `GameLoop::beginRun`; the others arrive from `GameLoop::step`, between
 // two runs of the machine.
 //
@@ -65,6 +66,13 @@ struct SpeedPlan {
   bool scaled = false;       // the run plays at a speed other than the console's
 };
 
+// A show the window presented: its number among the run's shows, the first being
+// 1, and the run's clock when the window reported it.
+struct Present {
+  std::uint64_t sequence = 0;
+  std::uint64_t nanos = 0;
+};
+
 class FramePort {
  public:
   virtual ~FramePort() = default;
@@ -87,6 +95,11 @@ class FramePort {
   // present waits no longer than this, so the display never holds the run under its
   // rate; a port that does not wait leaves it.
   virtual void presentWithin(std::uint64_t nanos) { static_cast<void>(nanos); }
+  // At a frame's end: the newest present the window reported since the last one
+  // taken, or nothing. A run held to its display moves its schedule toward it
+  // (`GameLoop`); nothing waits for it. A port whose present is made on the game's
+  // own thread, and waits for the display there, answers nothing.
+  [[nodiscard]] virtual std::optional<Present> takePresent() { return std::nullopt; }
   // A speed asked for (`takeSpeedAsked`), taken at this frame's end: the window
   // sets its present for it and answers what the run paces by from here.
   [[nodiscard]] virtual SpeedPlan takeSpeed(const Speed& speed) = 0;

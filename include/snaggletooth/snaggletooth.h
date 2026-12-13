@@ -165,6 +165,8 @@ typedef struct snag_snes_options {
   uint8_t apu_thread;       /* 1 runs the audio unit's cycles on a thread the machine owns, during each call; the bytes are the same either way. Default 0 */
   uint8_t ppu_thread;       /* 1 draws the picture on a thread the machine owns, during each call; the pixels and the state are the same either way. The first thread to turn on for a host whose cores are each too slow. Default 0 */
   uint8_t ppu_verify;       /* 1 draws every picture line and checks it against the frame before, for proving the machine; never for running it. Default 0 */
+  void (*thread_start)(void* context); /* called on each of the machine's own threads as it starts, before the thread runs anything, with thread_start_context: for a host that sets how the audio and picture threads are scheduled. Called once for each start, at the first call and at the first call after a move; never with neither thread on. It must not call into the machine. NULL runs the threads as they are created. Default NULL */
+  void* thread_start_context;          /* handed to thread_start. Default NULL */
 } snag_snes_options;
 
 /* Fills every field of `options` that fits in `options->size` with its default, leaving `size` as

@@ -32,9 +32,6 @@
 #include <sys/resource.h>
 #include <unistd.h>
 #endif
-#if defined(__APPLE__)
-#include <pthread/qos.h>
-#endif
 
 #include "SDL3/SDL.h"
 #include "player/default_snagpad.h"
@@ -49,6 +46,8 @@
 #include "player/panel.h"
 #include "player/panel_sdl.h"
 #include "player/pause.h"
+#include "player/sound_follow.h"
+#include "player/thread_schedule.h"
 #include "snaggletooth/snes/cartridge.h"
 #include "spc/wav_writer.h"
 
@@ -523,12 +522,18 @@ class Devices {
 // `retune` are called on the thread the machine is stepped on and the rest on the
 // window's, which are two threads where the machine has its own; each call is made
 // whole under one lock.
+//
+// The device plays within half a percent of the rate it is told, as the queue asks
+// (`SoundFollow`): the queue is held two and a half frames ahead of the speakers, so
+// the run's pace and the device's crystal never drift apart.
 class Sound {
  public:
   // `rate` is the rate the run delivers samples at as it opens — the DSP's own where
   // the run is held to the console, a shade under it where the run is held to a
-  // slower panel.
-  explicit Sound(int rate) : rate_(rate) {}
+  // slower panel. `frameNanos` is the console's frame, which the queue's level is
+  // counted in.
+  Sound(int rate, std::uint64_t frameNanos)
+      : rate_(rate), frameNanos_(frameNanos), follow_(followTargetBytes(rate, frameNanos, 1.0f)) {}
 
   ~Sound() {
     if (stream_ != nullptr) SDL_DestroyAudioStream(stream_);
@@ -553,11 +558,20 @@ class Sound {
 
   // The frames the machine has just made, handed to the device — unless the sound
   // already queued has run far enough ahead of the speakers that keeping this chunk
-  // would only add to the delay.
+  // would only add to the delay. What was queued before the chunk moves the ratio
+  // the device plays at.
   void put(const std::vector<snaggletooth::StereoFrame>& frames) {
     const std::lock_guard lock(mutex_);
     if (stream_ == nullptr || frames.empty()) return;
-    if (SDL_GetAudioStreamQueued(stream_) > bound_) return;
+    const int queued = SDL_GetAudioStreamQueued(stream_);
+    if (queued > bound_) return;
+    if (queued >= 0) {
+      const float follow = follow_.ratio(queued);
+      if (std::fabs(follow - applied_) > kRatioStep) {
+        SDL_SetAudioStreamFrequencyRatio(stream_, ratio_ * follow);
+        applied_ = follow;
+      }
+    }
     SDL_PutAudioStreamData(stream_, frames.data(),
                            static_cast<int>(frames.size() * sizeof(snaggletooth::StereoFrame)));
   }
@@ -591,6 +605,9 @@ class Sound {
     // slowly; dropping a chunk costs a tenth of a frame of sound and puts the queue back
     // where it belongs.
     bound_ = rate_ * kBytesPerSample / 4;
+    follow_.setTarget(followTargetBytes(rate_, frameNanos_, 1.0f));
+    follow_.reset();
+    applied_ = 1.0f;
     const SDL_AudioSpec spec{.format = SDL_AUDIO_S16, .channels = kChannels, .freq = rate_};
     stream_ = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, nullptr, nullptr);
     if (stream_ == nullptr) {
@@ -602,17 +619,24 @@ class Sound {
 
   void tune() {
     bound_ = static_cast<int>(static_cast<float>(rate_ * kBytesPerSample / 4) * ratio_);
+    follow_.setTarget(followTargetBytes(rate_, frameNanos_, ratio_));
     if (stream_ == nullptr) return;
     const SDL_AudioSpec spec{.format = SDL_AUDIO_S16, .channels = kChannels, .freq = rate_};
     SDL_SetAudioStreamFormat(stream_, &spec, nullptr);
-    SDL_SetAudioStreamFrequencyRatio(stream_, ratio_);
+    SDL_SetAudioStreamFrequencyRatio(stream_, ratio_ * applied_);
   }
+
+  // The least change of the followed ratio that is passed to the device.
+  static constexpr float kRatioStep = 0.00001f;
 
   mutable std::mutex mutex_;
   SDL_AudioStream* stream_ = nullptr;
   int bound_ = 0;
   int rate_;            // the rate the stream arrives at
   float ratio_ = 1.0f;  // and the speed it is played at over that
+  std::uint64_t frameNanos_;  // the console's frame
+  SoundFollow follow_;        // the ratio the queue's level asks for
+  float applied_ = 1.0f;      // and the one the device plays at, over `ratio_`
 };
 
 // The window's side of a run: the picture presented, the events, the keyboard and
@@ -1426,15 +1450,6 @@ constexpr Sint32 kPassMillis = 20;
   return type;
 }
 
-// The game's thread given the scheduling class of the thread it relieves. On macOS
-// a thread a program starts runs at the default class, under the main thread's of
-// an application a person is using; elsewhere a thread runs as it is created.
-void takeTheWindowThreadsClass() {
-#if defined(__APPLE__)
-  pthread_set_qos_class_self_np(qos_class_main(), 0);
-#endif
-}
-
 // Whether the person did anything in a drawing of the panel.
 [[nodiscard]] bool didAnything(const PanelActions& did) { return did.toggle || did.pause || did.limits; }
 
@@ -1592,6 +1607,12 @@ std::optional<Refusal> GameSession::build() {
   machineConfig.ppuThread = o.ppuThread;
   machineConfig.ppuVerify = o.ppuVerify;
   machineConfig.gpuPpu = o.gpuPpu ? &gpuDevice_ : nullptr;
+  // The machine's own threads are scheduled as the thread that calls it is: the
+  // calling thread waits for them inside a frame, so one left waiting for a core
+  // holds the frame.
+  machineConfig.threadStart = [interval = FramePace(consoleFrameRate(clock_)).wholeNanos()] {
+    static_cast<void>(scheduleAsGame(interval));
+  };
   try {
     machine_.emplace(machineConfig);
   } catch (const std::exception& e) {
@@ -1810,7 +1831,8 @@ std::optional<Refusal> GameSession::open(SDL_Window* window) {
   // slower too, and a device consuming the DSP's own rate would run dry every few
   // minutes. What is written to a file is untouched — a recording is the machine's
   // output at its own rate, whatever the panel showing it runs at.
-  speakers_ = std::make_unique<Sound>(pacedSampleRate(kSampleRate, consoleFrameRate(clock_), pacing.rate));
+  speakers_ = std::make_unique<Sound>(pacedSampleRate(kSampleRate, consoleFrameRate(clock_), pacing.rate),
+                                      FramePace(consoleFrameRate(clock_)).wholeNanos());
   if (!o.mute) speakers_->open();
   // A speed taken at a frame's end retunes the sound: at the console's speed it
   // arrives at the rate the pacing gives, as above; at any other it arrives at the
@@ -1824,7 +1846,11 @@ std::optional<Refusal> GameSession::open(SDL_Window* window) {
   // The thread last: from here the machine, its sound and its recording are its own
   // until `close` has joined it.
   if (posted_) {
-    thread_ = std::make_unique<EmulationThread>(loop, *posted_, takeTheWindowThreadsClass);
+    // The game's thread is scheduled as a thread due every console frame
+    // (`scheduleAsGame`), whatever speed the run plays at.
+    thread_ = std::make_unique<EmulationThread>(
+        loop, *posted_,
+        [interval = FramePace(consoleFrameRate(clock_)).wholeNanos()] { static_cast<void>(scheduleAsGame(interval)); });
     thread_->start();
   }
   return std::nullopt;
@@ -1875,12 +1901,12 @@ bool GameSession::showPosted() {
   if (const std::optional<PostedShape> shape = posted.takeShape()) player.shape(shape->width, shape->rows);
   if (posted.takePicture(*picture_)) {
     player.show(Shown{.pixels = picture_->pixels.data(), .width = picture_->width, .height = picture_->height});
-    posted.presented(picture_->sequence);
+    posted.presented(picture_->sequence, static_cast<std::uint64_t>(SDL_GetTicksNS()));
     shown = true;
   }
   if (const std::optional<PostedDevice> device = posted.takeDevice()) {
     player.showDevice(device->width, device->rows);
-    posted.presented(device->sequence);
+    posted.presented(device->sequence, static_cast<std::uint64_t>(SDL_GetTicksNS()));
     shown = true;
   }
   return shown;

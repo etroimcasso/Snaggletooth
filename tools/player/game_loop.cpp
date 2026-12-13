@@ -193,6 +193,7 @@ void GameLoop::frame(const VideoFrame& picture) {
     port_.presentWithin(untilDue(at));
     port_.show(shown);
     lastShown_ = at;
+    shownAt_[++shows_ % kShownKept] = at;
   }
   endFrame(shown.pixels, shown.width, shown.height, picture.field, emulated, 0u);
 }
@@ -211,6 +212,7 @@ void GameLoop::frame(const PpuTimeline& timeline) {
     port_.presentWithin(untilDue(at));
     port_.showDevice(timeline.width, shownRows);
     lastShown_ = at;
+    shownAt_[++shows_ % kShownKept] = at;
   }
   // A recording takes the shown picture back from the texture.
   const std::uint8_t* pixels = nullptr;
@@ -279,6 +281,7 @@ void GameLoop::endFrame(const std::uint8_t* pixels, unsigned width, unsigned hei
       anchor_ += before - due;
     }
   }
+  follow();
 
   // The controllers are read after that wait rather than before it. The report stands
   // at the start of the vertical blank of frame `frames_ - 1`, whose auto-read has not
@@ -357,6 +360,26 @@ void GameLoop::verify(const PpuTimeline& timeline) {
   if (interlaced && interlace_ != Interlace::Off) {
     device_->redraw(gpu::rowMapFor(placementOf(interlace_), true, timeline.field));
   }
+}
+
+void GameLoop::follow() {
+  // The window says when each show reached the display, and the schedule moves a
+  // bounded step toward showing half a frame ahead of the refresh, so no frame lands
+  // on a refresh's edge and the run keeps the display's own rate. A present for a
+  // show not yet made, one too old to be read against its show, and one dated
+  // before its show move nothing.
+  if (!pacing_.locked || unthrottled_ || scaled_) return;
+  const std::optional<Present> present = port_.takePresent();
+  if (!present || present->sequence == 0u || present->sequence > shows_ || present->sequence + kShownKept <= shows_) {
+    return;
+  }
+  const std::uint64_t shownAt = shownAt_[present->sequence % kShownKept];
+  if (present->nanos < shownAt) return;
+  const std::int64_t lead = static_cast<std::int64_t>(interval() / 2u);
+  const std::int64_t error = static_cast<std::int64_t>(present->nanos - shownAt) - lead;
+  const std::int64_t bound = static_cast<std::int64_t>(interval() / kNudgeBound);
+  const std::int64_t nudge = std::clamp(error / kNudgeGain, -bound, bound);
+  anchor_ = static_cast<std::uint64_t>(static_cast<std::int64_t>(anchor_) + nudge);
 }
 
 void GameLoop::pace(const SpeedPlan& plan) {

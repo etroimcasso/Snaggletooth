@@ -27,7 +27,7 @@
 //     port.beginPass();
 //     if (port.takePicture(picture)) {
 //       present(picture);
-//       port.presented(picture.sequence);
+//       port.presented(picture.sequence, now());  // the run's clock
 //     }
 //     if (closeButtonPressed()) port.close();
 //   }
@@ -50,7 +50,9 @@
 // so a display that presents late or seldom never holds the run under its rate;
 // where no report comes within the wait, that show goes on, and no show waits
 // again until a present is next reported. A run not held to its display never
-// waits.
+// waits. Each report carries the time it was made, and the game takes the newest
+// at its frame's end: a window presenting on time sets where in a refresh the
+// frames land, and one that reports nothing leaves the schedule where it is.
 //
 // The pads do not cross. At each frame's sample point the game's thread reads
 // what each port holds itself, through `PostedSetup::readPads`, as a run on the
@@ -145,9 +147,11 @@ class PostedPort final : public FramePort {
   // where it changed since it was last taken.
   [[nodiscard]] std::optional<PostedDevice> takeDevice();
   [[nodiscard]] std::optional<PostedShape> takeShape();
-  // The window presented show `sequence`, or a later one: a show waiting for it
-  // goes on, and the shows after it wait for theirs.
-  void presented(std::uint64_t sequence);
+  // The window presented show `sequence`, or a later one, and reported it at
+  // `nanos` by the run's clock: a show waiting for it goes on, the shows after it
+  // wait for theirs, and the game takes the newest report at its frame's end
+  // (`takePresent`).
+  void presented(std::uint64_t sequence, std::uint64_t nanos);
   // The rate told since the last one taken.
   [[nodiscard]] std::optional<PostedRate> takeRate();
   // Whether the game asked for the eye since this last said so (`attention`).
@@ -194,6 +198,8 @@ class PostedPort final : public FramePort {
   // The next show waits for its present no longer than `nanos`, nor than
   // `PostedSetup::showWaitNanos`; a wait cut short by this leaves the waits on.
   void presentWithin(std::uint64_t nanos) override;
+  // The newest present reported since the last taken, once.
+  [[nodiscard]] std::optional<Present> takePresent() override;
   [[nodiscard]] SpeedPlan takeSpeed(const Speed& speed) override;
   [[nodiscard]] PortsHeld pads(std::uint32_t frame, bool live) override;
   void rate(const std::string& text, std::uint64_t nanos) override;
@@ -233,6 +239,7 @@ class PostedPort final : public FramePort {
   bool shapeNew_ = false;
   std::uint64_t shows_ = 0;      // the shows made
   std::uint64_t presented_ = 0;  // the newest show the window reported presented
+  std::optional<Present> present_;  // and its report, until the game takes it
   bool presentsCome_ = true;     // no show's wait has run out since the last report
   std::uint64_t unpresented_ = 0;
 
@@ -260,7 +267,7 @@ class PostedPort final : public FramePort {
 // are spent.
 //
 // `atStart` is called on the thread before its first step, for a host that sets
-// the thread's scheduling class; it may be empty. Every other call is made on
+// how the thread is scheduled (`scheduleAsGame`); it may be empty. Every other call is made on
 // the thread that made this.
 class EmulationThread {
  public:

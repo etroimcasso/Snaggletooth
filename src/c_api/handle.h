@@ -37,6 +37,10 @@ static_assert(offsetof(st::StereoFrame, left) == 0);
 // hold every field the first version reads.
 inline constexpr std::size_t kFirstOptionsBytes =
     offsetof(snag_snes_options, ppu_verify) + sizeof(snag_snes_options::ppu_verify);
+// The thread-start call and its context come after the first version's fields; a caller's
+// struct too short to hold both leaves the call unset.
+inline constexpr std::size_t kThreadStartOptionsBytes =
+    offsetof(snag_snes_options, thread_start_context) + sizeof(snag_snes_options::thread_start_context);
 
 // An enum's value as the integer the caller stored. A C caller can hand any integer for a C
 // enum, so the value is read from the object's bytes, as an integer, before it is compared with
