@@ -16,6 +16,7 @@ It is a thin layer over the C++ library. Each function checks its arguments, con
   - [Holding a run to the console's rate](#holding-a-run-to-the-consoles-rate)
   - [The beam](#the-beam)
 - [The controllers](#the-controllers)
+  - [The multitap](#the-multitap)
 - [The picture](#the-picture)
 - [The audio](#the-audio)
 - [The save](#the-save)
@@ -128,6 +129,7 @@ The image and the boot ROM are copied in, so neither need outlive `snag_snes_cre
 | `apu_thread` | 0 | 1 runs the audio unit's cycles on a thread the machine owns, during each call ([snes-machine.md §The audio thread](snes-machine.md#the-audio-thread)) |
 | `ppu_thread` | 0 | 1 draws the picture on a thread the machine owns, during each call; the first thread to turn on for a host whose cores are each too slow |
 | `ppu_verify` | 0 | 1 draws every picture line and checks it against the frame before: for proving the machine, never for running it |
+| `thread_start`, `thread_start_context` | `NULL`, `NULL` | Called with the context on each of the machine's own threads as it starts, before the thread runs anything, for a host that schedules them as it schedules its calling thread ([snes-machine.md §Scheduling the machine's threads](snes-machine.md#scheduling-the-machines-threads)). Once for each start: at the first call, and at the first call after a move; never with neither thread on. It must not call into the machine. `NULL` runs the threads as they are created. |
 
 A flag field is 0 or 1, and any other value is `SNAG_BAD_ARGUMENT`. The bytes, the pictures and the audio are the same with each thread on or off.
 
@@ -195,7 +197,29 @@ snag_snes_set_joypad(snes, SNAG_PORT_ONE, &pad);   /* a controller with Start he
 snag_snes_set_joypad(snes, SNAG_PORT_TWO, NULL);   /* no controller in port two */
 ```
 
-A `NULL` pad is an empty port, which is how the machine starts, and a program can tell it apart from a pad with nothing pressed. The program sees the pad as it sees a real one, through the auto-read once a frame and through the serial ports whenever it clocks them, so a pad set before a frame's vertical blank is what that frame's auto-read returns. The pads are part of the machine's state: the state's bytes carry them and a restore puts them back. A port past the second, or a button byte other than 0 or 1, is `SNAG_BAD_ARGUMENT` and changes nothing. `snag_snes_joypad(snes, port, &pad, &present)` reads a port back: `present` 1 and the pad's bytes, or 0 and twelve zeros.
+A `NULL` pad is an empty port, which is how the machine starts, and a program can tell it apart from a pad with nothing pressed. Either form replaces a multitap standing in the port. The program sees the pad as it sees a real one, through the auto-read once a frame and through the serial ports whenever it clocks them, so a pad set before a frame's vertical blank is what that frame's auto-read returns. What the ports hold is part of the machine's state: the state's bytes carry it and a restore puts it back. A port past the second, or a button byte other than 0 or 1, is `SNAG_BAD_ARGUMENT` and changes nothing. `snag_snes_joypad(snes, port, &pad, &present)` reads a port back: `present` 1 and the pad's bytes, or 0 and twelve zeros for a port that is empty or holds a multitap.
+
+### The multitap
+
+A `snag_multitap` is Nintendo's Multiplayer 5: four sockets A to D, `present[i]` 1 with a pad in socket i and 0 without, and `pads[i]` that pad. In port 2 beside a pad in port 1, the sockets are the ones the device's face labels players 2 to 5.
+
+```c
+snag_multitap tap;
+memset(&tap, 0, sizeof tap);
+tap.present[0] = 1;                                 /* socket A: player 2, nothing pressed */
+tap.present[1] = 1;
+tap.pads[1].a = 1;                                  /* socket B: player 3, A held */
+snag_snes_set_multitap(snes, SNAG_PORT_TWO, &tap);  /* sockets C and D empty */
+
+snag_port_kind kind;
+snag_snes_port_kind(snes, SNAG_PORT_TWO, &kind);    /* SNAG_PORT_MULTITAP */
+snag_multitap back;
+snag_snes_multitap(snes, SNAG_PORT_TWO, &back);     /* the four sockets as set */
+```
+
+`snag_snes_set_multitap` puts a multitap in the port, replacing a pad. Every byte of the struct is 0 or 1, the buttons of a socket whose `present` is 0 included, which are otherwise disregarded; any other byte, or a port past the second, is `SNAG_BAD_ARGUMENT` and changes nothing, and a `NULL` `tap` is `SNAG_NULL_ARGUMENT`. `snag_snes_port_kind` writes `SNAG_PORT_EMPTY`, `SNAG_PORT_PAD` or `SNAG_PORT_MULTITAP`. `snag_snes_multitap` writes the sockets, or four empty ones, `present` 0 and twelve zeros each, where the port holds no multitap. `snag_snes_set_joypad` replaces a multitap with a pad or, given `NULL`, with nothing.
+
+The program reaches the sockets as it does on the console. While the port's I/O bit is 1 — `$4201` bit 7 for port 2, bit 6 for port 1, as reset leaves them — socket A is on the port's first data line and B on its second; while it is 0, C and D. The serial ports give both lines in bits 0 and 1 of `$4016` or `$4017`, and the auto-read fills port 2's first line into `$421A/$421B` and its second into `$421E/$421F`, port 1's into `$4218/$4219` and `$421C/$421D`. With the strobe held high the second line reads 1, which is how a program finds the multitap. [snes-machine.md §The multitap](snes-machine.md#the-multitap) gives the whole protocol.
 
 The button vocabulary is the core's, so every tool and host spells the buttons alike:
 
@@ -252,7 +276,7 @@ It is called once a frame however many stores landed in the window, and not at a
 The whole machine travels as bytes — the CPU, work RAM, the save, the audio unit, the picture processor and its three memories, the pads in the ports — the same on every platform. The image is configuration, not state, and is not in them.
 
 ```c
-size_t size = snag_snes_state_size(snes);         /* 268858 plus the save's size */
+size_t size = snag_snes_state_size(snes);         /* 268956 plus the save's size */
 uint8_t* bytes = malloc(size);
 snag_snes_state_bytes(snes, bytes, size);         /* answers size */
 /* ... run on ... */
@@ -261,7 +285,7 @@ snag_status status = snag_snes_restore_bytes(snes, bytes, size);
 
 `snag_snes_state_bytes` writes the bytes and answers how many it wrote, or writes nothing and answers 0 when the buffer is shorter than `snag_snes_state_size`. `snag_snes_restore_bytes` puts the machine in the state the bytes hold and resumes exactly there, the cartridge and the clock rate kept; the same machine run on from there gives the same bytes again. It refuses two kinds of bytes, leaving the machine as it was:
 
-- `SNAG_REFUSED_BYTES`: bytes `snag_snes_state_bytes` could not have written — another layout version, a length that disagrees with the save's, a flag byte other than 0 or 1, an enum byte past its last, an empty port with a button pressed.
+- `SNAG_REFUSED_BYTES`: bytes `snag_snes_state_bytes` could not have written — another layout version, a length that disagrees with the save's, a flag byte other than 0 or 1, an enum byte past its last, an empty socket with a button pressed, a port whose kind disagrees with its sockets.
 - `SNAG_SAVE_SIZE_DIFFERS`: a state whose save is another size than this machine's. The save's size is the cartridge's, fixed for the machine's life, so such a state is not a state of this machine.
 
 The layout of the bytes is [snes-machine.md §The state as bytes](snes-machine.md#the-state-as-bytes): they begin with the layout version and the save's length, and work RAM follows at byte 6, so a host that reads a work-RAM byte between calls reads it there.
@@ -831,7 +855,7 @@ The program sees one picture a frame and about 532 stereo frames of audio a fram
 - **No picture is drawn with no frame callback set**, and the state is the same either way, so a callback set part-way through a run sees the next frame the machine finishes.
 - **The three video memories are read in place.** The pointers `snag_snes_vram`, `snag_snes_cgram` and `snag_snes_oam` answer are the machine's own storage, valid for the handle's life, and their bytes move as the machine runs and are replaced by a restore: copy what you keep.
 - **A poke to the image is not in the state's bytes**, which never carry the image, and a poke to the save is not reported to the save callback.
-- **A handle is driven from one thread at a time.** The machine's own threads, where `apu_thread` or `ppu_thread` turns them on, are inside the calls; every callback arrives on the thread that made the call, except the audio unit's two on a machine built with `apu_thread` 1.
+- **A handle is driven from one thread at a time.** The machine's own threads, where `apu_thread` or `ppu_thread` turns them on, are inside the calls; every callback arrives on the thread that made the call, except the audio unit's two on a machine built with `apu_thread` 1, and `thread_start`, which arrives on each of the machine's threads as it starts.
 - **An audio callback on the audio thread calls only the two audio peeks on the handle**, `snag_snes_peek_apu` and `snag_snes_peek_apu_register`, and must itself be safe to run on that thread.
 - **A stand-in or a `returns` past the last is refused, not reported**: `snag_snes_watch_instruction` answers `SNAG_BAD_ARGUMENT`, and the two calls into the guest answer 0 with nothing done.
 - **`*instead` holds the access's own byte on entry**, so a callback that answers `SNAG_ACCESS_INSTEAD` without writing it puts the same byte back.

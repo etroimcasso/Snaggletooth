@@ -276,8 +276,8 @@ DifferentialReport differential(const Program& program, const Replay& replay) {
   // line 0, the first at power-on.
   std::uint32_t frame = 0;
   auto presentPads = [&]() {
-    machine.setJoypad(JoypadPort::One, replay.input.padAt(JoypadPort::One, frame));
-    machine.setJoypad(JoypadPort::Two, replay.input.padAt(JoypadPort::Two, frame));
+    disasm::presentPort(machine, JoypadPort::One, replay.input.portAt(JoypadPort::One, frame));
+    disasm::presentPort(machine, JoypadPort::Two, replay.input.portAt(JoypadPort::Two, frame));
   };
   presentPads();
 

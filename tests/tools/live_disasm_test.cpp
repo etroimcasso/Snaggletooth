@@ -84,9 +84,9 @@ struct FramePads final : FrameObserver {
   void frame(const VideoFrame&) override {
     ++count;
     for (const JoypadPort port : {JoypadPort::One, JoypadPort::Two}) {
-      const std::optional<Joypad> pad = input.padAt(port, count);
-      machine.setJoypad(port, pad);
-      if (live != nullptr) live->joypad(port, pad);
+      const disasm::PortState held = input.portAt(port, count);
+      disasm::presentPort(machine, port, held);
+      if (live != nullptr) live->port(port, held);
     }
   }
 };
@@ -257,9 +257,9 @@ Played steppedPlay(std::span<const std::uint8_t> rom, const std::filesystem::pat
   if (bound != nullptr) *bound = &live;
   const auto present = [&](std::uint32_t frame) {
     for (const JoypadPort port : {JoypadPort::One, JoypadPort::Two}) {
-      const std::optional<Joypad> pad = script.padAt(port, frame);
-      machine.setJoypad(port, pad);
-      live.joypad(port, pad);
+      const disasm::PortState held = script.portAt(port, frame);
+      disasm::presentPort(machine, port, held);
+      live.port(port, held);
     }
   };
   live.start();

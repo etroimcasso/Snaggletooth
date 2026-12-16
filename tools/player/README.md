@@ -5,6 +5,7 @@
 ```
 snes_player <image> [--out <directory>] [--seconds N] [--scale N]
                     [--input <script> | --input-dir <directory>] [--config <file>]
+                    [--port1 automatic|controller|multitap|none] [--port2 automatic|controller|multitap|none]
                     [--region ntsc|pal] [--vsync on|off|auto] [--unthrottled]
                     [--interlace weave|bob|off] [--apu-thread] [--ppu-thread] [--emulation-thread]
                     [--ppu-verify] [--gpu-ppu] [--gpu-verify] [--mute] [--quiet]
@@ -26,14 +27,14 @@ The machine runs at the rate the cartridge's own country byte asks for, so a 50 
 
 A television took whatever the console sent it. A fixed-refresh panel does not, and the two rates are not the same number: the 60 Hz console draws 60.0988 frames a second and a 60 Hz panel refreshes 60.000 times, so a run paced to the console alone puts a frame on the wrong side of a refresh about once every ten seconds — shown twice, or torn — for as long as it runs, with nothing to pull the phase back once something has moved it.
 
-So the run is held to the panel instead, wherever the panel is within one part in a hundred of the console: the window waits for a refresh and every refresh carries one new frame. The first thing a run says is which of the two rates it took —
+So the run is held to the panel instead, wherever the panel is within one part in a hundred of the console: the window waits for a refresh and every refresh carries one new frame. With [the machine on its own thread](#the-machine-on-its-own-thread) a held run follows the display: the window says when each frame reached the display, and the run moves its schedule a little each frame to keep its frames half a refresh ahead of it, so every refresh carries one new frame and none lands on a refresh's edge. The sound follows in turn: the device plays within half a percent of the rate it is told, as its queue asks, so the run's rate and the device's never drift apart. The first thing a run says is which of the two rates it took —
 
 ```
 held to the display at 60.000 Hz
 the console's own 60.099 Hz
 ```
 
-**A held run is a sixth of a per cent slow by the wall clock, and exact in every other sense.** Every cycle is emulated as it always was and a recording of a held run is byte-identical to a recording of an unheld one; what changes is the rate at which frames are asked for. A panel at another rate entirely — 50 Hz, 144 Hz — is not one a run can be held to, so the run keeps the console's own rate there and the beat comes back with it.
+**A held run is a sixth of a percent slow by the wall clock, and exact in every other sense.** Every cycle is emulated as it always was and a recording of a held run is byte-identical to a recording of an unheld one; what changes is the rate at which frames are asked for. A panel at another rate entirely — 50 Hz, 144 Hz — is not one a run can be held to, so the run keeps the console's own rate there and the beat comes back with it.
 
 `--vsync` names the arrangement outright: `on` holds the run to whatever the panel reports, `off` keeps the console's rate and hands every present straight back, and `auto`, the default, decides by the rule above.
 
@@ -69,21 +70,21 @@ the picture on its own thread
 the machine on its own thread
 ```
 
-What moves to that thread is everything that needs no window: the machine's steps, the wait for each frame's deadline, the sound handed to the device, the recording, its table and its script, the cartridge's save, the copying a disassembly does between two runs of the machine, a stop played out, and under `--gpu-ppu` each frame's upload and dispatch to the device. What stays on the window's thread is what the system asks to be done there: the events, the keyboard and the gamepads, each present, the window's size and title, and the panel over a stopped game.
+What moves to that thread is everything that needs no window: the machine's steps, the wait for each frame's deadline, the reading of the controllers and the keyboard at each frame's sample point, the sound handed to the device, the recording, its table and its script, the cartridge's save, the copying a disassembly does between two runs of the machine, a stop played out, and under `--gpu-ppu` each frame's upload and dispatch to the device. What stays on the window's thread is what the system asks to be done there: the events, the plugging in and pulling out of controllers, each present, the window's size and title, and the panel over a stopped game. On macOS the game's thread runs under the system's time-constraint policy, as a thread due every console frame (`scheduleAsGame` in `thread_schedule.h`): its wait for each deadline ends within tens of microseconds, and ordinary work on the machine never leaves it unscheduled. The machine's own threads under `--apu-thread` and `--ppu-thread` are scheduled the same way as each starts (`SnesConfig::threadStart`), since the game's thread waits for them inside every frame; elsewhere every thread runs as it is created.
 
-Three things cross between the two threads.
+Two things cross between the two threads, and the pads do not.
 
 | What | How it crosses |
 |---|---|
 | The picture | Each frame shown is copied for the window, and the window presents the newest one it finds. A frame still waiting when the next arrives is replaced by it and not presented; `--out` keeps every frame all the same. Under `--gpu-ppu` no pixels cross: the window presents the device's texture as it stands. |
-| The pads | At each frame's sample point the game asks the window what the ports hold and waits up to 2 ms for the answer. It takes the newest answer there is whether or not one came in that time, so a window the system is holding costs a frame 2 ms and the pads are those last read. A run a script drives asks nothing. |
 | What you ask for | A close, the reset and pause chords and what you do in the disassembly's panel are handed to the game, which takes them between two runs of the machine, as it does without the option. |
+| The pads | Nothing crosses. At each frame's sample point the game's thread reads what each port holds itself — every controller from its device, and the keyboard as the window's thread last heard it — exactly as the run on the window's thread does, and waits for nothing. A run a script drives reads nothing. |
 
-A run held to the display waits, in each frame, until the window has presented that frame, as a run on the window's thread waits in its present for the display. Where the window has not presented it within two frame intervals — the system is holding its thread — the frame goes on, and the frames after it do not wait again until the window next presents one; the run keeps its rate by its own deadlines meanwhile.
+A run held to the display waits, in each frame, until the window has presented that frame, as a run on the window's thread waits in its present for the display. A frame waits no longer than its own deadline, so a window the system presents late or seldom — one in the background, one being resized — never slows the run or its sound: the machine keeps its rate, and the window shows what it can. Where the window has not presented a frame within two frame intervals — the system is holding its thread — the frames after it do not wait again until the window next presents one. Each present the window reports carries the time it was made, and the game takes the newest at each frame's end: a window presenting on time sets where in a refresh the frames land, each frame moving the schedule by at most a four-hundredth of a frame, so the machine keeps within a quarter of a percent of its own clock and a window presenting late never slows it past what its sound can follow; a window that reports nothing leaves the schedule where it is.
 
-While the system holds the window's thread the player presents nothing and answers no pads, so the picture stands at the last frame presented and what the ports held as the hold began stays held until it ends. A host with code of its own running inside the system's loop presents and answers from there (`GameSession::whileHeld` in `run.h`), and its picture keeps moving: [Snaggles](../snaggles/README.md#playing-a-game) does.
+While the system holds the window's thread the player presents nothing, so the picture stands at the last frame presented; the controllers are read as always, and the keyboard stays as the window last heard it until the hold ends. A host with code of its own running inside the system's loop presents from there (`GameSession::whileHeld` in `run.h`), and its picture keeps moving: [Snaggles](../snaggles/README.md#playing-a-game) does.
 
-**The recording, the sound's file, the script and a disassembly's tree are the same bytes with the option and without it.** The machine is stepped the same way on either thread, and what is kept is what the machine made. The cost is one copy of each picture shown, and the window's thread woken for each frame's picture and for its pads.
+**The recording, the sound's file, the script and a disassembly's tree are the same bytes with the option and without it.** The machine is stepped the same way on either thread, and what is kept is what the machine made. The cost is one copy of each picture shown, and the window's thread woken for each frame's picture.
 
 It is the player's thread, where `--apu-thread` and `--ppu-thread` are the machine's: those two divide the machine's own work between cores for a host whose cores are slow, and this one is for the window. It combines with either, with both, and with every other option. `--disasm` turns those two on and leaves this one as you gave it.
 
@@ -143,11 +144,34 @@ A cartridge that turns interlace on (SETINI bit 0) draws one field a frame — h
 
 A run the cartridge did **not** interlace draws a whole picture a frame and is shown unchanged whatever the mode; there is nothing to weave. The window's size does not change — the full-height picture fills the same area, at double the vertical resolution, the way 480i filled the same screen as 240p. `--out` keeps whatever is shown, so a recording of an interlaced run is the woven picture.
 
-The sound goes to the default playback device as the machine makes it, 32 kHz stereo. The device is told the rate the run *delivers* at rather than the rate the chip makes: a held run makes its samples that same sixth of a per cent slower, and a device consuming 32,000 a second would run dry every few minutes. A run on the console's own rate is handed the chip's own 32 kHz and nothing resamples it. `--mute` opens no device at all, and a machine that has none runs silent and says why. Where the queued sound runs more than a quarter of a second ahead of the speakers a chunk is left out rather than added to the delay: the device consumes at its own crystal, so the two still drift apart slowly over a long run.
+The sound goes to the default playback device as the machine makes it, 32 kHz stereo. The device is told the rate the run *delivers* at rather than the rate the chip makes: a held run makes its samples that same sixth of a percent slower, and a device consuming 32,000 a second would run dry every few minutes. A run on the console's own rate is handed the chip's own 32 kHz. The device plays within half a percent of the rate it is told, as its queue asks (`SoundFollow` in `sound_follow.h`): the run's pace and the device's crystal differ by parts in a million, so the sound queued ahead of the speakers is held at two and a half frames, about 42 ms, by playing a shade faster where it stands above that and a shade slower where it stands below, a pitch change no one can hear. `--mute` opens no device at all, and a machine that has none runs silent and says why. Where the queued sound runs more than a quarter of a second ahead of the speakers a chunk is left out rather than added to the delay, which ends a queue that has run away.
 
 ## Playing it
 
-The keyboard and every gamepad plugged in drive the ports. Each pad is taken as it arrives, given the lowest port free, and named on the way in — the family it belongs to and what the system calls it — so you can see which controller went where. Pulling one out empties its port at once, and the next pad plugged in takes the port that came free. A third pad is reported and left idle.
+The keyboard and every gamepad plugged in drive the ports. Each pad is taken as it arrives, given the lowest port free, and named on the way in — where it went, the family it belongs to and what the system calls it — so you can see which controller went where. Pulling one out empties its port at once, and the next pad plugged in takes the port that came free. With the ports as they start, a third pad is reported and left idle.
+
+`--port1` and `--port2` say what is in each of the console's two controller ports:
+
+| Kind | What the port holds |
+|---|---|
+| `automatic` | a controller while the keyboard or a pad drives the port, and nothing while neither does. The **default**. |
+| `controller` | a controller whether or not anything drives it, so the game sees a pad with nothing pressed |
+| `multitap` | a multitap with four sockets, A to D, each a controller while something drives it |
+| `none` | nothing, whatever is plugged in |
+
+A port set to anything but `automatic` is said at the start —
+
+```
+port 2: a multitap
+```
+
+A multitap's sockets fill as pads arrive, as the ports do: with one in port 2, the first pad takes port 1, the next four sockets A to D, and a sixth is reported and left idle. Each is named with where it went —
+
+```
+port 2, socket b: a sony pad, <name>
+```
+
+A mapping's `port` puts a family, or the keyboard, in a socket of its own with `2b`, `2c` or `2d`, and `1b` to `1d` for a multitap in port 1 ([pad-config.md §5](../../docs/pad-config.md#5-ports)). A game made for the multitap finds it as it finds one on the console. A recorded run says what was in each port itself, so either option beside `--input` or `--input-dir` is refused, and a run recorded with a multitap in a port replays with it there.
 
 A pad is read by **where its buttons sit** rather than by the letters printed on them, so every family plays the same way round: the button under your thumb at the south position is B, east is A, west is Y, north is X. The keyboard's default puts the four face buttons at the same positions — `Z` is B, `X` is A, `A` is Y, `S` is X, with `Q` and `W` for L and R, `Return` for Start, `Backspace` for Select, and the arrows for the d-pad.
 

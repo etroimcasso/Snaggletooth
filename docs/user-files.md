@@ -23,7 +23,8 @@ It prints the directory and exits, opening nothing. Everything below is relative
 
 | Directory | Holds | Written by |
 |---|---|---|
-| `config/input/` | `.snagpad` files — controller mappings. `default.snagpad` here is the mapping the player runs with when you give it no `--config` | you |
+| `config/input/` | `.snagpad` files — controller mappings. `default.snagpad` here is the mapping the player runs with when you give it no `--config` | you, and Snaggles from Settings ▸ Controls |
+| `config/input/presets/` | `<name>.snagpad` — the controller mapping presets Snaggles saves and imports | Snaggles, from Settings ▸ Controls |
 | `sram/` | `<cartridge>.srm` — a cartridge's battery-backed save | the player and Snaggles, while you play |
 | `config/snaggles.snagsettings` | Snaggles's settings, the places of its windows and the games and disassemblies opened most recently | Snaggles, when you change one |
 

@@ -4,7 +4,7 @@
 //
 // It is a Unix configuration file — `#` comments, `[section]` headers, `key = value`
 // lines — and it says which keys and which places on a pad hold each of the
-// machine's twelve buttons, and which port a controller goes to. The tool ships one
+// machine's twelve buttons, and which port or multitap socket a controller goes to. The tool ships one
 // as its default and a person hands it another with a flag; the form is
 // `docs/pad-config.md`.
 //
@@ -34,6 +34,8 @@ struct GamepadSection {
   std::optional<PortChoice> port;
   std::array<std::vector<PadSource>, kButtonCount> sources{};
   std::array<bool, kButtonCount> given{};
+
+  [[nodiscard]] bool operator==(const GamepadSection&) const = default;
 };
 
 // The `[keyboard]` section. Its keys stay as names until the application resolves
@@ -42,6 +44,8 @@ struct KeyboardSection {
   std::optional<PortChoice> port;
   std::array<std::vector<std::string>, kButtonCount> keys{};
   std::array<bool, kButtonCount> given{};
+
+  [[nodiscard]] bool operator==(const KeyboardSection&) const = default;
 };
 
 // The keys held beside a hotkey's own: `cmd` is the Command key on a Mac and the
@@ -87,6 +91,8 @@ struct HotkeySection {
   bool resetGiven = false;
   std::vector<ChordName> pause;  // stops the game and resumes it
   bool pauseGiven = false;
+
+  [[nodiscard]] bool operator==(const HotkeySection&) const = default;
 };
 
 // A parsed configuration.
@@ -97,15 +103,37 @@ struct PadConfig {
   HotkeySection hotkeys;
   bool hasKeyboard = false;
   bool hasGamepad = false;
+
+  [[nodiscard]] bool operator==(const PadConfig&) const = default;
 };
 
 // Reads a configuration. Nothing, with `error` naming the line and what is wrong
 // with it, when a line does not read: an unknown section or key, a key given twice,
 // a button with no source, a phrase that names no place on a pad, a port that is
-// not `auto`, `1` or `2`, two sections pinning one port, or a key under `[hotkeys]`
-// that is neither `reset` nor `pause`. A file that does not read refuses the run
+// not `auto`, `1`, `2` or a socket `1a` to `2d` (`auto` under `[keyboard]`), two
+// sections pinning one port or socket, or a key under `[hotkeys]` that is neither
+// `reset` nor `pause`. A file that does not read refuses the run
 // before the window opens, the way a script that does not read does.
 [[nodiscard]] std::optional<PadConfig> parsePadConfig(std::string_view text, std::string& error);
+
+// The file for a configuration, in the form the shipped default has: a header
+// comment saying Snaggles writes it, then `[keyboard]`, `[gamepad]`, each
+// `[gamepad <family>]` in `padFamilies()` order and `[hotkeys]`, each where the
+// configuration has it. A section's `port` comes first where it gives one, then
+// the buttons it gives in the machine's order, B, Y, Select, Start, Up, Down,
+// Left, Right, A, X, L, R; a button's sources and a hotkey's chords are
+// comma-separated. Nothing of a file the configuration was read from is kept: its
+// comments, its order and its spelling are the writer's own.
+//
+// Two laws hold. Reading what it writes gives a configuration equal to the one
+// written, for any configuration `parsePadConfig` answers and whose key names
+// carry no `#` and no `,`; and writing that again is the same text.
+//
+//   std::string error;
+//   std::optional<PadConfig> config = parsePadConfig(text, error);
+//   config->keyboard.keys[static_cast<std::size_t>(Button::B)] = {"z", "space"};
+//   const std::string written = writePadConfig(*config);  // `b = z, space` under [keyboard]
+[[nodiscard]] std::string writePadConfig(const PadConfig& config);
 
 // Fills in whichever of the two plain sections `config` does not have from
 // `defaults`, and any hotkey it does not name. These are the places the shipped

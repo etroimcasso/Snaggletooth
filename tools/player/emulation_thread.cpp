@@ -45,25 +45,12 @@ std::optional<PostedShape> PostedPort::takeShape() {
   return shape_;
 }
 
-void PostedPort::presented(std::uint64_t sequence) {
+void PostedPort::presented(std::uint64_t sequence, std::uint64_t nanos) {
   {
     const std::lock_guard lock(mutex_);
     if (sequence > presented_) presented_ = sequence;
+    if (!present_ || sequence >= present_->sequence) present_ = Present{.sequence = sequence, .nanos = nanos};
     presentsCome_ = true;
-  }
-  changed_.notify_all();
-}
-
-bool PostedPort::padsAsked() const {
-  const std::lock_guard lock(mutex_);
-  return padAsks_ > padAnswered_;
-}
-
-void PostedPort::answerPads(const PadPair& held) {
-  {
-    const std::lock_guard lock(mutex_);
-    held_ = held;
-    padAnswered_ = padAsks_;
   }
   changed_.notify_all();
 }
@@ -189,14 +176,26 @@ void PostedPort::showDevice(unsigned width, unsigned rows) {
   awaitPresent(sequence);
 }
 
+void PostedPort::presentWithin(std::uint64_t nanos) { within_ = nanos; }
+
+std::optional<Present> PostedPort::takePresent() {
+  const std::lock_guard lock(mutex_);
+  return std::exchange(present_, std::nullopt);
+}
+
 void PostedPort::awaitPresent(std::uint64_t sequence) {
+  // The frame's deadline bounds the wait, so a display that presents late, or seldom,
+  // as one in the background does, never holds the run under its rate: the machine,
+  // and the sound it makes, keep the run's clock, and the window shows what it can.
+  const std::optional<std::uint64_t> within = std::exchange(within_, std::nullopt);
   std::unique_lock lock(mutex_);
   if (!running_ || closed_ || !plan_.pacing.locked || !presentsCome_) return;
   const std::uint64_t longest =
       setup_.showWaitNanos != 0u ? setup_.showWaitNanos : 2u * FramePace(plan_.pacing.rate).wholeNanos();
-  const bool came = changed_.wait_for(lock, std::chrono::nanoseconds(longest),
+  const bool cut = within.has_value() && *within < longest;
+  const bool came = changed_.wait_for(lock, std::chrono::nanoseconds(cut ? *within : longest),
                                       [this, sequence] { return closed_ || presented_ >= sequence; });
-  if (!came) {
+  if (!came && !cut) {
     presentsCome_ = false;
     ++unpresented_;
   }
@@ -208,16 +207,11 @@ SpeedPlan PostedPort::takeSpeed(const Speed&) {
   return plan_;
 }
 
-PadPair PostedPort::pads(std::uint32_t, bool live) {
-  if (!live) return PadPair{};
-  std::unique_lock lock(mutex_);
-  if (!running_ || closed_) return held_;
-  const std::uint64_t ask = ++padAsks_;
-  wake(lock);
-  lock.lock();
-  changed_.wait_for(lock, std::chrono::nanoseconds(setup_.padWaitNanos),
-                    [this, ask] { return closed_ || padAnswered_ >= ask; });
-  return held_;
+PortsHeld PostedPort::pads(std::uint32_t, bool live) {
+  // The devices are read here, on the thread at the sample point, and nothing
+  // is posted or waited for.
+  if (!live || !setup_.readPads) return PortsHeld{};
+  return setup_.readPads();
 }
 
 void PostedPort::rate(const std::string& text, std::uint64_t nanos) {

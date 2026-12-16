@@ -9,13 +9,15 @@
 // observer's thread and the refusal of a call from it, a report that throws and what
 // a report reads, a peek from a bus observer, a guest call between calls, the
 // thread's park and wake — between calls and inside a report that sleeps — and its
-// end with the machine, and a burst of port writes the thread is behind on.
+// end with the machine, a burst of port writes the thread is behind on, and the
+// host's call on each of the machine's threads as it starts.
 
 #include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
+#include <mutex>
 #include <optional>
 #include <thread>
 #include <utility>
@@ -386,6 +388,75 @@ TEST(SnesApuThread, TheThreadIsOffByDefaultAndTheObserverIsToldOnTheCallingThrea
   ASSERT_TRUE(told.first.has_value());
   EXPECT_EQ(*told.first, std::this_thread::get_id());
   EXPECT_TRUE(told.oneThread);
+}
+
+TEST(SnesApuThread, EachOfTheMachinesThreadsIsHandedToTheHostAsItStarts) {
+  const std::vector<std::uint8_t> rom = handshake();
+  // The threads the call was made on, in the order made.
+  struct Starts {
+    std::mutex mutex;
+    std::vector<std::thread::id> on;
+    [[nodiscard]] std::vector<std::thread::id> taken() {
+      const std::lock_guard lock(mutex);
+      return on;
+    }
+  };
+  const auto built = [&rom](bool audio, bool picture, Starts& starts) {
+    SnesConfig config;
+    config.rom = rom;
+    config.apuThread = audio;
+    config.ppuThread = picture;
+    config.threadStart = [&starts] {
+      const std::lock_guard lock(starts.mutex);
+      starts.on.push_back(std::this_thread::get_id());
+    };
+    return config;
+  };
+
+  // The audio thread alone: one call, made on a thread other than the caller's, at
+  // the first call into the machine and not before.
+  Starts audio;
+  Snes alone(built(true, false, audio));
+  EXPECT_TRUE(audio.taken().empty()) << "the machine starts its threads at its first call";
+  alone.run(kQuarterFrame);
+  alone.run(kQuarterFrame);
+  std::vector<std::thread::id> on = audio.taken();
+  ASSERT_EQ(on.size(), 1u) << "once for the start, not once a call";
+  EXPECT_NE(on[0], std::this_thread::get_id());
+
+  // Both threads: one call on each, two threads apart from each other and the caller.
+  Starts both;
+  Snes twoThreads(built(true, true, both));
+  twoThreads.run(kQuarterFrame);
+  on = both.taken();
+  ASSERT_EQ(on.size(), 2u);
+  EXPECT_NE(on[0], on[1]);
+  EXPECT_NE(on[0], std::this_thread::get_id());
+  EXPECT_NE(on[1], std::this_thread::get_id());
+
+  // A move ends the threads, and the moved machine starts its own at its first call,
+  // which the call is made for again.
+  Snes moved(std::move(twoThreads));
+  EXPECT_EQ(both.taken().size(), 2u);
+  moved.run(kQuarterFrame);
+  EXPECT_EQ(both.taken().size(), 4u);
+
+  // With neither thread on, the call is never made.
+  Starts none;
+  Snes inline_(built(false, false, none));
+  inline_.run(kQuarterFrame);
+  EXPECT_TRUE(none.taken().empty());
+
+  // The threads run the machine as they do without the call.
+  Twin t = twin(handshake());
+  Starts twinned;
+  SnesConfig config = built(true, false, twinned);
+  Snes called(config);
+  for (int call = 0; call < 8; ++call) {
+    t.lockstep.run(kQuarterFrame);
+    called.run(kQuarterFrame);
+    ASSERT_TRUE(equal(t.lockstep, called)) << "after run " << call;
+  }
 }
 
 TEST(SnesApuThread, AMachineBuiltWithTheThreadOffPacesTheApuByTheRatio) {

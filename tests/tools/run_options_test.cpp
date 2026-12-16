@@ -3,6 +3,7 @@
 // that print and exit, and each refusal's text and exit code, in the order the
 // checks are made.
 
+#include <array>
 #include <string>
 #include <utility>
 #include <variant>
@@ -57,6 +58,12 @@ const std::string kUsage =
     "                              (or default.snaginput if there isn't one)\n"
     "  --config <file>             use your own controller mapping (--default-config shows\n"
     "                              the format)\n"
+    "  --port1 automatic|controller|multitap|none\n"
+    "                              what is in controller port 1: a controller while something\n"
+    "                              drives it (default), a controller always, a multitap with\n"
+    "                              four sockets, or nothing\n"
+    "  --port2 automatic|controller|multitap|none\n"
+    "                              the same for port 2\n"
     "  --region ntsc|pal           pick the console's region when the game doesn't say\n"
     "  --vsync on|off|auto         sync to the display, run at the console's own rate, or let\n"
     "                              the player choose based on your display (default auto)\n"
@@ -229,6 +236,51 @@ TEST(PlayerOptions, TheEmulationThreadIsOffUnlessGiven) {
   EXPECT_NE(misspelled.text.find("snes_player: `--emulation-threads` is not an option\n"), std::string::npos);
 }
 
+TEST(PlayerOptions, ThePortKindsAreReadAndDefaultToAutomatic) {
+  const std::array<PortSetting, 2> automatic{PortSetting::Automatic, PortSetting::Automatic};
+  EXPECT_EQ(run({"game.sfc"}).options.ports, automatic);
+  EXPECT_EQ(run({"game.sfc", "--disasm", "tree", "--gpu-ppu"}).options.ports, automatic) << "nothing else sets them";
+
+  const CommandLine both = run({"--port2", "multitap", "game.sfc", "--port1", "none"});
+  EXPECT_EQ(both.options.ports, (std::array<PortSetting, 2>{PortSetting::None, PortSetting::Multitap}));
+  EXPECT_EQ(both.given, (std::vector<Given>{Given::Port2, Given::Port1}));
+
+  const std::pair<std::string, PortSetting> kinds[] = {
+      {"automatic", PortSetting::Automatic},
+      {"controller", PortSetting::Controller},
+      {"multitap", PortSetting::Multitap},
+      {"none", PortSetting::None},
+  };
+  for (const auto& [word, kind] : kinds) {
+    const CommandLine one = run({"game.sfc", "--port1", word});
+    EXPECT_EQ(one.options.ports, (std::array<PortSetting, 2>{kind, PortSetting::Automatic})) << word;
+    EXPECT_EQ(one.given, std::vector<Given>{Given::Port1}) << word;
+    const CommandLine two = run({"game.sfc", "--port2", word, "--port2", word});
+    EXPECT_EQ(two.options.ports, (std::array<PortSetting, 2>{PortSetting::Automatic, kind})) << word;
+    EXPECT_EQ(two.given, std::vector<Given>{Given::Port2}) << word << ": named once";
+  }
+  EXPECT_EQ(run({"game.sfc", "--port1", "multitap", "--port1", "controller"}).options.ports[0],
+            PortSetting::Controller)
+      << "the last value given";
+}
+
+TEST(PlayerOptions, APortKindWithARecordedRunIsRefused) {
+  for (const std::string flag : {"--input", "--input-dir"}) {
+    const Refusal one = refused({"game.sfc", "--port1", "multitap", flag, "a"});
+    EXPECT_EQ(one.text, "--port1 names what is in a port, and a recorded run says that itself; give one or the other\n")
+        << flag;
+    EXPECT_EQ(one.code, 2) << flag;
+    const Refusal two = refused({flag, "a", "game.sfc", "--port2", "automatic", "--port1", "none"});
+    EXPECT_EQ(two.text, "--port2 names what is in a port, and a recorded run says that itself; give one or the other\n")
+        << flag << ": the first given is named, an automatic port included";
+  }
+  // The check is made last, after the two recorded runs.
+  EXPECT_EQ(refused({"game.sfc", "--port1", "none", "--input", "a", "--input-dir", "b"}).text,
+            "--input and --input-dir both name a recorded run; give one\n");
+  EXPECT_EQ(refused({"game.sfc", "--port1", "none", "--input", "a", "--disasm-threads", "2"}).text,
+            "--disasm-threads sets the disassembly's threads; it has nothing to do without --disasm\n");
+}
+
 TEST(PlayerOptions, TheTwoPrintingOptionsAnswerAsSoonAsTheyAreRead) {
   const Parsed config = parse({"--default-config"});
   ASSERT_TRUE(std::holds_alternative<Request>(config));
@@ -287,6 +339,9 @@ TEST(PlayerOptions, EachMalformedOptionIsRefusedWithWhatWasWrong) {
       {{"game.sfc", "--region", "jp"}, "--region is ntsc or pal, not `jp`"},
       {{"game.sfc", "--vsync", "maybe"}, "--vsync is on, off or auto, not `maybe`"},
       {{"game.sfc", "--interlace", "comb"}, "--interlace is weave, bob or off"},
+      {{"game.sfc", "--port1"}, "--port1 needs a value"},
+      {{"game.sfc", "--port2", "tap"}, "--port2 is automatic, controller, multitap or none, not `tap`"},
+      {{"game.sfc", "--port1", "Multitap"}, "--port1 is automatic, controller, multitap or none, not `Multitap`"},
       {{"game.sfc", "--disasm-buffer-memory", "lots"}, "--disasm-buffer-memory needs a size in GB, such as 1 or 0.5"},
       {{"game.sfc", "--disasm-buffer-disk", "-1"}, "--disasm-buffer-disk needs a size in GB, such as 1 or 0.5"},
       {{"game.sfc", "--disasm-snapshot-disk", ""}, "--disasm-snapshot-disk needs a size in GB, such as 1 or 0.5"},

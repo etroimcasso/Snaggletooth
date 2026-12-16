@@ -57,7 +57,7 @@ inline constexpr std::uint8_t kBra = 0x80u;
 inline constexpr std::uint64_t kNtscFrame = 357366u;  // consoleClock(Region::Ntsc).masterCyclesPerFrame
 inline constexpr std::uint64_t kPalFrame = 425568u;   // consoleClock(Region::Pal).masterCyclesPerFrame
 inline constexpr std::uint64_t kLine = 1364u;         // one line's master cycles, the budget each run spends
-inline constexpr std::size_t kStateBytesNoSave = 268858u;
+inline constexpr std::size_t kStateBytesNoSave = 268956u;
 inline constexpr std::uint32_t kLitSaveBytes = 2048u;
 inline constexpr std::size_t kHeadedSaveBytes = 8192u;  // the headed cartridge declares 8 KB
 inline constexpr std::size_t kWramInBytes = 6u;         // the state's bytes: the version (2) and the save's length (4), then work RAM
@@ -741,6 +741,16 @@ class Twin {
     EXPECT_EQ(snag_snes_set_joypad(c, SNAG_PORT_TWO, two), SNAG_OK);
     cpp->setJoypad(JoypadPort::One, one != nullptr ? std::optional<Joypad>(cppPad(*one)) : std::nullopt);
     cpp->setJoypad(JoypadPort::Two, two != nullptr ? std::optional<Joypad>(cppPad(*two)) : std::nullopt);
+  }
+
+  // A multitap in `port` on both machines, its sockets as `tap` gives them.
+  void multitap(snag_port port, const snag_multitap& tap) {
+    EXPECT_EQ(snag_snes_set_multitap(c, port, &tap), SNAG_OK);
+    Multitap machine;
+    for (std::size_t s = 0; s < machine.pads.size(); ++s) {
+      if (tap.present[s] == 1u) machine.pads[s] = cppPad(tap.pads[s]);
+    }
+    cpp->setMultitap(port == SNAG_PORT_ONE ? JoypadPort::One : JoypadPort::Two, machine);
   }
 
   // Runs both a frame's master cycles, a line's budget at a time, and drains their audio.

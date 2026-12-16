@@ -21,6 +21,17 @@
 // `--disasm-*` options do (`player::parseGigabytes`) and Stop After as whole
 // seconds; a field that does not read is underlined in red with what it takes and
 // changes nothing.
+//
+// The Controls tab holds the controller mapping (`mapping_view.h`) where
+// `SettingsView::mapping` is given, with what the devices hold at this drawing in
+// `SettingsView::capture`; what the person does there is answered as
+// `SettingsActions::mapping`. Where the mapping in use is a file of the person's
+// (`SettingsView::mappingFile`), the tab says Snaggles writes it whole:
+//
+//   const snaggles::SettingsView view{.gameOpen = true, .disassembling = false, .cores = 8, .customSize = false,
+//                                     .mapping = &mapping, .capture = &input, .mappingFile = path};
+//   const snaggles::SettingsActions did = snaggles::drawSettings(shown, edits, view);
+//   if (did.mapping.changed) write(player::writePadConfig(*did.mapping.changed));
 
 #include <map>
 #include <optional>
@@ -28,6 +39,7 @@
 #include <vector>
 
 #include "player/panel.h"
+#include "snaggles/mapping_view.h"
 #include "snaggles/settings.h"
 
 namespace snaggletooth::snaggles {
@@ -40,6 +52,9 @@ struct SettingsView {
   bool disassembling = false;
   unsigned cores = 1;  // the machine's cores, the most the Threads menu offers
   bool customSize = false;  // the window is at a size the person gave it, not a preset
+  const MappingView* mapping = nullptr;   // the controller mapping, shown on the Controls tab; none shows none
+  const CaptureInput* capture = nullptr;  // what the keyboard and the gamepads hold at this drawing
+  std::string mappingFile;  // the person's file the mapping is read from and written to; empty for the built-in one
 };
 
 // The text in the window's typed fields, kept by the caller between drawings, and
@@ -51,18 +66,21 @@ struct SettingsEdits {
   std::string stopAfter;  // seconds
   bool seeded = false;    // false: the fields take the settings' values at the next drawing
   std::optional<SettingsTab> show;  // the tab the next drawing selects, then cleared
+  MappingEdits mapping;             // the mapping's device, a capture under way, a refusal and a preset's name
 };
 
 struct SettingsActions {
   std::optional<Settings> changed;  // the settings after what the person changed
   std::optional<Ask> choose;        // a file or folder chooser asked for
   std::optional<unsigned> preset;   // a Window Size chosen, which the window takes even where the setting is that size
+  MappingActions mapping;           // what the person did to the controller mapping
 };
 
 // What one drawing put where, for a caller that reads it back: every sentence and
-// label it drew, and what each pop-up menu shows, in order; and each control's
-// rectangle by its label, and each choice of an open pop-up menu by its label, a
-// space and the choice: `Pixel Shape: TV`.
+// label it drew, and what each pop-up menu and each mapping field shows, in order;
+// and each control's rectangle by its label, and each choice of an open pop-up menu
+// by its label, a space and the choice: `Pixel Shape: TV`. The mapping's controls
+// are named as `MappingLayout` names them.
 struct SettingsLayout {
   SettingsTab tab = SettingsTab::General;  // the tab drawn
   std::vector<std::string> said;

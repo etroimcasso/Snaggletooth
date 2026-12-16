@@ -62,7 +62,7 @@ enum class RecordKind : std::uint8_t {
   Keyframe = 6,      // KeyframeHeader, then the whole machine as SnesState::asBytes writes it
   Reset = 7,         // ResetRecord: the console's reset line
   End = 8,           // nothing: the run is over
-  Pads = 9,          // PadsRecord: a pad the host presented to a port
+  Pads = 9,          // PadsRecord: what the host presented to a port
   SoundAccess = 17,  // SoundAccessRecord: a sound-CPU access
   SoundStep = 18,    // SoundStepRecord: a sound-CPU boundary
   KeyOnMemory = 19,  // the 65,536 bytes of audio RAM, before the access that keys a voice on
@@ -122,13 +122,27 @@ struct ResetRecord {
   std::uint16_t vpos = 0;
 };
 
-// A pad the host presented: the port, whether a controller is in it, and the
-// pad's twelve bytes (`Joypad::asBytes`), zero without a controller.
-struct PadsRecord {
-  JoypadPort port = JoypadPort::One;
+// One socket of a port in a PadsRecord: whether a pad is in it, and the pad's
+// twelve bytes (`Joypad::asBytes`), zero without one.
+struct PadsSocket {
   bool plugged = false;
   std::array<std::uint8_t, 12> pad{};
 };
+
+// What the host presented to a port, 54 bytes: the port, what is in it, and four
+// sockets. A pad is socket 0 under `PortKind::Pad`; a multitap's sockets A to D
+// are sockets 0 to 3; every socket a kind does not use is empty.
+struct PadsRecord {
+  JoypadPort port = JoypadPort::One;
+  PortKind kind = PortKind::Empty;
+  std::array<PadsSocket, 4> sockets{};
+};
+static_assert(sizeof(PadsRecord) == 54);
+
+// A port's state as the record carries it, and the state a record carries. The
+// two are inverse over every state `PortState` describes.
+[[nodiscard]] PadsRecord padsRecordOf(JoypadPort port, const PortState& held) noexcept;
+[[nodiscard]] PortState portStateOf(const PadsRecord& record) noexcept;
 
 struct SoundAccessRecord {
   std::uint16_t address = 0;

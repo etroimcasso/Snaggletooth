@@ -163,7 +163,7 @@ TEST(SnesController, TheFirstReadBeginsAtDot74AndAHalf) {
   m.setJoypad(JoypadPort::One, Joypad{.b = true});
   m.run(kFirstVblankLine + 294u);
   EXPECT_EQ(m.state().autoJoyStart, 0u) << "not yet begun 294 cycles into the line";
-  EXPECT_EQ(m.state().joyClocks[0], 0u) << "the pads are not strobed before it begins";
+  EXPECT_EQ(m.state().joyClocks[0][0], 0u) << "the pads are not strobed before it begins";
   m.run(6u);  // the step that passes cycle 298
   EXPECT_EQ(m.state().autoJoyStart, kFirstStart);
   EXPECT_EQ(m.state().autoJoyClocked, 0u) << "begun, nothing clocked";
@@ -486,6 +486,403 @@ TEST(SnesController, ThePadIsPartOfTheSnapshot) {
   other.run(230u * kLine);
   EXPECT_EQ(other.state().joy[1], 0x20u) << "Select in bit 5";
   EXPECT_EQ(other.state().joy[0], 0x20u) << "L in bit 5";
+}
+
+// ---- the multitap -----------------------------------------------------------------
+// Nintendo's Multiplayer 5 as fullsnes ("SNES Controllers Multiplayer 5", the read
+// routine and the schematic) and anomie's register notes ("Multitap") describe it:
+// the strobe reaches all four sockets; the port's I/O bit, $4201 bit 6 for port 1
+// and bit 7 for port 2, puts sockets A and B on the port's two data lines while it
+// is 1 and C and D while it is 0; the clock reaches only the pair on the lines; and
+// while the strobe is high the second line reads 1.
+
+// Four pads whose sixteen bits differ at every place, for the four sockets.
+const Joypad kSocketA{.b = true, .start = true, .a = true};
+const Joypad kSocketB{.y = true, .up = true, .x = true};
+const Joypad kSocketC{.select = true, .down = true, .l = true};
+const Joypad kSocketD{.b = true, .left = true, .r = true};
+
+Multitap fourPads() {
+  return Multitap{.pads = {kSocketA, kSocketB, kSocketC, kSocketD}};
+}
+
+// The bit a pad puts on its line at the `index`th clock since the latch: its
+// sixteen bits from B, then the padding, 1; an empty socket gives 0.
+std::uint8_t wireBit(const std::optional<Joypad>& pad, int index) {
+  if (!pad) return 0u;
+  if (index >= 16) return 1u;
+  return static_cast<std::uint8_t>((pad->bits() >> (15 - index)) & 1u);
+}
+
+// A program built a piece at a time: each piece appends its instructions.
+using Program = std::vector<std::uint8_t>;
+
+void writeIo(Program& p, std::uint8_t value) {  // LDA #value / STA $4201
+  p.insert(p.end(), {0xA9u, value, 0x8Du, 0x01u, 0x42u});
+}
+void strobeHigh(Program& p) { p.insert(p.end(), {0xA9u, 0x01u, 0x8Du, 0x16u, 0x40u}); }
+void strobeLow(Program& p) { p.insert(p.end(), {0x9Cu, 0x16u, 0x40u}); }
+// `reads` reads of the register at `port`, stored at $00`at` onward.
+void readInto(Program& p, std::uint16_t port, int reads, std::uint8_t at) {
+  for (int i = 0; i < reads; ++i) {
+    p.insert(p.end(), {0xADu, static_cast<std::uint8_t>(port & 0xFFu), static_cast<std::uint8_t>(port >> 8),
+                       0x8Du, static_cast<std::uint8_t>(at + i), 0x00u});
+  }
+}
+Snes machineRunning(Program p) {
+  p.push_back(0xDBu);  // STP
+  return machineWith(p);
+}
+
+// The two lines of the read stored at $00`at`.
+std::uint8_t lineOne(const Snes& m, std::size_t at) { return m.state().wram[at] & 1u; }
+std::uint8_t lineTwo(const Snes& m, std::size_t at) { return (m.state().wram[at] >> 1) & 1u; }
+
+// A machine stopped at the frame origin as stoppedMachine leaves it, its I/O port
+// standing at `wrio`.
+Snes stoppedMachineWithIo(std::uint8_t wrio) {
+  Snes m = stoppedMachine(true);
+  SnesState s = m.state();
+  s.wrio = wrio;
+  m.restore(s);
+  return m;
+}
+
+std::uint16_t word(const Snes& m, std::size_t low) {
+  return static_cast<std::uint16_t>(m.state().joy[low] | (m.state().joy[low + 1u] << 8));
+}
+
+TEST(SnesController, AMultitapsFourSocketsAreLatchedTogether) {
+  // One strobe, then A and B read, then C and D selected and read with no strobe
+  // between: C and D give the bits they latched at that strobe, though every
+  // button of all four is pressed by then.
+  Program p;
+  strobeHigh(p);
+  strobeLow(p);
+  readInto(p, 0x4017u, 8, 0x10u);
+  writeIo(p, 0x7Fu);
+  readInto(p, 0x4017u, 8, 0x20u);
+  Snes m = machineRunning(p);
+  m.setMultitap(JoypadPort::Two, fourPads());
+  for (int i = 0; i < 3; ++i) m.step();  // LDA, STA $4016, STZ $4016: latched
+  const Joypad every{.b = true, .y = true, .select = true, .start = true, .up = true, .down = true,
+                     .left = true, .right = true, .a = true, .x = true, .l = true, .r = true};
+  m.setMultitap(JoypadPort::Two, Multitap{.pads = {every, every, every, every}});
+  runToStop(m);
+  for (int i = 0; i < 8; ++i) {
+    const auto at = static_cast<std::size_t>(i);
+    EXPECT_EQ(lineOne(m, 0x10u + at), wireBit(kSocketA, i)) << "A, bit " << i;
+    EXPECT_EQ(lineTwo(m, 0x10u + at), wireBit(kSocketB, i)) << "B, bit " << i;
+    EXPECT_EQ(lineOne(m, 0x20u + at), wireBit(kSocketC, i)) << "C, bit " << i;
+    EXPECT_EQ(lineTwo(m, 0x20u + at), wireBit(kSocketD, i)) << "D, bit " << i;
+  }
+}
+
+TEST(SnesController, TheSelectedPairIsReadOnTheTwoLines) {
+  for (const std::uint8_t io : {std::uint8_t{0xFFu}, std::uint8_t{0x7Fu}}) {
+    Program p;
+    writeIo(p, io);
+    strobeHigh(p);
+    strobeLow(p);
+    readInto(p, 0x4017u, 17, 0x10u);
+    Snes m = machineRunning(p);
+    m.setMultitap(JoypadPort::Two, fourPads());
+    runToStop(m);
+    const Joypad& first = io == 0xFFu ? kSocketA : kSocketC;
+    const Joypad& second = io == 0xFFu ? kSocketB : kSocketD;
+    for (int i = 0; i < 17; ++i) {
+      const auto at = 0x10u + static_cast<std::size_t>(i);
+      EXPECT_EQ(lineOne(m, at), wireBit(first, i)) << std::hex << +io << " bit " << std::dec << i;
+      EXPECT_EQ(lineTwo(m, at), wireBit(second, i)) << std::hex << +io << " bit " << std::dec << i;
+      EXPECT_EQ(m.state().wram[at] & 0x1Cu, 0x1Cu) << "$4017 bits 4-2 read as ones";
+    }
+  }
+  // Port 1 the same through $4016, its pair chosen by bit 6.
+  for (const std::uint8_t io : {std::uint8_t{0xFFu}, std::uint8_t{0xBFu}}) {
+    Program p;
+    writeIo(p, io);
+    strobeHigh(p);
+    strobeLow(p);
+    readInto(p, 0x4016u, 17, 0x10u);
+    Snes m = machineRunning(p);
+    m.setMultitap(JoypadPort::One, fourPads());
+    runToStop(m);
+    const Joypad& first = io == 0xFFu ? kSocketA : kSocketC;
+    const Joypad& second = io == 0xFFu ? kSocketB : kSocketD;
+    for (int i = 0; i < 17; ++i) {
+      const auto at = 0x10u + static_cast<std::size_t>(i);
+      EXPECT_EQ(lineOne(m, at), wireBit(first, i)) << "port 1, " << std::hex << +io << " bit " << std::dec << i;
+      EXPECT_EQ(lineTwo(m, at), wireBit(second, i)) << "port 1, " << std::hex << +io << " bit " << std::dec << i;
+    }
+  }
+}
+
+TEST(SnesController, TheClockReachesOnlyTheSelectedPair) {
+  // Eight bits of A and B, then C and D selected for sixteen, then A and B again:
+  // they go on from their ninth bit, the sixteen clocks having passed them by.
+  Program p;
+  strobeHigh(p);
+  strobeLow(p);
+  readInto(p, 0x4017u, 8, 0x10u);
+  writeIo(p, 0x7Fu);
+  readInto(p, 0x4017u, 16, 0x20u);
+  writeIo(p, 0xFFu);
+  readInto(p, 0x4017u, 8, 0x40u);
+  Snes m = machineRunning(p);
+  m.setMultitap(JoypadPort::Two, fourPads());
+  runToStop(m);
+  for (int i = 0; i < 16; ++i) {
+    const auto at = 0x20u + static_cast<std::size_t>(i);
+    EXPECT_EQ(lineOne(m, at), wireBit(kSocketC, i)) << "C, bit " << i;
+    EXPECT_EQ(lineTwo(m, at), wireBit(kSocketD, i)) << "D, bit " << i;
+  }
+  for (int i = 0; i < 8; ++i) {
+    const auto at = 0x40u + static_cast<std::size_t>(i);
+    EXPECT_EQ(lineOne(m, at), wireBit(kSocketA, 8 + i)) << "A, bit " << (8 + i);
+    EXPECT_EQ(lineTwo(m, at), wireBit(kSocketB, 8 + i)) << "B, bit " << (8 + i);
+  }
+}
+
+TEST(SnesController, TheStrobeHeldHighReadsOneOnTheSecondLine) {
+  // How a program finds the multitap: eight reads with the strobe high give 1 on
+  // the second line every time, and eight after its fall give socket B's first
+  // byte. A pad gives 0 on the second line either way.
+  Program p;
+  strobeHigh(p);
+  readInto(p, 0x4017u, 8, 0x10u);
+  strobeLow(p);
+  readInto(p, 0x4017u, 8, 0x20u);
+  {
+    Snes m = machineRunning(p);
+    m.setMultitap(JoypadPort::Two, fourPads());
+    runToStop(m);
+    for (int i = 0; i < 8; ++i) {
+      const auto at = static_cast<std::size_t>(i);
+      EXPECT_EQ(lineTwo(m, 0x10u + at), 1u) << "strobe high, read " << i;
+      EXPECT_EQ(lineTwo(m, 0x20u + at), wireBit(kSocketB, i)) << "B, bit " << i;
+    }
+  }
+  {
+    Snes m = machineRunning(p);
+    m.setJoypad(JoypadPort::Two, kSocketB);
+    runToStop(m);
+    for (int i = 0; i < 8; ++i) {
+      const auto at = static_cast<std::size_t>(i);
+      EXPECT_EQ(lineTwo(m, 0x10u + at), 0u) << "a pad, strobe high, read " << i;
+      EXPECT_EQ(lineTwo(m, 0x20u + at), 0u) << "a pad, read " << i;
+    }
+  }
+}
+
+TEST(SnesController, TheStrobeHeldHighReadsTheSelectedSocketsB) {
+  // With the strobe high the first line is the selected socket's B button, as a
+  // pad's is: A's is up and C's is down.
+  const Multitap tap{.pads = {Joypad{.y = true}, kSocketB, Joypad{.b = true}, kSocketD}};
+  for (const std::uint8_t io : {std::uint8_t{0xFFu}, std::uint8_t{0x7Fu}}) {
+    Program p;
+    writeIo(p, io);
+    strobeHigh(p);
+    readInto(p, 0x4017u, 4, 0x10u);
+    Snes m = machineRunning(p);
+    m.setMultitap(JoypadPort::Two, tap);
+    runToStop(m);
+    for (std::size_t i = 0; i < 4; ++i) {
+      EXPECT_EQ(lineOne(m, 0x10u + i), io == 0xFFu ? 0u : 1u) << std::hex << +io << " read " << i;
+      EXPECT_EQ(lineTwo(m, 0x10u + i), 1u);
+    }
+  }
+}
+
+TEST(SnesController, TheAutoReadFillsJoy2AndJoy4FromAMultitapInPortTwo) {
+  for (const std::uint8_t io : {std::uint8_t{0xFFu}, std::uint8_t{0x7Fu}}) {
+    Snes m = stoppedMachineWithIo(io);
+    m.setMultitap(JoypadPort::Two, fourPads());
+    m.run(230u * kLine);  // past the first frame's read
+    const Joypad& first = io == 0xFFu ? kSocketA : kSocketC;
+    const Joypad& second = io == 0xFFu ? kSocketB : kSocketD;
+    EXPECT_EQ(word(m, 2u), first.bits()) << "$421A/$421B, " << std::hex << +io;
+    EXPECT_EQ(word(m, 6u), second.bits()) << "$421E/$421F, " << std::hex << +io;
+    EXPECT_EQ(word(m, 0u), 0u) << "port 1 is empty";
+    EXPECT_EQ(word(m, 4u), 0u);
+  }
+}
+
+TEST(SnesController, TheAutoReadFillsJoy1AndJoy3FromAMultitapInPortOne) {
+  // Port 1's pair is chosen by bit 6; bit 7 is port 2's and leaves it alone.
+  struct Case { std::uint8_t io; const Joypad& first; const Joypad& second; };
+  for (const Case c : {Case{0xFFu, kSocketA, kSocketB}, Case{0x7Fu, kSocketA, kSocketB},
+                       Case{0xBFu, kSocketC, kSocketD}}) {
+    Snes m = stoppedMachineWithIo(c.io);
+    m.setMultitap(JoypadPort::One, fourPads());
+    m.run(230u * kLine);
+    EXPECT_EQ(word(m, 0u), c.first.bits()) << "$4218/$4219, " << std::hex << +c.io;
+    EXPECT_EQ(word(m, 4u), c.second.bits()) << "$421C/$421D, " << std::hex << +c.io;
+    EXPECT_EQ(word(m, 2u), 0u) << "port 2 is empty";
+    EXPECT_EQ(word(m, 6u), 0u);
+  }
+}
+
+TEST(SnesController, APlainPadLeavesTheSecondLineAndJoy3Joy4AtZero) {
+  const Joypad every{.b = true, .y = true, .select = true, .start = true, .up = true, .down = true,
+                     .left = true, .right = true, .a = true, .x = true, .l = true, .r = true};
+  for (const std::uint8_t io : {std::uint8_t{0xFFu}, std::uint8_t{0x3Fu}}) {
+    Snes m = stoppedMachineWithIo(io);
+    m.setJoypad(JoypadPort::One, every);
+    m.setJoypad(JoypadPort::Two, every);
+    m.run(230u * kLine);
+    EXPECT_EQ(word(m, 0u), every.bits()) << std::hex << +io;
+    EXPECT_EQ(word(m, 2u), every.bits()) << std::hex << +io;
+    EXPECT_EQ(word(m, 4u), 0u) << "$421C/$421D, " << std::hex << +io;
+    EXPECT_EQ(word(m, 6u), 0u) << "$421E/$421F, " << std::hex << +io;
+
+    Program p;
+    writeIo(p, io);
+    strobeHigh(p);
+    readInto(p, 0x4016u, 2, 0x10u);
+    readInto(p, 0x4017u, 2, 0x12u);
+    strobeLow(p);
+    readInto(p, 0x4016u, 17, 0x20u);
+    readInto(p, 0x4017u, 17, 0x40u);
+    Snes serial = machineRunning(p);
+    serial.setJoypad(JoypadPort::One, every);
+    serial.setJoypad(JoypadPort::Two, every);
+    runToStop(serial);
+    for (std::size_t i = 0; i < 4; ++i) EXPECT_EQ(lineTwo(serial, 0x10u + i), 0u) << "strobe high, " << i;
+    for (std::size_t i = 0; i < 17; ++i) {
+      EXPECT_EQ(lineTwo(serial, 0x20u + i), 0u) << "$4016, read " << i;
+      EXPECT_EQ(lineTwo(serial, 0x40u + i), 0u) << "$4017, read " << i;
+    }
+  }
+}
+
+TEST(SnesController, AnEmptySocketReadsZeroOnItsLine) {
+  const Multitap tap{.pads = {kSocketA, std::nullopt, std::nullopt, kSocketD}};
+  for (const std::uint8_t io : {std::uint8_t{0xFFu}, std::uint8_t{0x7Fu}}) {
+    Program p;
+    writeIo(p, io);
+    strobeHigh(p);
+    readInto(p, 0x4017u, 2, 0x10u);
+    strobeLow(p);
+    readInto(p, 0x4017u, 17, 0x20u);
+    Snes m = machineRunning(p);
+    m.setMultitap(JoypadPort::Two, tap);
+    runToStop(m);
+    for (std::size_t i = 0; i < 2; ++i) {
+      EXPECT_EQ(lineTwo(m, 0x10u + i), 1u) << "the strobe high still finds the multitap";
+      EXPECT_EQ(lineOne(m, 0x10u + i), io == 0xFFu ? 1u : 0u) << "A's B is down; C is empty";
+    }
+    for (int i = 0; i < 17; ++i) {
+      const auto at = 0x20u + static_cast<std::size_t>(i);
+      if (io == 0xFFu) {
+        EXPECT_EQ(lineOne(m, at), wireBit(kSocketA, i)) << "A, bit " << i;
+        EXPECT_EQ(lineTwo(m, at), 0u) << "B is empty, bit " << i;
+      } else {
+        EXPECT_EQ(lineOne(m, at), 0u) << "C is empty, bit " << i;
+        EXPECT_EQ(lineTwo(m, at), wireBit(kSocketD, i)) << "D, bit " << i;
+      }
+    }
+    Snes autoRead = stoppedMachineWithIo(io);
+    autoRead.setMultitap(JoypadPort::Two, tap);
+    autoRead.run(230u * kLine);
+    EXPECT_EQ(word(autoRead, io == 0xFFu ? 6u : 2u), 0u) << "the empty socket's register";
+  }
+}
+
+TEST(SnesController, SelectingTheOtherPairDropsBitSevenAndLatchesTheCountersAsBefore) {
+  // Port 2's C and D are selected by taking $4201 bit 7 low, which is also the
+  // PPU's counter-latch line: its fall latches the counters, so $213F reports the
+  // latch. With the bit left high nothing is latched.
+  for (const std::uint8_t io : {std::uint8_t{0x7Fu}, std::uint8_t{0xFFu}}) {
+    Program p;
+    writeIo(p, io);
+    p.insert(p.end(), {0xADu, 0x3Fu, 0x21u, 0x8Du, 0x30u, 0x00u});  // LDA $213F / STA $0030
+    strobeHigh(p);
+    strobeLow(p);
+    readInto(p, 0x4017u, 1, 0x10u);
+    Snes m = machineRunning(p);
+    m.setMultitap(JoypadPort::Two, fourPads());
+    runToStop(m);
+    if (io == 0x7Fu) {
+      EXPECT_NE(m.state().wram[0x30u] & 0x40u, 0u) << "the counters were latched";
+      EXPECT_EQ(lineOne(m, 0x10u), wireBit(kSocketC, 0));
+      EXPECT_EQ(lineTwo(m, 0x10u), wireBit(kSocketD, 0));
+    } else {
+      EXPECT_EQ(m.state().wram[0x30u] & 0x40u, 0u) << "nothing latched";
+      EXPECT_EQ(lineOne(m, 0x10u), wireBit(kSocketA, 0));
+      EXPECT_EQ(lineTwo(m, 0x10u), wireBit(kSocketB, 0));
+    }
+  }
+}
+
+TEST(SnesController, SetJoypadReplacesAMultitapAndTheKindFollows) {
+  Snes m = stoppedMachine(false);
+  EXPECT_EQ(m.portKind(JoypadPort::One), PortKind::Empty) << "the machine starts with nothing";
+  EXPECT_EQ(m.portKind(JoypadPort::Two), PortKind::Empty);
+  m.setMultitap(JoypadPort::Two, fourPads());
+  EXPECT_EQ(m.portKind(JoypadPort::Two), PortKind::Multitap);
+  EXPECT_EQ(m.portKind(JoypadPort::One), PortKind::Empty) << "the other port is left alone";
+  m.setJoypad(JoypadPort::Two, kSocketC);
+  EXPECT_EQ(m.portKind(JoypadPort::Two), PortKind::Pad);
+  EXPECT_EQ(m.joypad(JoypadPort::Two), std::optional<Joypad>(kSocketC));
+  for (std::size_t s = 1; s < 4; ++s) {
+    EXPECT_FALSE(m.state().pads[1][s].has_value()) << "socket " << s << " is emptied";
+  }
+  m.setMultitap(JoypadPort::Two, fourPads());
+  m.setJoypad(JoypadPort::Two, std::nullopt);
+  EXPECT_EQ(m.portKind(JoypadPort::Two), PortKind::Empty);
+  for (std::size_t s = 0; s < 4; ++s) EXPECT_FALSE(m.state().pads[1][s].has_value()) << s;
+  m.setJoypad(JoypadPort::One, kSocketA);
+  m.setMultitap(JoypadPort::One, Multitap{});
+  EXPECT_EQ(m.portKind(JoypadPort::One), PortKind::Multitap) << "a multitap replaces a pad, even an empty one";
+  EXPECT_FALSE(m.joypad(JoypadPort::One).has_value());
+}
+
+TEST(SnesController, JoypadAnswersNothingAndMultitapAnswersEmptiesWhereTheOtherKindStands) {
+  Snes m = stoppedMachine(false);
+  m.setJoypad(JoypadPort::One, kSocketA);
+  m.setMultitap(JoypadPort::Two, fourPads());
+  EXPECT_EQ(m.joypad(JoypadPort::One), std::optional<Joypad>(kSocketA));
+  EXPECT_EQ(m.multitap(JoypadPort::One), Multitap{}) << "a pad's port answers four empty sockets";
+  EXPECT_FALSE(m.joypad(JoypadPort::Two).has_value()) << "a multitap's port answers no pad";
+  EXPECT_EQ(m.multitap(JoypadPort::Two), fourPads());
+  m.setJoypad(JoypadPort::One, std::nullopt);
+  EXPECT_FALSE(m.joypad(JoypadPort::One).has_value());
+  EXPECT_EQ(m.multitap(JoypadPort::One), Multitap{});
+}
+
+TEST(SnesController, TheMultitapIsPartOfTheSnapshot) {
+  Snes m = stoppedMachine(true);
+  m.setMultitap(JoypadPort::Two, fourPads());
+  const SnesState snapshot = m.state();
+
+  Snes other = stoppedMachine(true);
+  EXPECT_EQ(other.portKind(JoypadPort::Two), PortKind::Empty);
+  other.restore(snapshot);
+  EXPECT_EQ(other.portKind(JoypadPort::Two), PortKind::Multitap);
+  EXPECT_EQ(other.multitap(JoypadPort::Two), fourPads());
+  other.run(230u * kLine);
+  EXPECT_EQ(word(other, 2u), kSocketA.bits());
+  EXPECT_EQ(word(other, 6u), kSocketB.bits());
+}
+
+TEST(SnesController, ResetKeepsTheMultitapAndItsPads) {
+  Program p;
+  writeIo(p, 0x7Fu);
+  strobeHigh(p);
+  strobeLow(p);
+  readInto(p, 0x4017u, 4, 0x10u);
+  Snes m = machineRunning(p);
+  m.setMultitap(JoypadPort::Two, fourPads());
+  m.step();
+  m.reset();
+  EXPECT_EQ(m.portKind(JoypadPort::Two), PortKind::Multitap);
+  EXPECT_EQ(m.multitap(JoypadPort::Two), fourPads());
+  runToStop(m);
+  for (int i = 0; i < 4; ++i) {
+    const auto at = 0x10u + static_cast<std::size_t>(i);
+    EXPECT_EQ(lineOne(m, at), wireBit(kSocketC, i)) << "C, bit " << i;
+    EXPECT_EQ(lineTwo(m, at), wireBit(kSocketD, i)) << "D, bit " << i;
+  }
 }
 
 }  // namespace

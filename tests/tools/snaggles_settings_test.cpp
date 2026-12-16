@@ -1,6 +1,6 @@
 // Snaggles's settings: the file's form and its defaults, a line that does not
-// read, the window's size, full screen, the pixel shape and the interface size, the
-// run options a game takes from the settings, the launch's command line over them
+// read, the window's size, full screen, the pixel shape and the interface size,
+// what is in each controller port, the run options a game takes from the settings, the launch's command line over them
 // and what of it is written, and the recent list.
 
 #include <algorithm>
@@ -43,6 +43,7 @@ Settings everyChanged() {
   s.mapping = "/maps/mine.snagpad";
   s.replay = Replay::Folder;
   s.replayPath = "/runs/inputs";
+  s.ports = {player::PortSetting::None, player::PortSetting::Multitap};
   s.record = true;
   s.recordFolder = "/recordings/with spaces";
   s.pictureThread = true;
@@ -77,6 +78,7 @@ TEST(SnagglesSettings, TheDefaultsAreTheRunOptions) {
   EXPECT_EQ(o.inputPath, defaults.inputPath);
   EXPECT_EQ(o.inputDir, defaults.inputDir);
   EXPECT_EQ(o.configPath, defaults.configPath);
+  EXPECT_EQ(o.ports, defaults.ports);
   EXPECT_EQ(o.regionName, defaults.regionName);
   EXPECT_EQ(o.vsync, defaults.vsync);
   EXPECT_EQ(o.unthrottled, defaults.unthrottled);
@@ -118,6 +120,9 @@ TEST(SnagglesSettings, TheDefaultFileIsTheForm) {
             "mapping = automatic\n"
             "replay = off\n"
             "replay path =\n"
+            "[input]\n"
+            "port 1 = automatic\n"
+            "port 2 = automatic\n"
             "[recording]\n"
             "record = off\n"
             "folder =\n"
@@ -161,6 +166,7 @@ TEST(SnagglesSettings, AFileRoundTrips) {
   EXPECT_NE(text.find("files = 0.25\n"), std::string::npos);
   EXPECT_NE(text.find("snapshots = 20.000000001\n"), std::string::npos);
   EXPECT_NE(text.find("folder = /recordings/with spaces\n"), std::string::npos);
+  EXPECT_NE(text.find("[input]\nport 1 = none\nport 2 = multitap\n[recording]\n"), std::string::npos);
   EXPECT_NE(text.find("attached = on\nx = 12.5\ny = 40\nin game x = 300.25\nin game y = 8\ncollapsed = on\n"), std::string::npos);
   EXPECT_NE(text.find("game = /games/one.sfc\ndisassembly = /work/One Disasm\n"), std::string::npos);
   // Every value is the same with spaces around it and Windows line ends.
@@ -195,6 +201,9 @@ TEST(SnagglesSettings, ALineThatDoesNotReadLeavesTheDefault) {
       "this line has no equals sign\n"
       "[controls]\n"
       "replay = maybe\n"
+      "[input]\n"
+      "port 1 = pad\n"
+      "port 2 = Multitap\n"
       "[recording]\n"
       "record = yes\n"
       "[performance]\n"
@@ -305,6 +314,61 @@ TEST(SnagglesSettings, AScaleOnTheCommandLineReplacesAKeptSize) {
   EXPECT_EQ(plain.windowWidth, std::optional<float>(900.0f));
 }
 
+TEST(SnagglesSettings, ThePortKindsAreReadAndWritten) {
+  // Each kind on each port, read as the file writes it.
+  const std::vector<std::pair<std::string, player::PortSetting>> kinds{
+      {"automatic", player::PortSetting::Automatic},
+      {"controller", player::PortSetting::Controller},
+      {"multitap", player::PortSetting::Multitap},
+      {"none", player::PortSetting::None}};
+  for (const auto& [name, kind] : kinds) {
+    Settings s;
+    s.ports[1] = kind;
+    EXPECT_NE(writeSettings(s).find("[input]\nport 1 = automatic\nport 2 = " + name + "\n"), std::string::npos)
+        << name;
+    const Settings read = parseSettings("[input]\nport 1 = " + name + "\n");
+    EXPECT_EQ(read.ports[0], kind) << name;
+    EXPECT_EQ(read.ports[1], player::PortSetting::Automatic) << name;
+  }
+  // The lines belong to `[input]`.
+  EXPECT_EQ(parseSettings("[controls]\nport 2 = multitap\n").ports[1], player::PortSetting::Automatic);
+
+  // A port's kind changes only itself.
+  Settings before;
+  Settings after = before;
+  after.ports[0] = player::PortSetting::Controller;
+  Launch none;
+  Settings saved;
+  takeChanges(saved, none, before, after);
+  Settings expected;
+  expected.ports[0] = player::PortSetting::Controller;
+  EXPECT_EQ(saved, expected);
+
+  // The command line's port is shown and run with, never written, and stands while
+  // the person changes the other port.
+  const player::CommandLine line = commandLine({"game.sfc", "--port2", "multitap"});
+  Launch launch = launchOf(line);
+  EXPECT_EQ(launch.given, std::vector<Setting>{Setting::Port2});
+  Settings kept;
+  const Settings shown = overlay(kept, launch);
+  EXPECT_EQ(shown.ports[1], player::PortSetting::Multitap);
+  EXPECT_EQ(applyCommandLine(shown, line).ports[1], player::PortSetting::Multitap);
+  EXPECT_NE(writeSettings(kept).find("port 2 = automatic\n"), std::string::npos);
+  Settings changed = shown;
+  changed.ports[0] = player::PortSetting::None;
+  takeChanges(kept, launch, shown, changed);
+  EXPECT_EQ(kept.ports[0], player::PortSetting::None);
+  EXPECT_EQ(kept.ports[1], player::PortSetting::Automatic);
+  EXPECT_EQ(launch.given, std::vector<Setting>{Setting::Port2});
+  EXPECT_EQ(overlay(kept, launch).ports[1], player::PortSetting::Multitap);
+  // Changing the command line's port makes it the person's.
+  Settings chosen = overlay(kept, launch);
+  chosen.ports[1] = player::PortSetting::Controller;
+  takeChanges(kept, launch, overlay(kept, launch), chosen);
+  EXPECT_EQ(kept.ports[1], player::PortSetting::Controller);
+  EXPECT_TRUE(launch.given.empty());
+}
+
 TEST(SnagglesSettings, TheRunOptionsFollowTheSettings) {
   const Settings s = everyChanged();
   const player::RunOptions o = runOptionsFor(s, "/games/two.sfc", std::nullopt);
@@ -313,6 +377,8 @@ TEST(SnagglesSettings, TheRunOptionsFollowTheSettings) {
   EXPECT_EQ(o.inputPath, "");
   EXPECT_EQ(o.inputDir, "/runs/inputs");
   EXPECT_EQ(o.configPath, "/maps/mine.snagpad");
+  EXPECT_EQ(o.ports[0], player::PortSetting::None);
+  EXPECT_EQ(o.ports[1], player::PortSetting::Multitap);
   EXPECT_EQ(o.regionName, "pal");
   EXPECT_EQ(o.vsync, player::Vsync::Off);
   EXPECT_EQ(o.interlace, player::Interlace::Bob);

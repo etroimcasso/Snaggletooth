@@ -1,9 +1,13 @@
 // The player's input: the pad vocabulary, the mapping a configuration resolves to,
-// which port a controller takes, and the run recorded as a script. None of it opens
-// a device — a pad's state is a value handed in, and the letters a pad prints are
-// reported by whoever owns it — so every case here runs on every platform.
+// which port a controller takes, and the run recorded as a script; the rates a run
+// is held to, the ratio the sound follows its queue at, and how the game's thread
+// is scheduled. None of it opens a device — a pad's state is a value handed in, and
+// the letters a pad prints are reported by whoever owns it — so every case here runs
+// on every platform; the time-constraint policy is macOS's, and its case skips
+// elsewhere.
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <fstream>
@@ -12,6 +16,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -20,6 +25,8 @@
 #include "player/display.h"
 #include "player/pad_config.h"
 #include "player/pads.h"
+#include "player/sound_follow.h"
+#include "player/thread_schedule.h"
 #include "rom/input_script.h"
 
 namespace snaggletooth::player {
@@ -88,6 +95,20 @@ std::string held(const Joypad& pad) {
   }
   return out.empty() ? "nothing" : out;
 }
+
+// A port holding `pad`, or an empty port where it is nothing.
+disasm::PortState portHolding(const std::optional<Joypad>& pad) {
+  if (!pad) return disasm::PortState{};
+  return disasm::PortState{.kind = PortKind::Pad, .pads = {pad, std::nullopt, std::nullopt, std::nullopt}};
+}
+
+// The two ports holding a pad each, or nothing.
+PortsHeld padsIn(const std::optional<Joypad>& one, const std::optional<Joypad>& two) {
+  return PortsHeld{.one = portHolding(one), .two = portHolding(two)};
+}
+
+// A socket: slot 0 is the port itself, 1 to 3 sockets B to D.
+Socket at(JoypadPort port, std::uint8_t slot = 0) { return Socket{.port = port, .slot = slot}; }
 
 }  // namespace
 
@@ -201,7 +222,7 @@ TEST(PlayerPads, TheLeftStickPastTheThresholdIsADirection) {
 
 TEST(PlayerPads, TheKeyboardDefaultMapsTheSnesLayoutByPosition) {
   const KeyboardMap map = defaultKeyboard();
-  EXPECT_EQ(map.port, JoypadPort::One);
+  EXPECT_EQ(map.port, at(JoypadPort::One));
   const std::map<std::string, std::string> expected{
       {"z", "b"},   {"x", "a"},           {"a", "y"},    {"s", "x"},
       {"q", "l"},   {"w", "r"},           {"return", "start"}, {"backspace", "select"},
@@ -263,25 +284,163 @@ TEST(PlayerPads, AKeyHeldWithAModifierIsNotThatKey) {
 
 TEST(PlayerPads, ThePortsFillAsPadsArePluggedIn) {
   PortAssignment ports;
-  EXPECT_EQ(ports.plug(10, PortChoice::Auto), JoypadPort::One);
-  EXPECT_EQ(ports.plug(20, PortChoice::Auto), JoypadPort::Two);
+  EXPECT_EQ(ports.plug(10, PortChoice::Auto), at(JoypadPort::One));
+  EXPECT_EQ(ports.plug(20, PortChoice::Auto), at(JoypadPort::Two));
   EXPECT_FALSE(ports.plug(30, PortChoice::Auto).has_value()) << "a third is left idle";
-  EXPECT_EQ(ports.on(JoypadPort::One), 10);
-  EXPECT_EQ(ports.on(JoypadPort::Two), 20);
+  EXPECT_EQ(ports.on(at(JoypadPort::One)), 10);
+  EXPECT_EQ(ports.on(at(JoypadPort::Two)), 20);
 
   ports.unplug(20);
-  EXPECT_FALSE(ports.on(JoypadPort::Two).has_value());
-  EXPECT_EQ(ports.plug(30, PortChoice::Auto), JoypadPort::Two)
+  EXPECT_FALSE(ports.on(at(JoypadPort::Two)).has_value());
+  EXPECT_EQ(ports.plug(30, PortChoice::Auto), at(JoypadPort::Two))
       << "the next takes the port that came free, not the one still held";
-  EXPECT_EQ(ports.on(JoypadPort::One), 10);
+  EXPECT_EQ(ports.on(at(JoypadPort::One)), 10);
 }
 
 TEST(PlayerPads, APinnedPortIsTakenBeforeAnAutoOne) {
   PortAssignment ports;
-  EXPECT_EQ(ports.plug(10, PortChoice::Two), JoypadPort::Two) << "even as the first in";
-  EXPECT_EQ(ports.plug(20, PortChoice::Auto), JoypadPort::One);
+  EXPECT_EQ(ports.plug(10, PortChoice::Two), at(JoypadPort::Two)) << "even as the first in";
+  EXPECT_EQ(ports.plug(20, PortChoice::Auto), at(JoypadPort::One));
   EXPECT_FALSE(ports.plug(30, PortChoice::Two).has_value()) << "its port is taken";
-  EXPECT_EQ(ports.plug(10, PortChoice::Two), JoypadPort::Two) << "one already in keeps its port";
+  EXPECT_EQ(ports.plug(10, PortChoice::Two), at(JoypadPort::Two)) << "one already in keeps its port";
+}
+
+TEST(PlayerPads, EveryPortChoiceReadsAndWritesItsName) {
+  const std::pair<PortChoice, std::string> named[] = {
+      {PortChoice::Auto, "auto"}, {PortChoice::One, "1"},  {PortChoice::Two, "2"},
+      {PortChoice::OneB, "1b"},   {PortChoice::OneC, "1c"}, {PortChoice::OneD, "1d"},
+      {PortChoice::TwoB, "2b"},   {PortChoice::TwoC, "2c"}, {PortChoice::TwoD, "2d"},
+  };
+  for (const auto& [choice, name] : named) {
+    EXPECT_EQ(portChoiceName(choice), name);
+    EXPECT_EQ(portChoiceFromName(name), choice) << name;
+  }
+  EXPECT_EQ(portChoiceFromName("1a"), PortChoice::One) << "socket A is the port itself";
+  EXPECT_EQ(portChoiceFromName("2A"), PortChoice::Two);
+  EXPECT_EQ(portChoiceFromName(" 2D "), PortChoice::TwoD) << "any case, spaces trimmed";
+  EXPECT_EQ(portChoiceFromName("AUTO"), PortChoice::Auto);
+  for (const char* word : {"", "0", "3", "1e", "2ab", "a", "both"}) {
+    EXPECT_FALSE(portChoiceFromName(word).has_value()) << word;
+  }
+
+  EXPECT_EQ(pinnedSocket(PortChoice::Auto), std::nullopt);
+  EXPECT_EQ(pinnedSocket(PortChoice::One), at(JoypadPort::One));
+  EXPECT_EQ(pinnedSocket(PortChoice::OneD), at(JoypadPort::One, 3));
+  EXPECT_EQ(pinnedSocket(PortChoice::TwoB), at(JoypadPort::Two, 1));
+  EXPECT_EQ(socketName(at(JoypadPort::One)), "1");
+  EXPECT_EQ(socketName(at(JoypadPort::Two)), "2");
+  EXPECT_EQ(socketName(at(JoypadPort::Two, 2)), "2c");
+  EXPECT_EQ(socketName(at(JoypadPort::One, 1)), "1b");
+
+  const std::pair<PortSetting, std::string> kinds[] = {
+      {PortSetting::Automatic, "automatic"},
+      {PortSetting::Controller, "controller"},
+      {PortSetting::Multitap, "multitap"},
+      {PortSetting::None, "none"},
+  };
+  for (const auto& [kind, name] : kinds) {
+    EXPECT_EQ(portSettingName(kind), name);
+    EXPECT_EQ(portSettingFromName(name), kind) << name;
+  }
+  EXPECT_EQ(portSettingFromName("Multitap"), PortSetting::Multitap);
+  EXPECT_FALSE(portSettingFromName("auto").has_value());
+}
+
+TEST(PlayerPads, AMultitapsSocketsFillInOrderAfterPortOne) {
+  PortAssignment ports;
+  ports.setKinds({PortSetting::Automatic, PortSetting::Multitap});
+  EXPECT_EQ(ports.plug(10, PortChoice::Auto), at(JoypadPort::One));
+  EXPECT_EQ(ports.plug(20, PortChoice::Auto), at(JoypadPort::Two, 0));
+  EXPECT_EQ(ports.plug(30, PortChoice::Auto), at(JoypadPort::Two, 1));
+  EXPECT_EQ(ports.plug(40, PortChoice::Auto), at(JoypadPort::Two, 2));
+  EXPECT_EQ(ports.plug(50, PortChoice::Auto), at(JoypadPort::Two, 3));
+  EXPECT_FALSE(ports.plug(60, PortChoice::Auto).has_value()) << "a sixth is left idle";
+  EXPECT_EQ(ports.on(at(JoypadPort::Two, 2)), 40);
+  EXPECT_EQ(ports.socketOf(50), at(JoypadPort::Two, 3));
+  EXPECT_FALSE(ports.socketOf(60).has_value());
+  EXPECT_FALSE(ports.on(at(JoypadPort::One, 1)).has_value()) << "port 1 holds no multitap";
+
+  ports.unplug(30);
+  EXPECT_FALSE(ports.on(at(JoypadPort::Two, 1)).has_value());
+  EXPECT_EQ(ports.plug(70, PortChoice::Auto), at(JoypadPort::Two, 1)) << "the next takes the socket that came free";
+
+  PortAssignment both;
+  both.setKinds({PortSetting::Multitap, PortSetting::Multitap});
+  for (int pad = 0; pad < 8; ++pad) {
+    const Socket expected = at(pad < 4 ? JoypadPort::One : JoypadPort::Two, static_cast<std::uint8_t>(pad % 4));
+    EXPECT_EQ(both.plug(pad, PortChoice::Auto), expected) << pad;
+  }
+  EXPECT_FALSE(both.plug(8, PortChoice::Auto).has_value()) << "eight with two multitaps";
+
+  PortAssignment none;
+  none.setKinds({PortSetting::None, PortSetting::Controller});
+  EXPECT_EQ(none.plug(1, PortChoice::Auto), at(JoypadPort::Two)) << "an empty port offers no socket";
+  EXPECT_FALSE(none.plug(2, PortChoice::One).has_value());
+}
+
+TEST(PlayerPads, APinnedSocketWaitsForItsMultitap) {
+  PortAssignment ports;
+  EXPECT_FALSE(ports.plug(10, PortChoice::TwoC).has_value()) << "socket C is not there: no multitap";
+  EXPECT_EQ(ports.plug(20, PortChoice::Auto), at(JoypadPort::One)) << "the idle one holds nothing";
+  EXPECT_EQ(ports.plug(30, PortChoice::Two), at(JoypadPort::Two)) << "a plain 2 is the port";
+  EXPECT_FALSE(ports.socketOf(10).has_value());
+  ports.setKinds({PortSetting::Automatic, PortSetting::Multitap});
+  EXPECT_EQ(ports.socketOf(10), at(JoypadPort::Two, 2)) << "seated once the multitap is in";
+  EXPECT_EQ(ports.socketOf(30), at(JoypadPort::Two, 0)) << "a plain 2 is the multitap's socket A";
+  EXPECT_FALSE(ports.plug(40, PortChoice::TwoC).has_value()) << "its socket is taken";
+  EXPECT_EQ(ports.plug(10, PortChoice::TwoC), at(JoypadPort::Two, 2)) << "one already in keeps its socket";
+}
+
+TEST(PlayerPads, AKindChangeReseatsEveryControllerInArrivalOrder) {
+  PortAssignment ports;
+  EXPECT_EQ(ports.plug(10, PortChoice::Auto), at(JoypadPort::One));
+  EXPECT_EQ(ports.plug(20, PortChoice::Auto), at(JoypadPort::Two));
+  EXPECT_FALSE(ports.plug(30, PortChoice::Auto).has_value());
+  EXPECT_FALSE(ports.plug(40, PortChoice::Auto).has_value());
+
+  // A multitap appears in port 2: the two idle ones take sockets, in the order they arrived.
+  ports.setKinds({PortSetting::Automatic, PortSetting::Multitap});
+  EXPECT_EQ(ports.socketOf(10), at(JoypadPort::One));
+  EXPECT_EQ(ports.socketOf(20), at(JoypadPort::Two, 0));
+  EXPECT_EQ(ports.socketOf(30), at(JoypadPort::Two, 1));
+  EXPECT_EQ(ports.socketOf(40), at(JoypadPort::Two, 2));
+
+  // Port 1 is set to hold nothing: its controller moves to the first socket free.
+  ports.setKinds({PortSetting::None, PortSetting::Multitap});
+  EXPECT_EQ(ports.socketOf(10), at(JoypadPort::Two, 0));
+  EXPECT_EQ(ports.socketOf(20), at(JoypadPort::Two, 1));
+  EXPECT_EQ(ports.socketOf(30), at(JoypadPort::Two, 2));
+  EXPECT_EQ(ports.socketOf(40), at(JoypadPort::Two, 3));
+
+  // The multitap goes: one socket is left, and the rest wait, idle.
+  ports.setKinds({PortSetting::Automatic, PortSetting::Controller});
+  EXPECT_EQ(ports.socketOf(10), at(JoypadPort::One));
+  EXPECT_EQ(ports.socketOf(20), at(JoypadPort::Two));
+  EXPECT_FALSE(ports.socketOf(30).has_value());
+  EXPECT_FALSE(ports.socketOf(40).has_value());
+  EXPECT_EQ(ports.kinds(), (std::array<PortSetting, 2>{PortSetting::Automatic, PortSetting::Controller}));
+}
+
+TEST(PlayerPads, WhatAPortHoldsUnderEachKind) {
+  const Joypad b{.b = true};
+  const Joypad start{.start = true};
+  const std::array<std::optional<Joypad>, 4> nothing{};
+  const std::array<std::optional<Joypad>, 4> first{b, std::nullopt, std::nullopt, std::nullopt};
+  const std::array<std::optional<Joypad>, 4> twoOf{std::nullopt, start, std::nullopt, b};
+
+  EXPECT_EQ(portState(PortSetting::Automatic, nothing), disasm::PortState{}) << "nothing drives it: empty";
+  EXPECT_EQ(portState(PortSetting::Automatic, first), portHolding(b));
+  EXPECT_EQ(portState(PortSetting::Automatic, twoOf), disasm::PortState{}) << "only slot 0 counts";
+
+  EXPECT_EQ(portState(PortSetting::Controller, nothing), portHolding(Joypad{})) << "a pad, nothing pressed";
+  EXPECT_EQ(portState(PortSetting::Controller, first), portHolding(b));
+
+  EXPECT_EQ(portState(PortSetting::None, nothing), disasm::PortState{});
+  EXPECT_EQ(portState(PortSetting::None, first), disasm::PortState{}) << "whatever is plugged in";
+
+  EXPECT_EQ(portState(PortSetting::Multitap, nothing), (disasm::PortState{.kind = PortKind::Multitap, .pads = {}}));
+  EXPECT_EQ(portState(PortSetting::Multitap, twoOf), (disasm::PortState{.kind = PortKind::Multitap, .pads = twoOf}));
+  EXPECT_EQ(portState(PortSetting::Multitap, first), (disasm::PortState{.kind = PortKind::Multitap, .pads = first}));
 }
 
 // ---- the configuration -------------------------------------------------------------
@@ -597,26 +756,191 @@ TEST(PlayerConfig, AKeyUnderHotkeysThatIsNeitherIsRefusedNamingBoth) {
   EXPECT_EQ(error.find("line 3"), 0u);
 }
 
+TEST(PlayerConfig, ThePortWordsAreTheEleven) {
+  const std::string error = refusal("[gamepad sony]\nport = 3\n");
+  EXPECT_EQ(error, "line 2: `3` is not a port; they are auto, 1, 2, and a multitap's sockets 1a to 1d and 2a to 2d");
+  for (const char* word : {"auto", "1", "2", "1a", "1b", "1c", "1d", "2a", "2b", "2c", "2D"}) {
+    const PadConfig config = parsed(std::string("[gamepad sony]\nport = ") + word + "\n");
+    EXPECT_EQ(config.families.at(PadFamily::Sony).port, portChoiceFromName(word)) << word;
+  }
+  EXPECT_EQ(refusal("[gamepad sony]\nport = 2b\n[gamepad xbox]\nport = 2B\n"),
+            "`[gamepad sony]` and `[gamepad xbox]` are both pinned to socket 2b");
+  EXPECT_EQ(refusal("[gamepad sony]\nport = 2a\n[gamepad xbox]\nport = 2\n"),
+            "`[gamepad sony]` and `[gamepad xbox]` are both pinned to port 2")
+      << "2a is port 2";
+  EXPECT_EQ(parsed("[gamepad sony]\nport = 2b\n[gamepad xbox]\nport = 2c\n").families.size(), 2u);
+}
+
+TEST(PlayerConfig, TheKeyboardTakesASocket) {
+  const std::string keys12 =
+      "b = z\ny = a\nselect = backspace\nstart = return\nup = up\ndown = down\n"
+      "left = left\nright = right\na = x\nx = s\nl = q\nr = w\n";
+  PadConfig whole = parsed("[keyboard]\nport = 2C\n" + keys12);
+  EXPECT_EQ(whole.keyboard.port, PortChoice::TwoC);
+  fillFrom(whole, theDefault());
+  std::string error;
+  const std::optional<KeyboardMap> keys = resolveKeyboard(whole, numberFor, error);
+  ASSERT_TRUE(keys.has_value()) << error;
+  EXPECT_EQ(keys->port, at(JoypadPort::Two, 2));
+  whole.keyboard.port = PortChoice::Two;
+  EXPECT_EQ(resolveKeyboard(whole, numberFor, error)->port, at(JoypadPort::Two));
+
+  EXPECT_NE(refusal("[keyboard]\nport = auto\n").find(
+                "the keyboard is on a port or a socket of its own; it is 1, 2 or 1a to 2d, never auto"),
+            std::string::npos);
+  const std::string pinned = refusal("[keyboard]\nport = 1b\n" + keys12 + "[gamepad sony]\nport = 1b\n");
+  EXPECT_EQ(pinned, "`[gamepad sony]` and `[keyboard]` are both pinned to socket 1b");
+}
+
+namespace {
+
+// A configuration with every field the default leaves alone given something.
+PadConfig everyFieldChanged() {
+  PadConfig config = theDefault();
+  config.keyboard.port = PortChoice::TwoC;
+  config.keyboard.keys[static_cast<std::size_t>(Button::B)] = {"z", "space"};
+  config.keyboard.keys[static_cast<std::size_t>(Button::Start)] = {"Keypad Enter"};
+  config.gamepad.port = PortChoice::OneB;
+  config.gamepad.sources[static_cast<std::size_t>(Button::L)] = {
+      *padSourceFromName("left trigger"), *padSourceFromName("left stick click")};
+  GamepadSection sony;
+  sony.port = PortChoice::TwoD;
+  sony.given[static_cast<std::size_t>(Button::A)] = true;
+  sony.sources[static_cast<std::size_t>(Button::A)] = {*padSourceFromName("a"), *padSourceFromName("right stick up")};
+  config.families[PadFamily::Sony] = sony;
+  GamepadSection unknown;
+  unknown.port = PortChoice::Auto;
+  config.families[PadFamily::Unknown] = unknown;
+  config.hotkeys.reset = {ChordName{.modifiers = static_cast<std::uint8_t>(kModifierCmd | kModifierShift), .key = "r"},
+                          ChordName{.modifiers = 0, .key = "f9"}};
+  config.hotkeys.pause = {ChordName{.modifiers = static_cast<std::uint8_t>(kModifierCtrl | kModifierAlt), .key = "p"}};
+  return config;
+}
+
+}  // namespace
+
+TEST(PlayerConfig, TheWriterRoundTripsTheDefaultAndEveryChangedField) {
+  const std::string written = writePadConfig(theDefault());
+  EXPECT_EQ(written,
+            "# Your controller mapping. Snaggles writes this file; Settings > Controls changes it.\n"
+            "\n[keyboard]\nport = 1\n"
+            "b = z\ny = a\nselect = backspace\nstart = return\nup = up\ndown = down\n"
+            "left = left\nright = right\na = x\nx = s\nl = q\nr = w\n"
+            "\n[gamepad]\nport = auto\n"
+            "b = south\ny = west\nselect = back\nstart = start\nup = dpad up, left stick up\n"
+            "down = dpad down, left stick down\nleft = dpad left, left stick left\n"
+            "right = dpad right, left stick right\na = east\nx = north\nl = left shoulder\n"
+            "r = right shoulder\n"
+            "\n[gamepad gamecube]\nb = b\ny = y\na = a\nx = x\nl = left trigger\nr = right trigger\n"
+            "\n[hotkeys]\nreset = cmdorctrl+r\npause = cmdorctrl+p\n");
+  EXPECT_EQ(parsed(written), theDefault());
+
+  const PadConfig changed = everyFieldChanged();
+  const std::string changedText = writePadConfig(changed);
+  EXPECT_NE(changedText.find("\n[keyboard]\nport = 2c\nb = z, space\n"), std::string::npos) << changedText;
+  EXPECT_NE(changedText.find("\nstart = Keypad Enter\n"), std::string::npos) << changedText;
+  EXPECT_NE(changedText.find("\n[gamepad]\nport = 1b\n"), std::string::npos) << changedText;
+  EXPECT_NE(changedText.find("\nl = left trigger, left stick click\n"), std::string::npos) << changedText;
+  EXPECT_NE(changedText.find("\n[gamepad sony]\nport = 2d\na = a, right stick up\n\n[gamepad gamecube]\n"),
+            std::string::npos)
+      << "the families in their own order: " << changedText;
+  EXPECT_NE(changedText.find("\n[gamepad unknown]\nport = auto\n\n[hotkeys]\n"), std::string::npos) << changedText;
+  EXPECT_NE(changedText.find("\nreset = cmd+shift+r, f9\npause = ctrl+alt+p\n"), std::string::npos)
+      << changedText;
+  EXPECT_EQ(parsed(changedText), changed);
+
+  PadConfig sparse;
+  sparse.hotkeys.pause = {ChordName{.modifiers = kModifierCmdOrCtrl, .key = "p"}};
+  sparse.hotkeys.pauseGiven = true;
+  EXPECT_EQ(writePadConfig(sparse),
+            "# Your controller mapping. Snaggles writes this file; Settings > Controls changes it.\n"
+            "\n[hotkeys]\npause = cmdorctrl+p\n")
+      << "a section the configuration does not have is not written";
+  EXPECT_EQ(parsed(writePadConfig(sparse)), sparse);
+  EXPECT_EQ(parsed(writePadConfig(PadConfig{})), PadConfig{});
+}
+
+TEST(PlayerConfig, TheWriterAndTheParserAgreeOnEverySourceAndChordName) {
+  std::size_t sources = 0;
+  const auto roundTrips = [](const PadSource& source) {
+    PadConfig config = theDefault();
+    config.gamepad.sources[static_cast<std::size_t>(Button::X)] = {source};
+    return parsed(writePadConfig(config)) == config;
+  };
+  for (std::size_t b = 0; b < kPadButtonCount; ++b) {
+    const PadSource source{.kind = PadSource::Kind::Button,
+                           .button = static_cast<PadButton>(b),
+                           .axis = PadAxis::LeftX,
+                           .label = FaceLabel::None};
+    EXPECT_TRUE(roundTrips(source)) << padSourceName(source);
+    ++sources;
+  }
+  for (std::size_t a = 0; a < kPadAxisCount; ++a) {
+    for (const PadSource::Kind kind : {PadSource::Kind::AxisHigh, PadSource::Kind::AxisLow}) {
+      const PadSource source{
+          .kind = kind, .button = PadButton::South, .axis = static_cast<PadAxis>(a), .label = FaceLabel::None};
+      if (padSourceName(source).empty()) continue;  // a trigger has no negative direction
+      EXPECT_TRUE(roundTrips(source)) << padSourceName(source);
+      ++sources;
+    }
+  }
+  for (const FaceLabel label : {FaceLabel::A, FaceLabel::B, FaceLabel::X, FaceLabel::Y}) {
+    const PadSource source{
+        .kind = PadSource::Kind::Label, .button = PadButton::South, .axis = PadAxis::LeftX, .label = label};
+    EXPECT_TRUE(roundTrips(source)) << padSourceName(source);
+    ++sources;
+  }
+  EXPECT_EQ(sources, 29u) << "every phrase the file reads";
+
+  for (unsigned modifiers = 0; modifiers < 32; ++modifiers) {
+    PadConfig config = theDefault();
+    config.hotkeys.reset = {ChordName{.modifiers = static_cast<std::uint8_t>(modifiers), .key = "r"}};
+    EXPECT_EQ(parsed(writePadConfig(config)), config) << "modifiers " << modifiers;
+  }
+
+  for (const char* word : {"auto", "1", "2", "1b", "1c", "1d", "2b", "2c", "2d"}) {
+    PadConfig config = theDefault();
+    config.gamepad.port = portChoiceFromName(word);
+    EXPECT_EQ(parsed(writePadConfig(config)), config) << word;
+  }
+}
+
+TEST(PlayerConfig, WritingTheParseBackIsTheSameText) {
+  for (const PadConfig& config : {theDefault(), everyFieldChanged()}) {
+    const std::string once = writePadConfig(config);
+    EXPECT_EQ(writePadConfig(parsed(once)), once);
+  }
+  // A file a person wrote: comments, spacing, case and order are not kept.
+  const std::string theirs =
+      "# mine\n[HOTKEYS]\nPAUSE = Shift + F10   # stop\n[gamepad Sony]\nA = Left  Stick   Up\nport = 2B\n";
+  const std::string once = writePadConfig(parsed(theirs));
+  EXPECT_EQ(once,
+            "# Your controller mapping. Snaggles writes this file; Settings > Controls changes it.\n"
+            "\n[gamepad sony]\nport = 2b\na = left stick up\n"
+            "\n[hotkeys]\npause = shift+F10\n");
+  EXPECT_EQ(writePadConfig(parsed(once)), once);
+}
+
 // ---- the recording -----------------------------------------------------------------
 
 TEST(PlayerRecorder, ARecorderPlugsEveryPortAtFrameZero) {
   PadRecorder recorder;
-  recorder.frame(0u, Joypad{}, std::nullopt);
+  recorder.frame(0u, padsIn(Joypad{}, std::nullopt));
   EXPECT_EQ(writeInputScript(recorder.script()), "frame 0 1 none\nframe 0 2 unplugged\n");
 }
 
 TEST(PlayerRecorder, ARecorderWritesOnlyChanges) {
   PadRecorder recorder;
   const Joypad right{.right = true};
-  recorder.frame(0u, Joypad{}, std::nullopt);
-  recorder.frame(1u, Joypad{}, std::nullopt);
-  recorder.frame(2u, Joypad{}, std::nullopt);
+  recorder.frame(0u, padsIn(Joypad{}, std::nullopt));
+  recorder.frame(1u, padsIn(Joypad{}, std::nullopt));
+  recorder.frame(2u, padsIn(Joypad{}, std::nullopt));
   EXPECT_EQ(recorder.script().events.size(), 2u) << "nothing changed";
-  recorder.frame(3u, right, std::nullopt);
-  recorder.frame(4u, right, std::nullopt);
+  recorder.frame(3u, padsIn(right, std::nullopt));
+  recorder.frame(4u, padsIn(right, std::nullopt));
   EXPECT_EQ(recorder.script().events.size(), 3u);
-  recorder.frame(5u, right, Joypad{});          // a pad arrives on port two
-  recorder.frame(6u, std::nullopt, Joypad{});   // and the first is pulled out
+  recorder.frame(5u, padsIn(right, Joypad{}));          // a pad arrives on port two
+  recorder.frame(6u, padsIn(std::nullopt, Joypad{}));   // and the first is pulled out
   EXPECT_EQ(writeInputScript(recorder.script()),
             "frame 0 1 none\n"
             "frame 0 2 unplugged\n"
@@ -630,11 +954,11 @@ TEST(PlayerRecorder, AFrameToldAgainKeepsWhatItWasToldLast) {
   // frame 0's vertical blank begins; a pad pressed or plugged in between replaces
   // frame 0's line, and the script still reads back.
   PadRecorder recorder;
-  recorder.frame(0u, Joypad{}, std::nullopt);
-  recorder.frame(0u, Joypad{.a = true}, Joypad{});
-  recorder.frame(1u, Joypad{.a = true}, Joypad{});
-  recorder.frame(2u, Joypad{}, Joypad{});
-  recorder.frame(2u, Joypad{.b = true}, Joypad{});
+  recorder.frame(0u, padsIn(Joypad{}, std::nullopt));
+  recorder.frame(0u, padsIn(Joypad{.a = true}, Joypad{}));
+  recorder.frame(1u, padsIn(Joypad{.a = true}, Joypad{}));
+  recorder.frame(2u, padsIn(Joypad{}, Joypad{}));
+  recorder.frame(2u, padsIn(Joypad{.b = true}, Joypad{}));
   const std::string text = writeInputScript(recorder.script());
   EXPECT_EQ(text,
             "frame 0 1 a\n"
@@ -659,7 +983,7 @@ TEST(PlayerRecorder, ARecordedRunReplaysItself) {
   };
   PadRecorder recorder;
   for (std::uint32_t at = 0; at < run.size(); ++at) {
-    recorder.frame(at, run[at].first, run[at].second);
+    recorder.frame(at, padsIn(run[at].first, run[at].second));
   }
   const std::string text = writeInputScript(recorder.script());
   std::string error;
@@ -668,6 +992,83 @@ TEST(PlayerRecorder, ARecordedRunReplaysItself) {
   for (std::uint32_t at = 0; at < run.size(); ++at) {
     EXPECT_EQ(replay->padAt(JoypadPort::One, at), run[at].first) << "port 1 at frame " << at;
     EXPECT_EQ(replay->padAt(JoypadPort::Two, at), run[at].second) << "port 2 at frame " << at;
+  }
+  EXPECT_EQ(writeInputScript(*replay), text) << "writing the parse back is the same text";
+}
+
+TEST(PlayerRecorder, ARecorderWritesTheKindAndEverySocketAtFrameZero) {
+  PadRecorder recorder;
+  const disasm::PortState tap{.kind = PortKind::Multitap, .pads = {Joypad{}, std::nullopt, Joypad{.b = true}, std::nullopt}};
+  recorder.frame(0u, PortsHeld{.one = disasm::PortState{}, .two = tap});
+  EXPECT_EQ(writeInputScript(recorder.script()),
+            "frame 0 1 unplugged\n"
+            "frame 0 2 multitap\n"
+            "frame 0 2a none\n"
+            "frame 0 2b unplugged\n"
+            "frame 0 2c b\n"
+            "frame 0 2d unplugged\n");
+
+  // Frame 0 told again, as the player tells it: the port's lines are replaced in their place.
+  recorder.frame(0u, PortsHeld{.one = tap, .two = portHolding(Joypad{})});
+  EXPECT_EQ(writeInputScript(recorder.script()),
+            "frame 0 1 multitap\n"
+            "frame 0 1a none\n"
+            "frame 0 1b unplugged\n"
+            "frame 0 1c b\n"
+            "frame 0 1d unplugged\n"
+            "frame 0 2 none\n");
+  recorder.frame(1u, PortsHeld{.one = tap, .two = portHolding(Joypad{})});
+  EXPECT_EQ(recorder.script().events.size(), 6u) << "nothing changed";
+}
+
+TEST(PlayerRecorder, AMultitapThatAppearsMidRunWritesItsLineAndItsSockets) {
+  PadRecorder recorder;
+  disasm::PortState tap{.kind = PortKind::Multitap, .pads = {Joypad{}, Joypad{}, std::nullopt, std::nullopt}};
+  recorder.frame(0u, padsIn(Joypad{}, std::nullopt));
+  recorder.frame(1u, padsIn(Joypad{}, std::nullopt));
+  recorder.frame(2u, PortsHeld{.one = portHolding(Joypad{}), .two = tap});
+  tap.pads[1] = Joypad{.y = true};
+  recorder.frame(3u, PortsHeld{.one = portHolding(Joypad{}), .two = tap});
+  tap.pads[2] = Joypad{};
+  recorder.frame(4u, PortsHeld{.one = portHolding(Joypad{}), .two = tap});
+  recorder.frame(5u, padsIn(Joypad{}, Joypad{.a = true}));
+  EXPECT_EQ(writeInputScript(recorder.script()),
+            "frame 0 1 none\n"
+            "frame 0 2 unplugged\n"
+            "frame 2 2 multitap\n"
+            "frame 2 2a none\n"
+            "frame 2 2b none\n"
+            "frame 2 2c unplugged\n"
+            "frame 2 2d unplugged\n"
+            "frame 3 2b y\n"
+            "frame 4 2c none\n"
+            "frame 5 2 a\n");
+}
+
+TEST(PlayerRecorder, ARecordedRunWithAMultitapReplaysItself) {
+  const auto tap = [](std::optional<Joypad> a, std::optional<Joypad> b, std::optional<Joypad> c,
+                      std::optional<Joypad> d) {
+    return disasm::PortState{.kind = PortKind::Multitap, .pads = {a, b, c, d}};
+  };
+  const std::vector<PortsHeld> run{
+      {portHolding(Joypad{}), disasm::PortState{}},
+      {portHolding(Joypad{}), tap(Joypad{}, std::nullopt, std::nullopt, std::nullopt)},
+      {portHolding(Joypad{.b = true}), tap(Joypad{.a = true}, Joypad{}, std::nullopt, std::nullopt)},
+      {tap(Joypad{}, std::nullopt, std::nullopt, Joypad{.l = true}), tap(Joypad{.a = true}, Joypad{}, std::nullopt, std::nullopt)},
+      {tap(std::nullopt, std::nullopt, std::nullopt, Joypad{.l = true}), portHolding(Joypad{.start = true})},
+      {disasm::PortState{}, tap(std::nullopt, std::nullopt, std::nullopt, std::nullopt)},
+      {portHolding(Joypad{}), tap(Joypad{.x = true}, Joypad{.y = true}, Joypad{.r = true}, Joypad{.select = true})},
+  };
+  PadRecorder recorder;
+  recorder.frame(0u, run[0]);
+  for (std::uint32_t at = 0; at < run.size(); ++at) recorder.frame(at, run[at]);
+  const std::string text = writeInputScript(recorder.script());
+  std::string error;
+  const std::optional<InputScript> replay = parseInputScript(text, error);
+  ASSERT_TRUE(replay.has_value()) << error << "\n" << text;
+  for (std::uint32_t at = 0; at < run.size(); ++at) {
+    EXPECT_EQ(replay->portAt(JoypadPort::One, at), run[at].one) << "port 1 at frame " << at << "\n" << text;
+    EXPECT_EQ(replay->portAt(JoypadPort::Two, at), run[at].two) << "port 2 at frame " << at << "\n" << text;
   }
   EXPECT_EQ(writeInputScript(*replay), text) << "writing the parse back is the same text";
 }
@@ -818,6 +1219,101 @@ TEST(PlayerDisplay, TheWindowIsTheFramesOwnPixelsTimesTheScale) {
       EXPECT_EQ(window.height % h, 0u) << "a whole factor down, scale " << scale;
     }
   }
+}
+
+TEST(PlayerSound, TheRatioFollowsTheQueueTowardItsTarget) {
+  constexpr int kTarget = 1000;
+  SoundFollow follow(kTarget);
+  EXPECT_FLOAT_EQ(follow.current(), 1.0f) << "before any chunk";
+  EXPECT_FLOAT_EQ(follow.ratio(kTarget), 1.0f) << "at the target the device plays at the rate it is told";
+
+  // A queue standing above the target plays faster, climbing toward half a percent
+  // and never past it.
+  float before = follow.current();
+  for (int chunk = 0; chunk < 1000; ++chunk) {
+    const float now = follow.ratio(2 * kTarget);
+    EXPECT_GE(now, before) << chunk;
+    EXPECT_LE(now, 1.005f) << chunk;
+    before = now;
+  }
+  EXPECT_GT(before, 1.0049f);
+
+  // Back at the target, the ratio returns to 1 within five times the chunks it averages over.
+  for (int chunk = 0; chunk < 5 * SoundFollow::kAveragedOver; ++chunk) static_cast<void>(follow.ratio(kTarget));
+  EXPECT_NEAR(follow.current(), 1.0f, 0.00005f);
+
+  // A queue standing below plays slower, toward half a percent and never under it.
+  before = follow.current();
+  for (int chunk = 0; chunk < 1000; ++chunk) {
+    const float now = follow.ratio(0);
+    EXPECT_LE(now, before) << chunk;
+    EXPECT_GE(now, 0.995f) << chunk;
+    before = now;
+  }
+  EXPECT_LT(before, 0.9951f);
+
+  // A reset puts the ratio at 1 at once.
+  follow.reset();
+  EXPECT_FLOAT_EQ(follow.current(), 1.0f);
+  EXPECT_FLOAT_EQ(follow.ratio(kTarget), 1.0f);
+
+  // A new target keeps the average: what stood at the old target now stands below
+  // the new one, and after a reset the new target is where the ratio is 1.
+  follow.setTarget(2 * kTarget);
+  EXPECT_EQ(follow.target(), 2 * kTarget);
+  EXPECT_LT(follow.ratio(kTarget), 1.0f);
+  follow.reset();
+  EXPECT_FLOAT_EQ(follow.ratio(2 * kTarget), 1.0f);
+
+  // With no target the ratio is 1, whatever is queued.
+  SoundFollow none(0);
+  EXPECT_FLOAT_EQ(none.ratio(5000), 1.0f);
+}
+
+TEST(PlayerSound, TheTargetFollowsTheRateAndTheSpeed) {
+  // Two and a half frames of what plays, in a stream's bytes, four bytes a sample:
+  // 31,947 Hz over a 16,666,666 ns frame is 5,324 bytes, about 42 ms.
+  EXPECT_EQ(followTargetBytes(31947, 16'666'666u, 1.0f), 5324);
+  EXPECT_EQ(followTargetBytes(32000, 20'000'000u, 1.0f), 6400);
+  // A stream played at half speed drains at half the rate: half the bytes.
+  EXPECT_EQ(followTargetBytes(31947, 16'666'666u, 0.5f), 2662);
+  EXPECT_EQ(followTargetBytes(32000, 20'000'000u, 2.0f), 12800);
+}
+
+TEST(PlayerThread, TheGamesThreadTakesTheTimeConstraintPolicy) {
+#if defined(__APPLE__)
+  bool took = false;
+  std::optional<GameSchedule> fresh;
+  std::optional<GameSchedule> set;
+  std::thread ntsc([&] {
+    fresh = gameSchedule();
+    took = scheduleAsGame(16'666'666u);
+    set = gameSchedule();
+  });
+  ntsc.join();
+  EXPECT_FALSE(fresh.has_value()) << "a thread as created runs under no such policy";
+  EXPECT_TRUE(took);
+  ASSERT_TRUE(set.has_value());
+  const auto within = [](std::uint64_t got, std::uint64_t want) { return got + 1'000u >= want && got <= want + 1'000u; };
+  EXPECT_TRUE(within(set->periodNanos, 16'666'666u)) << set->periodNanos;
+  EXPECT_TRUE(within(set->constraintNanos, 16'666'666u * 3u / 4u)) << set->constraintNanos;
+  // Three tenths is asked for; macOS holds a computation at no less than half the
+  // constraint, three eighths of the frame.
+  EXPECT_TRUE(within(set->computationNanos, 16'666'666u * 3u / 8u)) << set->computationNanos;
+
+  std::optional<GameSchedule> pal;
+  std::thread other([&pal] {
+    static_cast<void>(scheduleAsGame(20'000'000u));
+    pal = gameSchedule();
+  });
+  other.join();
+  ASSERT_TRUE(pal.has_value());
+  EXPECT_TRUE(within(pal->periodNanos, 20'000'000u)) << pal->periodNanos;
+#else
+  EXPECT_FALSE(scheduleAsGame(16'666'666u));
+  EXPECT_FALSE(gameSchedule().has_value());
+  GTEST_SKIP() << "the time-constraint policy is macOS's";
+#endif
 }
 
 }  // namespace snaggletooth::player

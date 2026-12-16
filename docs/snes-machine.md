@@ -16,6 +16,7 @@ The machine is the system minus the picture. It does not draw. What it has is a 
 - [The APU clock](#the-apu-clock)
   - [The audio thread](#the-audio-thread)
   - [The picture thread](#the-picture-thread)
+  - [Scheduling the machine's threads](#scheduling-the-machines-threads)
   - [A line drawn again only when it changes](#a-line-drawn-again-only-when-it-changes)
 - [The audio upload stub](#the-audio-upload-stub)
   - [Running a console's own boot ROM](#running-a-consoles-own-boot-rom)
@@ -26,6 +27,7 @@ The machine is the system minus the picture. It does not draw. What it has is a 
   - [The interrupts](#the-interrupts)
   - [The memory refresh](#the-memory-refresh)
 - [The controller ports](#the-controller-ports)
+  - [The multitap](#the-multitap)
 - [The multiply/divide unit](#the-multiplydivide-unit)
 - [The PPU register file](#the-ppu-register-file)
 - [DMA and HDMA](#dma-and-hdma)
@@ -79,7 +81,7 @@ Construction seeds the power-on state: work RAM cleared, the APU in its post-boo
 
 `SnesConfig::iplStub` seeds the APU's upload stub, on by default. With it on, the APU boots the small program that runs the upload handshake, the way the console does; with it off, the APU boots straight into its ready state and a host loads a program into audio RAM directly. See [The audio upload stub](#the-audio-upload-stub).
 
-`SnesConfig::apuThread` runs the audio machine's cycles on a thread the machine owns, off by default. With it off they run inside the console's cycles on the calling thread; the bytes are the same either way. See [The audio thread](#the-audio-thread). `SnesConfig::ppuThread` draws the picture on a second thread the machine owns the same way, off by default; see [The picture thread](#the-picture-thread). The picture thread is the one to turn on first; the audio thread joins it only where the picture thread alone does not hold the console's frame rate. `SnesConfig::ppuVerify`, off by default, makes the machine draw every picture line and check it against the frame before, which it otherwise takes a line from when nothing the line reads has changed; see [A line drawn again only when it changes](#a-line-drawn-again-only-when-it-changes). `SnesConfig::gpuPpu`, null by default, takes a GPU device the host implements, and the machine then draws every frame on it with the core's own compute shader, its own option beside the two threads; see [gpu-ppu.md](gpu-ppu.md).
+`SnesConfig::apuThread` runs the audio machine's cycles on a thread the machine owns, off by default. With it off they run inside the console's cycles on the calling thread; the bytes are the same either way. See [The audio thread](#the-audio-thread). `SnesConfig::ppuThread` draws the picture on a second thread the machine owns the same way, off by default; see [The picture thread](#the-picture-thread). The picture thread is the one to turn on first; the audio thread joins it only where the picture thread alone does not hold the console's frame rate. `SnesConfig::ppuVerify`, off by default, makes the machine draw every picture line and check it against the frame before, which it otherwise takes a line from when nothing the line reads has changed; see [A line drawn again only when it changes](#a-line-drawn-again-only-when-it-changes). `SnesConfig::threadStart`, empty by default, is called on each of the two threads as it starts, for a host that schedules them as it schedules its calling thread; see [Scheduling the machine's threads](#scheduling-the-machines-threads). `SnesConfig::gpuPpu`, null by default, takes a GPU device the host implements, and the machine then draws every frame on it with the core's own compute shader, its own option beside the two threads; see [gpu-ppu.md](gpu-ppu.md).
 
 ## The memory map
 
@@ -255,6 +257,18 @@ The thread starts at a machine's first call and parks, as the audio thread does,
 
 The pixels are the same as on a machine built with it off, the default: every frame handed over is the frame the calling thread would have drawn, and every byte a program reads is the same, since nothing a program can read comes from a drawn pixel. The thread takes the drawing off the calling thread and adds work to the process: the thread's own, its wakes, and the waits where the two meet. The process as a whole spends a little more CPU in total, and each thread has less to do, so each core carries a lighter load; a host whose cores are each too slow to run the whole machine at speed keeps up by running the work in parallel. A host whose one core runs the machine at speed leaves the thread off.
 
+### Scheduling the machine's threads
+
+The calling thread waits for the audio thread at every port read and for the picture thread before every report, so a machine's own thread left waiting for a core holds the calling thread for as long. A host that schedules the thread it calls the machine from — a real-time class, a priority, a core — schedules the machine's two the same way through `threadStart`, which the machine calls on each of its threads as it starts, before the thread runs anything:
+
+```cpp
+SnesConfig config{.rom = rom, .apuThread = true, .ppuThread = true};
+config.threadStart = [] { scheduleThisThreadAsTheCallersIs(); };  // the host's own call
+Snes machine(config);
+```
+
+The call is made once for each start: at the machine's first call, and at the first call after a move, which starts the threads again. With neither thread on it is never made, and left empty, the default, the threads run as the system creates them. On macOS a thread a program starts takes no scheduling class from a thread under a real-time policy, so a host that puts its calling thread under one sets the machine's threads here. The call must not call into the machine. From C it is `thread_start` and `thread_start_context` in [`snag_snes_options`](c-api.md#building-a-machine).
+
 ### A line drawn again only when it changes
 
 A picture line's pixels, and the two things the chip carries out of a line, the tile reads and the last main-screen decision, are a function of what the line reads: the registers the picture reads as they stand at the line's first read dot, the sprites Time gathered for the line, the pages of VRAM and the groups of palette words the line's reads touch, the frame parity where the picture reads it (modes 5 and 6 under `$2133` bit 0), under forced blank the decision the line is handed, and every write to the chip that lands inside the line's picture dots. The machine records each of these for every picture line it draws, with the line's outputs, and when the next frame's same line reads the same it takes the line from the record and draws nothing: the pixels, the tile reads and the decision are the record's. A frame taking a line a picture dot of which was drawn in half-pixels is 512 wide, as it is with the line drawn; a write to `$2133` or `$2105` landing in a line's horizontal blank reaches no picture dot and widens nothing. A page or group counts as changed when a write through the port, or a host's `writeVram` or `writeCgram`, changed a byte in it since the line read it; a write that stores the byte already there changes nothing. A write landing inside the line's picture dots to a register the line reads, or to a palette word while the palette is open and the screen is on, draws the line from its first read dot up to the beam, from the state the write has not yet changed, and on to its end, and the line is not kept for the next frame. Where a call returns inside a line the frame before could stand in for, the line is drawn up to the beam there too, so `state()` at the return holds the tile reads and the decision the beam's dots left, and it draws on to its end. The picture is the same as with every line drawn, and so is every byte a program reads.
@@ -410,21 +424,42 @@ What it means for a caller:
 
 ## The controller ports
 
-A controller is a value, `Joypad` — the twelve buttons of a standard pad, each a `bool`, true when pressed — and a port holds one or nothing. The machine starts with both ports empty. `setJoypad` plugs a pad in or pulls it out; `joypad` reads back what a port holds.
+A controller is a value, `Joypad` — the twelve buttons of a standard pad, each a `bool`, true when pressed. A port holds one of three things, which `PortKind` names: nothing (`Empty`), a pad (`Pad`), or a multitap (`Multitap`) holding up to four pads. The machine starts with both ports empty. `setJoypad` plugs a pad in, or with `std::nullopt` pulls out whatever the port holds; `setMultitap` plugs in a multitap with its four sockets as given. `portKind` says what a port holds, `joypad` reads back its pad (nothing where the port is empty or holds a multitap), and `multitap` reads back its four sockets (four empty ones where no multitap stands).
 
 ```cpp
 machine.setJoypad(JoypadPort::One, Joypad{.start = true});   // Start held on port 1
 machine.run(357'368);                                          // a frame: the program reads it
 machine.setJoypad(JoypadPort::One, Joypad{});                  // released, still plugged in
 machine.setJoypad(JoypadPort::One, std::nullopt);              // unplugged
+
+Multitap tap;                                // sockets A to D, each a pad or nothing
+tap.pads[0] = Joypad{};                      // socket A: player 2 with port 1 holding a pad
+tap.pads[1] = Joypad{.a = true};             // socket B: player 3, A held
+machine.setMultitap(JoypadPort::Two, tap);   // sockets C and D stay empty
+machine.portKind(JoypadPort::Two);           // PortKind::Multitap
+machine.multitap(JoypadPort::Two) == tap;    // true
 ```
+
+None of these touches what the program has latched: whatever is plugged in is sampled at the next strobe, as a controller plugged into the console is.
 
 The program reads a pad the two ways the console offers, and both see the same value:
 
-- **The auto-read.** With `$4200` bit 0 set, the machine reads all sixteen bits of each port once a frame, on the first line of vertical blank. The machine's first read begins at H = 74.5 of that line; every later one begins at the first point on a 256-master-cycle grid, carried from the previous read's start, that lies at or past H = 32.5 — so the start wanders between H = 32.5 and H = 95.5 from frame to frame. `$4212` bit 0 is busy for the 4224 master cycles the read takes: the strobe pulse for 128, then one bit every 256. **The registers shift as each bit arrives.** Every clock moves each port's register up one place and puts the bit it read at bit 0, so the sixteenth bit, 4224 cycles after the start, is what leaves the result in place: port 1 in `$4218/$4219`, port 2 in `$421A/$421B`, the high byte carrying B, Y, Select, Start, Up, Down, Left and Right from bit 7 down, the low byte A, X, L and R from bit 7 to bit 4 and the pad's identity code, zero for a standard pad, in bits 3-0. A program that reads the registers while the busy flag is set sees the previous frame's bits shifted part-way out above this frame's shifted part-way in; a program reads them after the flag clears. `$421C-$421F`, the ports' second data lines, stay zero — nothing is modeled on them.
-- **The serial ports.** A write of 1 then 0 to `$4016` bit 0 strobes both pads, latching their sixteen bits; each read of `$4016` returns port 1's next bit in bit 0, and each read of `$4017` port 2's, in the order above — B first, the identity bits last. Past the sixteenth bit a pad returns 1, and an empty port returns 0 on every read. `$4017` bits 4-2 are wired low and read as 1; the bits neither port drives are open bus.
+- **The auto-read.** With `$4200` bit 0 set, the machine reads all sixteen bits of each port once a frame, on the first line of vertical blank. The machine's first read begins at H = 74.5 of that line; every later one begins at the first point on a 256-master-cycle grid, carried from the previous read's start, that lies at or past H = 32.5 — so the start wanders between H = 32.5 and H = 95.5 from frame to frame. `$4212` bit 0 is busy for the 4224 master cycles the read takes: the strobe pulse for 128, then one bit every 256. **The registers shift as each bit arrives.** Every clock moves each register up one place and puts the bit its line gave at bit 0, so the sixteenth bit, 4224 cycles after the start, is what leaves the result in place: port 1's first data line in `$4218/$4219`, port 2's in `$421A/$421B`, port 1's second line in `$421C/$421D` and port 2's in `$421E/$421F`. A pad's word carries B, Y, Select, Start, Up, Down, Left and Right in the high byte from bit 7 down, A, X, L and R in the low byte from bit 7 to bit 4, and the pad's identity code, zero for a standard pad, in bits 3-0. A pad drives only the first line, so with pads alone `$421C-$421F` read zero. A program that reads the registers while the busy flag is set sees the previous frame's bits shifted part-way out above this frame's shifted part-way in; a program reads them after the flag clears.
+- **The serial ports.** A write of 1 then 0 to `$4016` bit 0 strobes every pad, latching its sixteen bits; each read of `$4016` returns port 1's next bits, its first data line in bit 0 and its second in bit 1, and each read of `$4017` port 2's, in the order above — B first, the identity bits last. Past the sixteenth bit a pad returns 1, and an empty port returns 0 on every read. A pad leaves bit 1 at 0. `$4017` bits 4-2 are wired low and read as 1; the bits neither port drives are open bus.
 
-`Joypad::bits()` is the sixteen-bit word in the auto-read's layout, `$4219` in the high byte and `$4218` in the low. A snapshot carries the pads with the rest of the machine, so a restore resumes with the same controllers plugged in.
+`Joypad::bits()` is the sixteen-bit word in the auto-read's layout, `$4219` in the high byte and `$4218` in the low. A snapshot carries what each port holds with the rest of the machine, so a restore resumes with the same controllers plugged in.
+
+### The multitap
+
+`Multitap` is Nintendo's Multiplayer 5, as fullsnes's "SNES Controllers Multiplayer 5" (its read routine and the schematic) and the register notes' "Multitap" describe it. Its four sockets A to D hold standard pads. In port 2 beside a pad in port 1, the sockets are the ones the device's face labels players 2 to 5. A program reaches them through the port's two data lines and the port's I/O bit — `$4201` bit 7 for port 2, bit 6 for port 1, read back at `$4213`:
+
+- **The I/O bit selects a pair.** While the bit is 1, socket A is on the port's first line and socket B on its second; while it is 0, C and D. Each read of `$4017` (port 2) or `$4016` (port 1) gives the pair's next bits in bits 0 and 1.
+- **The strobe reaches all four sockets; the clock reaches only the pair on the lines.** One strobe latches A, B, C and D together. A program that reads eight bits of A and B, drops the I/O bit and reads C and D, then raises it again finds A and B at their ninth bit: the reads of C and D did not clock them.
+- **The auto-read** clocks both lines of each port with the I/O bit as it stands at each clock, so with port 2's bit at 1 — as reset leaves `$4201` — a frame's read leaves socket A in `$421A/$421B` and socket B in `$421E/$421F`. A program that drops the bit before the read gets C and D there instead. In port 1 the same fills `$4218/$4219` and `$421C/$421D`, under bit 6.
+- **Finding it.** While the strobe is held high, the multitap drives its second line to 1, where a pad or an empty port leaves it 0; the first line reads the selected socket's B button, as a pad's does. A program holds the strobe high, reads the port eight times, and takes bit 1 set on every read as a multitap.
+- **An empty socket** reads 0 on its line, as an empty port does.
+
+Port 2's I/O bit is also the PPU's counter-latch line: a program that drops `$4201` bit 7 to reach sockets C and D latches the counters on the fall, as any write that drops it does ([the counter latch](ppu.md#the-counter-latch)). Some multitaps answer a rise of the I/O bit slowly, and the device's 2P/5P switch passes port 2 straight through to socket A; neither is modeled, and neither are other makers' taps.
 
 Three consequences of the hardware sharing one set of lines are modeled. The auto-read strobes and clocks the same shift register the serial ports read, so after it runs a program reading `$4016` without strobing first is past the sixteenth bit and sees padding; a program that uses both paths strobes before it reads. A serial read made while the auto-read is busy takes a bit the auto-read then never sees: every bit after it lands one place higher in `$4218-$421B` and the padding enters last, so the identity code comes out as 1. And while the strobe is held high the pads reload continuously, so every bit read — by the serial ports or by the auto-read — is the B button's state; a program that leaves `$4016` at 1 sees `$4218/$4219` as all ones or all zeros.
 
@@ -719,21 +754,21 @@ const std::vector<std::uint8_t> bytes = machine.state().asBytes();
 const std::optional<SnesState> state = SnesState::fromBytes(bytes);
 ```
 
-`byteSize()` is 268858 plus the save's size: 268858 for a cartridge with no save, 399930 for one with the largest, `kMaxSaveRamBytes`. The save's size is the cartridge's, so a machine's `byteSize()` is one value from construction on, through every run and every restore. `asBytes(out)` writes `byteSize()` bytes from the start of `out` and answers how many it wrote; given a shorter buffer it writes nothing and answers 0. `asBytes()` answers the bytes in a vector of their own. Take them between calls, where `state()` is coherent with either thread on.
+`byteSize()` is 268956 plus the save's size: 268956 for a cartridge with no save, 400028 for one with the largest, `kMaxSaveRamBytes`. The save's size is the cartridge's, so a machine's `byteSize()` is one value from construction on, through every run and every restore. `asBytes(out)` writes `byteSize()` bytes from the start of `out` and answers how many it wrote; given a shorter buffer it writes nothing and answers 0. `asBytes()` answers the bytes in a vector of their own. Take them between calls, where `state()` is coherent with either thread on.
 
-The bytes begin with a header: `SnesState::kBytesVersion` as two bytes, then the save's length as four. `SnesState`'s own fields follow in the order the struct declares them, work RAM first, then its parts in the order it declares them, each laid out by the same rule, and the save comes last. Every value is little-endian at its fixed width. A `bool` is one byte, 0 or 1; an enum is one byte, its value; an `int` is four bytes. Nothing is taken from the host's own representation of a value, so no padding, byte order or size of a type reaches the bytes. A controller port is one byte, 1 with a pad in it and 0 without, then the pad's twelve buttons, or twelve zeros.
+The bytes begin with a header: `SnesState::kBytesVersion` as two bytes, then the save's length as four. `SnesState`'s own fields follow in the order the struct declares them, work RAM first, then its parts in the order it declares them, each laid out by the same rule, and the save comes last. Every value is little-endian at its fixed width. A `bool` is one byte, 0 or 1; an enum is one byte, its value; an `int` is four bytes. Nothing is taken from the host's own representation of a value, so no padding, byte order or size of a type reaches the bytes. An array of arrays is laid out row by row: the latches and clock counts are port 1's four sockets, then port 2's. A controller port is its `PortKind` as one byte, then its four sockets, each one byte, 1 with a pad in it and 0 without, then the pad's twelve buttons, or twelve zeros: 53 bytes a port.
 
 | Offset | Bytes | What |
 |---|---|---|
 | 0 | 2 | `kBytesVersion` |
 | 2 | 4 | the save's length |
-| 6 | 131194 | `SnesState`'s own fields: work RAM, then every register and counter |
-| 131200 | 31 | `cpu` |
-| 131231 | 66833 | `apu`: sound RAM and the audio registers, then the SPC700, the DSP and the three timers |
-| 198064 | 26 | the two controller ports, 13 each |
-| 198090 | 70672 | `ppu`: VRAM, the palette, the sprite table and the registers, then the sprite line, the last main decision and the tile reads |
-| 268762 | 96 | `dma`: eight channels of 12 |
-| 268858 | the save's length | the save |
+| 6 | 131212 | `SnesState`'s own fields: work RAM, then every register and counter |
+| 131218 | 31 | `cpu` |
+| 131249 | 66833 | `apu`: sound RAM and the audio registers, then the SPC700, the DSP and the three timers |
+| 198082 | 106 | the two controller ports, 53 each |
+| 198188 | 70672 | `ppu`: VRAM, the palette, the sprite table and the registers, then the sprite line, the last main decision and the tile reads |
+| 268860 | 96 | `dma`: eight channels of 12 |
+| 268956 | the save's length | the save |
 
 `fromBytes(bytes, into)` reads the bytes into a state the host holds and answers whether it did. It allocates nothing when `into`'s save already has the length the bytes carry. `fromBytes(bytes)` answers a new state, or nothing. Both refuse any bytes `asBytes()` could not have written:
 
@@ -741,7 +776,8 @@ The bytes begin with a header: `SnesState::kBytesVersion` as two bytes, then the
 - a save longer than `kMaxSaveRamBytes`;
 - a length that disagrees with the save's length in the header;
 - a `bool` byte other than 0 or 1, or an enum byte past its type's last value, anywhere in the state;
-- a port marked empty with a button byte set.
+- a socket marked empty with a button byte set;
+- a port whose kind disagrees with its sockets: an empty port with a pad in any socket, or a pad's port without a pad in its first socket or with one in another. A multitap's four sockets may each hold a pad or not.
 
 A refusal leaves `into` exactly as it was: every byte is checked before the first is written. Bytes that are accepted are the bytes `asBytes()` gives back for the state they build, so two equal states have equal bytes and the bytes can be compared or hashed in place of the state. A later layout takes the next `kBytesVersion`, and bytes of any other version are refused rather than read forward.
 
@@ -1010,7 +1046,7 @@ A call is refused, returning `false` with nothing done — no byte pushed, no cy
 - The entry's own bank does not map it (`addressable(entry, 1)`). Selecting a mapping is the guest's own act, and the call never does it on the guest's behalf.
 - It is made from inside a host's call that the machine makes during a cycle: an access watcher's — an opcode fetch included — the bus observer's, or the observer set with `setApuObserver`, which on a machine built with [the audio thread](#the-audio-thread) is told on that thread and refused by the thread it comes on. The machine is part-way through the chip's work there, and a call cannot run until the cycle ends.
 
-A call whose landing would land where the memory face does not reach — a stack pointer in the register file, for instance — is refused too, after any finishing cycles, with those cycles spent and nothing pushed.
+A call whose landing would land where the memory face does not reach — a stack pointer in the register file, for instance — is refused as well, after any finishing cycles, with those cycles spent and nothing pushed.
 
 An instruction watcher is told between instructions, so a call made from inside its call is the same call, at any depth: a watcher told inside one call may make another.
 

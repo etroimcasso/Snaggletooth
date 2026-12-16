@@ -228,15 +228,15 @@ int main(int argc, char** argv) {
     const std::uint64_t budget = std::stoull(argv[2]) * 21477272ull;
     std::uint64_t spent = 0;
     std::uint32_t padFrame = 0;
-    machine.setJoypad(JoypadPort::One, input.padAt(JoypadPort::One, 0));
-    machine.setJoypad(JoypadPort::Two, input.padAt(JoypadPort::Two, 0));
+    disasm::presentPort(machine, JoypadPort::One, input.portAt(JoypadPort::One, 0));
+    disasm::presentPort(machine, JoypadPort::Two, input.portAt(JoypadPort::Two, 0));
     while (spent < budget) {
       const std::uint16_t lineBefore = machine.state().vpos;
       spent += machine.run(kLineMaster);
       if (machine.state().vpos < lineBefore) {
         ++padFrame;
-        machine.setJoypad(JoypadPort::One, input.padAt(JoypadPort::One, padFrame));
-        machine.setJoypad(JoypadPort::Two, input.padAt(JoypadPort::Two, padFrame));
+        disasm::presentPort(machine, JoypadPort::One, input.portAt(JoypadPort::One, padFrame));
+        disasm::presentPort(machine, JoypadPort::Two, input.portAt(JoypadPort::Two, padFrame));
       }
     }
     if (verify.pending) ++verify.unmatched;

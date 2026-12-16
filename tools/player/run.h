@@ -74,8 +74,8 @@
 // and a host whose own code runs on the window's thread from inside a loop of the
 // system's — a timer in a menu's tracking loop, an event watcher called during a
 // move or a resize — calls `whileHeld` there, which shows the game's newest
-// picture and answers its pads. The recording, the sound's file, the script and a
-// disassembly's tree are the same bytes with the thread and without it.
+// picture. The recording, the sound's file, the script and a disassembly's tree
+// are the same bytes with the thread and without it.
 
 #include <cstdint>
 #include <filesystem>
@@ -86,6 +86,7 @@
 #include <vector>
 
 #include "SDL3/SDL_events.h"
+#include "SDL3/SDL_gamepad.h"
 #include "SDL3/SDL_init.h"
 #include "SDL3/SDL_video.h"
 #include "player/close_requests.h"
@@ -140,8 +141,8 @@ struct SessionHooks {
   // stopped or closing, for a window of the host's own.
   std::function<void()> idle;
   // The keyboard drives the pads only while the game's window has the keyboard
-  // focus (`SDL_GetKeyboardFocus`). Off, the keyboard drives them whichever of
-  // the application's windows has it.
+  // focus, as the window's focus events say. Off, the keyboard drives them
+  // whichever of the application's windows has it.
   bool keyboardNeedsFocus = false;
   // Asked of a reset or pause chord of the mapping's `[hotkeys]` as it is
   // pressed: true where the host's menu carries the chord and acts on it, and the
@@ -195,6 +196,22 @@ struct SessionStatus {
 // names them, `Cmd+P` on a Mac and `Ctrl+P` elsewhere.
 [[nodiscard]] std::string chordText(const Chord& chord);
 
+// A gamepad SDL opened, read as a run reads it: its family by SDL's type for it,
+// the letters it prints at the four face positions (south, east, west, north;
+// `FaceLabel::None` where it prints a symbol or nothing), and where each of its
+// buttons and axes stands now, an axis from -1 to 1 and a trigger from 0 to 1.
+// The pad's state is what SDL last read (`SDL_UpdateGamepads`, or the event loop).
+// A host that shows what a pad presses reads it through these, so a press it
+// binds is the press a game takes:
+//
+//   SDL_Gamepad* pad = SDL_OpenGamepad(id);
+//   const player::GamepadMap map = player::resolve(config, player::padFamilyOf(SDL_GetGamepadType(pad)),
+//                                                  player::faceLabelsOf(pad));
+//   const Joypad held = player::padFromGamepad(player::padInputOf(pad), map);
+[[nodiscard]] PadFamily padFamilyOf(SDL_GamepadType type);
+[[nodiscard]] FaceLabels faceLabelsOf(SDL_Gamepad* pad);
+[[nodiscard]] PadInput padInputOf(SDL_Gamepad* pad);
+
 // Where the platform keeps a person's files: SNAGGLETOOTH_USER_FILES where it is
 // set and not empty, and SDL_GetPrefPath's answer otherwise. Nothing, with
 // `error` set, where the platform does not say. Needs no SDL subsystem.
@@ -234,22 +251,22 @@ class GameSession {
   //
   // With the machine on its own thread, one pass of the window instead: a wait
   // of up to 20 ms for an event, which the game's thread ends when it has
-  // something for the window; every event taken; the pads answered where the
-  // game asked; the game's newest picture presented where one is new; the rate
-  // in the title; a stop's panel and title drawn while one is played out; and
-  // what the person and the host asked for handed to the game. False once the
-  // game's thread has ended, for the reasons above.
+  // something for the window; every event taken; the game's newest picture
+  // presented where one is new; the rate in the title; a stop's panel and title
+  // drawn while one is played out; and what the person and the host asked for
+  // handed to the game. The pads are no part of a pass: the game's thread reads
+  // the controllers and the keyboard itself at each sample point. False once
+  // the game's thread has ended, for the reasons above.
   [[nodiscard]] bool step();
   // For a host to call on the window's thread from inside a loop of the system's
-  // that holds it. No event is polled. The gamepads are read from their devices
-  // (`SDL_UpdateGamepads`), the pads are answered as they stand, and the game's
-  // newest picture is presented where one is new. With a fit, where none is new
-  // and the window's pixels are not the size of the last present, the last
-  // picture is presented again, so a stopped game's picture follows a dragged
-  // edge. The keyboard is read as SDL last heard it, so a host resets it
-  // (`SDL_ResetKeyboard`) as such a loop begins where SDL does not: a key held
-  // then drives the game again once it is pressed again. Nothing where the
-  // machine has no thread of its own.
+  // that holds it. No event is polled. The game's newest picture is presented
+  // where one is new. With a fit, where none is new and the window's pixels are
+  // not the size of the last present, the last picture is presented again, so a
+  // stopped game's picture follows a dragged edge. The game's thread reads the
+  // controllers throughout, and the keyboard as SDL last heard it, so a host
+  // resets it (`SDL_ResetKeyboard`) as such a loop begins where SDL does not: a
+  // key held then drives the game again once it is pressed again. Nothing where
+  // the machine has no thread of its own.
   void whileHeld();
   // The save's last write, the sound's file, the disassembly's close and the
   // run's closing lines; the renderer, the panel and the sound device are
@@ -296,6 +313,27 @@ class GameSession {
   [[nodiscard]] Speed speed() const noexcept { return speed_; }
   // The sound stopped at once, its device closed, or opened again.
   void setMute(bool mute);
+  // What is in a controller port from the next sample point on, as `--port1` and
+  // `--port2` set it at the start: every pad is seated again in the order it
+  // arrived (`PortAssignment::setKinds`). Made on the window's thread, where the
+  // controllers are opened and closed; a run read from a script leaves its ports
+  // to the script.
+  //
+  //   session.setPortKind(JoypadPort::Two, player::PortSetting::Multitap);
+  void setPortKind(JoypadPort port, PortSetting kind);
+  // The controller mapping from the next sample point on, in place of the one the
+  // run opened with: the keyboard's keys and the hotkeys resolved again, each pad
+  // open resolved again with its family and letters, and every pad seated again
+  // in the order it arrived, each by its new `port`. False, with `error` naming
+  // the key, and nothing changed, where the keyboard's keys or the hotkeys do not
+  // resolve. Made on the window's thread, where the controllers are opened and
+  // closed. A host hands the mapping filled as a run fills it (`fillFrom`):
+  //
+  //   player::PadConfig config = edited;
+  //   player::fillFrom(config, builtIn);
+  //   std::string error;
+  //   if (!session.setMapping(config, error)) alert(error);
+  [[nodiscard]] bool setMapping(const PadConfig& config, std::string& error);
   // The window at `scale` times the frame's own shape, at once; 0 reads as 1.
   // With a fit, the preset `scale` chosen: the window at the picture times
   // `scale` at the pixel shape, held to it from then on, and in full screen at

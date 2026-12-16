@@ -85,8 +85,8 @@ inline Cpu65816Mode modeOf(const Cpu65816State& cpu) {
 
 // Gives each port what the script holds for it at `frame`.
 inline void presentPads(Snes& machine, const InputScript& input, std::uint32_t frame) {
-  machine.setJoypad(JoypadPort::One, input.padAt(JoypadPort::One, frame));
-  machine.setJoypad(JoypadPort::Two, input.padAt(JoypadPort::Two, frame));
+  presentPort(machine, JoypadPort::One, input.portAt(JoypadPort::One, frame));
+  presentPort(machine, JoypadPort::Two, input.portAt(JoypadPort::Two, frame));
 }
 
 // What presents the controllers to a value's second machine as it runs: a
@@ -114,14 +114,14 @@ class ScriptPads final : public PadsSource {
   const InputScript& input;
 };
 
-// One pad a host presented: the run's master cycles after the step it takes
-// effect after, the frame then, the port, and the pad or no controller.
+// What a host presented to a port: the run's master cycles after the step it
+// takes effect after, the frame then, the port, and what the port holds.
 // `sequence` orders it among the pads and resets the run was told, from 1.
 struct PadEvent {
   std::uint64_t master = 0;
   std::uint32_t frame = 0;
   JoypadPort port = JoypadPort::One;
-  std::optional<Joypad> pad;
+  PortState held;
   std::uint64_t sequence = 0;
 };
 
@@ -151,7 +151,7 @@ class SessionPads final : public PadsSource {
     }
     last = master;
     for (; next < events.size() && events[next].master <= master; ++next) {
-      machine.setJoypad(events[next].port, events[next].pad);
+      presentPort(machine, events[next].port, events[next].held);
     }
   }
 

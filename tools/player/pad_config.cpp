@@ -36,11 +36,11 @@ std::vector<std::string_view> pieces(std::string_view value) {
   return out;
 }
 
-std::optional<PortChoice> portFromName(std::string_view name) {
-  if (name == "auto") return PortChoice::Auto;
-  if (name == "1") return PortChoice::One;
-  if (name == "2") return PortChoice::Two;
-  return std::nullopt;
+// What a refusal calls the place a choice pins: `port 1`, or `socket 2b`.
+std::string pinnedName(PortChoice choice) {
+  const std::optional<Socket> socket = pinnedSocket(choice);
+  if (!socket) return "auto";
+  return (socket->slot == 0 ? "port " : "socket ") + socketName(*socket);
 }
 
 // One chord of a hotkey's line: the modifier words at its front, each closed by a
@@ -158,11 +158,14 @@ std::optional<PadConfig> parsePadConfig(std::string_view text, std::string& erro
                                                           : nullptr;
 
     if (key == "port") {
-      const std::optional<PortChoice> choice = portFromName(lowered(value));
-      if (!choice) return fail("`" + std::string(value) + "` is not a port; they are auto, 1 and 2");
+      const std::optional<PortChoice> choice = portChoiceFromName(value);
+      if (!choice) {
+        return fail("`" + std::string(value) +
+                    "` is not a port; they are auto, 1, 2, and a multitap's sockets 1a to 1d and 2a to 2d");
+      }
       if (kind == SectionKind::Keyboard) {
         if (*choice == PortChoice::Auto) {
-          return fail("the keyboard is on a port of its own; it is 1 or 2, never auto");
+          return fail("the keyboard is on a port or a socket of its own; it is 1, 2 or 1a to 2d, never auto");
         }
         if (config.keyboard.port.has_value()) return fail("`port` is given twice");
         config.keyboard.port = *choice;
@@ -214,29 +217,84 @@ std::optional<PadConfig> parsePadConfig(std::string_view text, std::string& erro
   if (config.hasKeyboard && !complete(config.keyboard.given, "`[keyboard]`")) return std::nullopt;
   if (config.hasGamepad && !complete(config.gamepad.given, "`[gamepad]`")) return std::nullopt;
 
-  // Two controllers pinned to one port would fight over it, so the file says so
-  // rather than whichever arrives second being silently left idle.
+  // Two controllers pinned to one port or socket would fight over it, so the file
+  // says so rather than whichever arrives second being silently left idle.
   std::optional<PortChoice> pinnedByKeyboard = config.keyboard.port;
   for (const auto& [named, section] : config.families) {
     if (!section.port.has_value() || *section.port == PortChoice::Auto) continue;
     if (pinnedByKeyboard.has_value() && *section.port == *pinnedByKeyboard) {
       error = "`[gamepad " + std::string(padFamilyName(named)) +
-              "]` and `[keyboard]` are both pinned to port " +
-              (*section.port == PortChoice::One ? "1" : "2");
+              "]` and `[keyboard]` are both pinned to " + pinnedName(*section.port);
       return std::nullopt;
     }
     for (const auto& [other, otherSection] : config.families) {
       if (other == named || !otherSection.port.has_value()) continue;
       if (*otherSection.port == *section.port) {
         error = "`[gamepad " + std::string(padFamilyName(named)) + "]` and `[gamepad " +
-                std::string(padFamilyName(other)) + "]` are both pinned to port " +
-                (*section.port == PortChoice::One ? "1" : "2");
+                std::string(padFamilyName(other)) + "]` are both pinned to " + pinnedName(*section.port);
         return std::nullopt;
       }
     }
   }
 
   return config;
+}
+
+namespace {
+
+std::string chordText(const ChordName& chord);
+
+// A section's `port` line and its button lines, the buttons in the machine's order.
+template <typename Name>
+void writeSection(std::string& out, const std::optional<PortChoice>& port,
+                  const std::array<bool, kButtonCount>& given, const Name& sourcesOf) {
+  if (port) out += "port = " + std::string(portChoiceName(*port)) + "\n";
+  for (const Button button : buttons()) {
+    const std::size_t at = static_cast<std::size_t>(button);
+    if (!given[at]) continue;
+    out += std::string(buttonName(button)) + " = " + sourcesOf(at) + "\n";
+  }
+}
+
+template <typename T, typename Name>
+std::string joined(const std::vector<T>& items, const Name& name) {
+  std::string out;
+  for (const T& item : items) {
+    if (!out.empty()) out += ", ";
+    out += name(item);
+  }
+  return out;
+}
+
+}  // namespace
+
+std::string writePadConfig(const PadConfig& config) {
+  std::string out = "# Your controller mapping. Snaggles writes this file; Settings > Controls changes it.\n";
+  const auto padSources = [](const GamepadSection& section) {
+    return [&section](std::size_t at) { return joined(section.sources[at], padSourceName); };
+  };
+  if (config.hasKeyboard) {
+    out += "\n[keyboard]\n";
+    writeSection(out, config.keyboard.port, config.keyboard.given, [&](std::size_t at) {
+      return joined(config.keyboard.keys[at], [](const std::string& key) { return key; });
+    });
+  }
+  if (config.hasGamepad) {
+    out += "\n[gamepad]\n";
+    writeSection(out, config.gamepad.port, config.gamepad.given, padSources(config.gamepad));
+  }
+  for (const PadFamily family : padFamilies()) {
+    const auto found = config.families.find(family);
+    if (found == config.families.end()) continue;
+    out += "\n[gamepad " + std::string(padFamilyName(family)) + "]\n";
+    writeSection(out, found->second.port, found->second.given, padSources(found->second));
+  }
+  if (config.hotkeys.resetGiven || config.hotkeys.pauseGiven) {
+    out += "\n[hotkeys]\n";
+    if (config.hotkeys.resetGiven) out += "reset = " + joined(config.hotkeys.reset, chordText) + "\n";
+    if (config.hotkeys.pauseGiven) out += "pause = " + joined(config.hotkeys.pause, chordText) + "\n";
+  }
+  return out;
 }
 
 void fillFrom(PadConfig& config, const PadConfig& defaults) {
@@ -295,8 +353,7 @@ std::optional<KeyboardMap> resolveKeyboard(
     const std::function<std::optional<KeyId>(std::string_view)>& idFor,
     std::string& error) {
   KeyboardMap map;
-  map.port = config.keyboard.port.value_or(PortChoice::One) == PortChoice::Two ? JoypadPort::Two
-                                                                               : JoypadPort::One;
+  map.port = pinnedSocket(config.keyboard.port.value_or(PortChoice::One)).value_or(Socket{});
   for (const Button button : buttons()) {
     const std::size_t at = static_cast<std::size_t>(button);
     for (const std::string& name : config.keyboard.keys[at]) {

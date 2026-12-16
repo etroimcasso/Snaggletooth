@@ -1,6 +1,7 @@
 #include "player/run.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -31,9 +32,6 @@
 #include <sys/resource.h>
 #include <unistd.h>
 #endif
-#if defined(__APPLE__)
-#include <pthread/qos.h>
-#endif
 
 #include "SDL3/SDL.h"
 #include "player/default_snagpad.h"
@@ -48,6 +46,8 @@
 #include "player/panel.h"
 #include "player/panel_sdl.h"
 #include "player/pause.h"
+#include "player/sound_follow.h"
+#include "player/thread_schedule.h"
 #include "snaggletooth/snes/cartridge.h"
 #include "spc/wav_writer.h"
 
@@ -119,7 +119,9 @@ std::string howToEndThePlayer() {
 #endif
 }
 
-[[nodiscard]] PadFamily familyOf(SDL_GamepadType type) {
+}  // namespace
+
+PadFamily padFamilyOf(SDL_GamepadType type) {
   switch (type) {
     case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO:
     case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_LEFT:
@@ -142,10 +144,7 @@ std::string howToEndThePlayer() {
   }
 }
 
-// The four letters this pad prints at its four face positions. A pad that prints
-// something else there — a cross, a circle — prints none of these, which is an
-// ordinary answer: it is read by its positions instead.
-[[nodiscard]] FaceLabels labelsOf(SDL_Gamepad* pad) {
+FaceLabels faceLabelsOf(SDL_Gamepad* pad) {
   const auto letter = [pad](SDL_GamepadButton at) {
     switch (SDL_GetGamepadButtonLabel(pad, at)) {
       case SDL_GAMEPAD_BUTTON_LABEL_A: return FaceLabel::A;
@@ -159,7 +158,7 @@ std::string howToEndThePlayer() {
                              letter(SDL_GAMEPAD_BUTTON_WEST), letter(SDL_GAMEPAD_BUTTON_NORTH)}};
 }
 
-[[nodiscard]] PadInput readPad(SDL_Gamepad* pad) {
+PadInput padInputOf(SDL_Gamepad* pad) {
   constexpr std::pair<PadButton, SDL_GamepadButton> kButtons[] = {
       {PadButton::South, SDL_GAMEPAD_BUTTON_SOUTH},
       {PadButton::East, SDL_GAMEPAD_BUTTON_EAST},
@@ -193,8 +192,6 @@ std::string howToEndThePlayer() {
   }
   return input;
 }
-
-}  // namespace
 
 // Where the player keeps a person's files. The platform is asked — the one call
 // that decides it, on every OS, with no path of ours written down anywhere — and
@@ -294,6 +291,30 @@ class Devices {
     return true;
   }
 
+  // A new mapping for the devices already open: the keyboard and the hotkeys
+  // resolved again, each pad resolved again with the family and letters it was
+  // opened with, and every controller seated again in the order it arrived, each
+  // by its new choice. Nothing changes where the keyboard or the hotkeys do not
+  // resolve.
+  [[nodiscard]] bool reconfigure(const PadConfig& config, std::string& error) {
+    const std::optional<KeyboardMap> keys = resolveKeyboard(config, keyIdFor, error);
+    if (!keys) return false;
+    const std::optional<HotkeyMap> hotkeys = resolveHotkeys(config, *keys, thisKeyboard(), keyIdFor, error);
+    if (!hotkeys) return false;
+    const std::lock_guard lock(mutex_);
+    config_ = config;
+    keyboard_ = *keys;
+    hotkeys_ = *hotkeys;
+    PortAssignment seated;
+    seated.setKinds(ports_.kinds());
+    for (Pad& pad : pads_) {
+      pad.map = resolve(config_, pad.family, pad.labels);
+      (void)seated.plug(static_cast<int>(pad.id), pad.map.port);
+    }
+    ports_ = seated;
+    return true;
+  }
+
   // Whether `key`, pressed with `held`, is a chord the configuration gives to the
   // console's reset button, or to the pause chord. Left and right of a modifier are
   // one, and the locks are no part of a chord.
@@ -315,75 +336,144 @@ class Devices {
   [[nodiscard]] static Chord chordOf(KeyId key, SDL_Keymod held) { return Chord{.modifiers = modifiersOf(held), .key = key}; }
 
   // The keyboard drives its port only while `window` has the keyboard focus; with
-  // none, while any of the application's windows has it.
-  void needFocus(SDL_Window* window) noexcept { focus_ = window; }
+  // none, while any of the application's windows has it. Set before the game runs.
+  void needFocus(SDL_Window* window) {
+    focus_ = window;
+    focused_.store(SDL_GetKeyboardFocus() == window);
+  }
+  // The window `id` gained or lost the keyboard, as the window's events say: the
+  // thread at the sample point reads whether `focus_` has it from here.
+  void keyboardFocus(SDL_WindowID id, bool has) {
+    if (focus_ != nullptr && SDL_GetWindowID(focus_) == id) focused_.store(has);
+  }
+
+  [[nodiscard]] std::array<PortSetting, 2> kinds() const {
+    const std::lock_guard lock(mutex_);
+    return ports_.kinds();
+  }
 
   void opened(SDL_JoystickID id) {
     // A pad taken already, connected before the game opened, is not taken twice.
-    for (const Pad& pad : pads_) {
-      if (pad.id == id) return;
+    {
+      const std::lock_guard lock(mutex_);
+      for (const Pad& pad : pads_) {
+        if (pad.id == id) return;
+      }
     }
+    // The device is opened with the lock let go: opening one can take a good part
+    // of a second, and the ports are read on the machine's thread meanwhile.
     SDL_Gamepad* handle = SDL_OpenGamepad(id);
     if (handle == nullptr) {
       std::cerr << "a controller could not be opened: " << SDL_GetError() << "\n";
       return;
     }
-    const PadFamily family = familyOf(SDL_GetGamepadType(handle));
-    const GamepadMap map = resolve(config_, family, labelsOf(handle));
-    const std::optional<snaggletooth::JoypadPort> port = ports_.plug(static_cast<int>(id), map.port);
+    const PadFamily family = padFamilyOf(SDL_GetGamepadType(handle));
+    const FaceLabels labels = faceLabelsOf(handle);
     const char* name = SDL_GetGamepadName(handle);
+    std::optional<Socket> socket;
+    GamepadMap map;
+    {
+      const std::lock_guard lock(mutex_);
+      map = resolve(config_, family, labels);
+      // A pad with no socket free is kept, idle, and takes one when the ports' kinds
+      // next change (`setKinds`).
+      socket = ports_.plug(static_cast<int>(id), map.port);
+      pads_.push_back(Pad{.id = id, .handle = handle, .family = family, .labels = labels, .map = map});
+    }
     if (!quiet_) {
-      std::cerr << (port ? (*port == snaggletooth::JoypadPort::One ? "port 1: " : "port 2: ")
-                         : "no free port: ")
-                << "a " << padFamilyName(family) << " pad"
+      std::cerr << seatText(socket, map.port) << "a " << padFamilyName(family) << " pad"
                 << (name != nullptr ? std::string(", ") + name : std::string()) << "\n";
       if (map.unprintedLabel) {
         std::cerr << "  its configuration names a letter this pad does not print;"
                      " nothing is held by it\n";
       }
     }
-    if (!port) {
-      SDL_CloseGamepad(handle);
-      return;
+  }
+
+  // What each port is set to hold (`PortAssignment::setKinds`): every pad is seated
+  // again in the order it arrived. A keyboard on a socket of a port that holds no
+  // multitap drives nothing, which is said.
+  void setKinds(std::array<PortSetting, 2> kinds) {
+    const std::lock_guard lock(mutex_);
+    ports_.setKinds(kinds);
+    const Socket keys = keyboard_.port;
+    if (!quiet_ && keys.slot != 0 && kinds[static_cast<std::size_t>(keys.port)] != PortSetting::Multitap) {
+      std::cerr << absentText(keys) << "the keyboard\n";
     }
-    pads_.push_back(Pad{.id = id, .handle = handle, .map = map, .port = *port});
   }
 
   void closed(SDL_JoystickID id) {
-    for (std::size_t i = 0; i < pads_.size(); ++i) {
-      if (pads_[i].id != id) continue;
-      if (!quiet_) {
-        std::cerr << "port " << (pads_[i].port == snaggletooth::JoypadPort::One ? 1 : 2)
-                  << ": the pad was pulled out\n";
+    // The pad leaves the list under the lock and its device is closed after, so a
+    // read of the ports on the machine's thread never holds a handle being closed.
+    SDL_Gamepad* handle = nullptr;
+    std::optional<Socket> socket;
+    {
+      const std::lock_guard lock(mutex_);
+      for (std::size_t i = 0; i < pads_.size(); ++i) {
+        if (pads_[i].id != id) continue;
+        socket = ports_.socketOf(static_cast<int>(id));
+        handle = pads_[i].handle;
+        pads_.erase(pads_.begin() + static_cast<std::ptrdiff_t>(i));
+        break;
       }
-      SDL_CloseGamepad(pads_[i].handle);
-      pads_.erase(pads_.begin() + static_cast<std::ptrdiff_t>(i));
-      break;
+      ports_.unplug(static_cast<int>(id));
     }
-    ports_.unplug(static_cast<int>(id));
+    if (handle != nullptr) SDL_CloseGamepad(handle);
+    if (socket && !quiet_) std::cerr << placeText(*socket) << ": the pad was pulled out\n";
   }
 
-  // What each port holds now: the keyboard on its own port, every pad on the port it
-  // took, and a port with neither left empty — which a program reads as an empty
-  // socket rather than as a controller holding nothing.
-  [[nodiscard]] std::optional<snaggletooth::Joypad> port(snaggletooth::JoypadPort which) {
-    std::optional<snaggletooth::Joypad> held;
-    if (keyboard_.port == which) held = keysDown();
-    for (const Pad& pad : pads_) {
-      if (pad.port != which) continue;
-      const snaggletooth::Joypad from = padFromGamepad(readPad(pad.handle), pad.map);
-      held = held ? either(*held, from) : from;
+  // What a port holds now, by the kind it is set to (`portState`): in each socket
+  // the keyboard where it is on that socket and every pad seated there, their
+  // buttons added. A port set to `Automatic` with neither is empty, which a
+  // program reads as an empty port rather than as a controller holding nothing.
+  // Read on the thread at the sample point, which is the machine's where it has
+  // one of its own; SDL reads a pad's buttons and the keyboard's keys from any
+  // thread.
+  [[nodiscard]] disasm::PortState port(snaggletooth::JoypadPort which) {
+    const std::lock_guard lock(mutex_);
+    std::array<std::optional<snaggletooth::Joypad>, 4> seated{};
+    for (std::uint8_t slot = 0; slot < seated.size(); ++slot) {
+      const Socket here{.port = which, .slot = slot};
+      std::optional<snaggletooth::Joypad>& pad = seated[slot];
+      if (keyboard_.port == here) pad = keysDown();
+      for (const Pad& one : pads_) {
+        if (ports_.socketOf(static_cast<int>(one.id)) != here) continue;
+        const snaggletooth::Joypad from = padFromGamepad(padInputOf(one.handle), one.map);
+        pad = pad ? either(*pad, from) : from;
+      }
     }
-    return held;
+    return portState(ports_.kinds()[static_cast<std::size_t>(which)], seated);
   }
 
  private:
   struct Pad {
     SDL_JoystickID id;
     SDL_Gamepad* handle;
+    PadFamily family;
+    FaceLabels labels;
     GamepadMap map;
-    snaggletooth::JoypadPort port;
   };
+
+  // A place as the status lines name it: `port 1`, or `port 2, socket b`.
+  [[nodiscard]] static std::string placeText(Socket socket) {
+    std::string text = socket.port == snaggletooth::JoypadPort::One ? "port 1" : "port 2";
+    if (socket.slot != 0) text += std::string(", socket ") + static_cast<char>('a' + socket.slot);
+    return text;
+  }
+  // The line's opening for a socket named where its port holds no multitap.
+  [[nodiscard]] static std::string absentText(Socket socket) {
+    return "socket " + socketName(socket) + " is not there, port " +
+           (socket.port == snaggletooth::JoypadPort::One ? "1" : "2") + " holds no multitap: ";
+  }
+  // The opening of a pad's line: where it was seated, or why it is idle.
+  [[nodiscard]] std::string seatText(const std::optional<Socket>& socket, PortChoice wanted) const {
+    if (socket) return placeText(*socket) + ": ";
+    const std::optional<Socket> pinned = pinnedSocket(wanted);
+    if (pinned && pinned->slot != 0 && ports_.kinds()[static_cast<std::size_t>(pinned->port)] != PortSetting::Multitap) {
+      return absentText(*pinned);
+    }
+    return "no free socket: ";
+  }
 
   [[nodiscard]] static std::uint8_t modifiersOf(SDL_Keymod held) {
     unsigned modifiers = 0;
@@ -402,7 +492,7 @@ class Devices {
                                            SDL_SCANCODE_RSHIFT, SDL_SCANCODE_LALT, SDL_SCANCODE_RALT,
                                            SDL_SCANCODE_LGUI, SDL_SCANCODE_RGUI};
     std::vector<KeyId> down;
-    if (focus_ == nullptr || SDL_GetKeyboardFocus() == focus_) {
+    if (focus_ == nullptr || focused_.load()) {
       int count = 0;
       const bool* state = SDL_GetKeyboardState(&count);
       for (int code = 0; code < count; ++code) {
@@ -412,8 +502,13 @@ class Devices {
     return padFromKeyboard(down, keyboard_, kModifiers);
   }
 
+  // The ports are read on the thread at the sample point while the plugs, the
+  // pulls, the kinds and a new mapping arrive on the window's: the lock makes
+  // each whole against the others.
+  mutable std::mutex mutex_;
   PadConfig config_;
   SDL_Window* focus_ = nullptr;  // the window that must have the keyboard for it to drive a pad; null for any
+  std::atomic<bool> focused_{true};  // and whether it has it, as the window's events last said
   KeyboardMap keyboard_;
   HotkeyMap hotkeys_;
   PortAssignment ports_;
@@ -427,12 +522,18 @@ class Devices {
 // `retune` are called on the thread the machine is stepped on and the rest on the
 // window's, which are two threads where the machine has its own; each call is made
 // whole under one lock.
+//
+// The device plays within half a percent of the rate it is told, as the queue asks
+// (`SoundFollow`): the queue is held two and a half frames ahead of the speakers, so
+// the run's pace and the device's crystal never drift apart.
 class Sound {
  public:
   // `rate` is the rate the run delivers samples at as it opens — the DSP's own where
   // the run is held to the console, a shade under it where the run is held to a
-  // slower panel.
-  explicit Sound(int rate) : rate_(rate) {}
+  // slower panel. `frameNanos` is the console's frame, which the queue's level is
+  // counted in.
+  Sound(int rate, std::uint64_t frameNanos)
+      : rate_(rate), frameNanos_(frameNanos), follow_(followTargetBytes(rate, frameNanos, 1.0f)) {}
 
   ~Sound() {
     if (stream_ != nullptr) SDL_DestroyAudioStream(stream_);
@@ -457,11 +558,20 @@ class Sound {
 
   // The frames the machine has just made, handed to the device — unless the sound
   // already queued has run far enough ahead of the speakers that keeping this chunk
-  // would only add to the delay.
+  // would only add to the delay. What was queued before the chunk moves the ratio
+  // the device plays at.
   void put(const std::vector<snaggletooth::StereoFrame>& frames) {
     const std::lock_guard lock(mutex_);
     if (stream_ == nullptr || frames.empty()) return;
-    if (SDL_GetAudioStreamQueued(stream_) > bound_) return;
+    const int queued = SDL_GetAudioStreamQueued(stream_);
+    if (queued > bound_) return;
+    if (queued >= 0) {
+      const float follow = follow_.ratio(queued);
+      if (std::fabs(follow - applied_) > kRatioStep) {
+        SDL_SetAudioStreamFrequencyRatio(stream_, ratio_ * follow);
+        applied_ = follow;
+      }
+    }
     SDL_PutAudioStreamData(stream_, frames.data(),
                            static_cast<int>(frames.size() * sizeof(snaggletooth::StereoFrame)));
   }
@@ -495,6 +605,9 @@ class Sound {
     // slowly; dropping a chunk costs a tenth of a frame of sound and puts the queue back
     // where it belongs.
     bound_ = rate_ * kBytesPerSample / 4;
+    follow_.setTarget(followTargetBytes(rate_, frameNanos_, 1.0f));
+    follow_.reset();
+    applied_ = 1.0f;
     const SDL_AudioSpec spec{.format = SDL_AUDIO_S16, .channels = kChannels, .freq = rate_};
     stream_ = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, nullptr, nullptr);
     if (stream_ == nullptr) {
@@ -506,17 +619,24 @@ class Sound {
 
   void tune() {
     bound_ = static_cast<int>(static_cast<float>(rate_ * kBytesPerSample / 4) * ratio_);
+    follow_.setTarget(followTargetBytes(rate_, frameNanos_, ratio_));
     if (stream_ == nullptr) return;
     const SDL_AudioSpec spec{.format = SDL_AUDIO_S16, .channels = kChannels, .freq = rate_};
     SDL_SetAudioStreamFormat(stream_, &spec, nullptr);
-    SDL_SetAudioStreamFrequencyRatio(stream_, ratio_);
+    SDL_SetAudioStreamFrequencyRatio(stream_, ratio_ * applied_);
   }
+
+  // The least change of the followed ratio that is passed to the device.
+  static constexpr float kRatioStep = 0.00001f;
 
   mutable std::mutex mutex_;
   SDL_AudioStream* stream_ = nullptr;
   int bound_ = 0;
   int rate_;            // the rate the stream arrives at
   float ratio_ = 1.0f;  // and the speed it is played at over that
+  std::uint64_t frameNanos_;  // the console's frame
+  SoundFollow follow_;        // the ratio the queue's level asks for
+  float applied_ = 1.0f;      // and the one the device plays at, over `ratio_`
 };
 
 // The window's side of a run: the picture presented, the events, the keyboard and
@@ -778,14 +898,14 @@ class Player final : public FramePort {
   void askSpeed(const Speed& speed) { speedAsked_ = speed; }
 
   // Every event waiting taken, as `pads` and `stopped` take them, and what each
-  // port holds now with no event taken: the two halves of `pads`, for a window
-  // that answers a game on a thread of its own.
+  // port holds now with no event taken: the two halves of `pads`, for a game on
+  // a thread of its own, whose window takes the events on its passes and whose
+  // thread reads the ports at its sample points (`PostedSetup::readPads`).
   void takeEvents() { pump(); }
-  [[nodiscard]] PadPair portsHeld() {
-    // Port one is read before port two.
-    const std::optional<snaggletooth::Joypad> one = devices_.port(snaggletooth::JoypadPort::One);
-    const std::optional<snaggletooth::Joypad> two = devices_.port(snaggletooth::JoypadPort::Two);
-    return PadPair{.one = one, .two = two};
+  [[nodiscard]] PortsHeld portsHeld() {
+    // Port one is read before port two: a braced list's elements are worked in order.
+    return PortsHeld{.one = devices_.port(snaggletooth::JoypadPort::One),
+                     .two = devices_.port(snaggletooth::JoypadPort::Two)};
   }
   // An event of this type is dropped as it is polled, before the host is handed
   // it: the one the game's thread wakes the window with.
@@ -884,9 +1004,9 @@ class Player final : public FramePort {
   }
 
   // The plugs, the pulls and the keys are taken before anything reads them.
-  [[nodiscard]] PadPair pads(std::uint32_t, bool live) override {
+  [[nodiscard]] PortsHeld pads(std::uint32_t, bool live) override {
     pump();
-    if (!live) return PadPair{};
+    if (!live) return PortsHeld{};
     return portsHeld();
   }
 
@@ -1232,6 +1352,10 @@ class Player final : public FramePort {
     SDL_Event event;
     while (SDL_PollEvent(&event)) {
       if (dropped_ != 0u && event.type == dropped_) continue;
+      // Whether the game's window has the keyboard, for the thread that reads it.
+      if (event.type == SDL_EVENT_WINDOW_FOCUS_GAINED || event.type == SDL_EVENT_WINDOW_FOCUS_LOST) {
+        devices_.keyboardFocus(event.window.windowID, event.type == SDL_EVENT_WINDOW_FOCUS_GAINED);
+      }
       if (hooks_.event && hooks_.event(event)) continue;
       if (panelHost_ != nullptr && (panelUp_ || hooks_.overlay)) panelHost_->event(event);
       if (fitted_) followWindow(event);
@@ -1326,15 +1450,6 @@ constexpr Sint32 kPassMillis = 20;
   return type;
 }
 
-// The game's thread given the scheduling class of the thread it relieves. On macOS
-// a thread a program starts runs at the default class, under the main thread's of
-// an application a person is using; elsewhere a thread runs as it is created.
-void takeTheWindowThreadsClass() {
-#if defined(__APPLE__)
-  pthread_set_qos_class_self_np(qos_class_main(), 0);
-#endif
-}
-
 // Whether the person did anything in a drawing of the panel.
 [[nodiscard]] bool didAnything(const PanelActions& did) { return did.toggle || did.pause || did.limits; }
 
@@ -1410,6 +1525,16 @@ std::optional<Refusal> GameSession::prepare() {
       fillFrom(padConfig_, *shipped);
       if (!scripted_) say("input: " + o.configPath + "\n");
     }
+    // A port set to anything but `automatic` is said, after the mapping.
+    for (const JoypadPort port : {JoypadPort::One, JoypadPort::Two}) {
+      const PortSetting kind = o.ports[static_cast<std::size_t>(port)];
+      if (scripted_ || kind == PortSetting::Automatic) continue;
+      say(std::string(port == JoypadPort::One ? "port 1: " : "port 2: ") +
+          (kind == PortSetting::Controller ? "a controller"
+           : kind == PortSetting::Multitap ? "a multitap"
+                                           : "nothing") +
+          "\n");
+    }
   }
 
   std::string bytes;
@@ -1463,6 +1588,7 @@ std::optional<Refusal> GameSession::build() {
                      .code = 1};
     }
   }
+  devices_->setKinds(o.ports);
 
   // The GPU PPU's device, opened before the machine that takes it and outliving the
   // machine and the player; under --gpu-verify the fields are placed line for line so
@@ -1481,6 +1607,12 @@ std::optional<Refusal> GameSession::build() {
   machineConfig.ppuThread = o.ppuThread;
   machineConfig.ppuVerify = o.ppuVerify;
   machineConfig.gpuPpu = o.gpuPpu ? &gpuDevice_ : nullptr;
+  // The machine's own threads are scheduled as the thread that calls it is: the
+  // calling thread waits for them inside a frame, so one left waiting for a core
+  // holds the frame.
+  machineConfig.threadStart = [interval = FramePace(consoleFrameRate(clock_)).wholeNanos()] {
+    static_cast<void>(scheduleAsGame(interval));
+  };
   try {
     machine_.emplace(machineConfig);
   } catch (const std::exception& e) {
@@ -1585,17 +1717,25 @@ std::optional<Refusal> GameSession::open(SDL_Window* window) {
   player.setOutsideClose([this] { return closeAsked(); });
   // With the machine on its own thread the game's side is given a port that posts,
   // and each post wakes this thread with one event unless one is already waiting.
+  // The game's thread reads the controllers and the keyboard itself at each
+  // sample point, as the run on this thread does: the pads' state as SDL reads
+  // it then (`SDL_UpdateGamepads`), and the keys as this thread last heard them.
   if (o.emulationThread) {
     const Uint32 wake = wakeEvent();
     player.drop(wake);
     posted_ = std::make_unique<PostedPort>(PostedSetup{.plan = player.opened(),
-                                                       .wake = [wake] {
-                                                         if (wake == 0u) return;
-                                                         SDL_Event event{};
-                                                         event.type = wake;
-                                                         SDL_PushEvent(&event);
-                                                       },
-                                                       .padWaitNanos = 2'000'000u,
+                                                       .wake =
+                                                           [wake] {
+                                                             if (wake == 0u) return;
+                                                             SDL_Event event{};
+                                                             event.type = wake;
+                                                             SDL_PushEvent(&event);
+                                                           },
+                                                       .readPads =
+                                                           [this] {
+                                                             SDL_UpdateGamepads();
+                                                             return player_->portsHeld();
+                                                           },
                                                        .showWaitNanos = 0u});
     picture_ = std::make_unique<PostedPicture>();
   }
@@ -1680,12 +1820,10 @@ std::optional<Refusal> GameSession::open(SDL_Window* window) {
       SDL_free(connected);
     }
   }
-  // Frame zero's pads are sampled on this thread in both forms: with the machine on
-  // its own thread the events are taken and the answer left for the port here.
-  if (posted_) {
-    player.takeEvents();
-    posted_->answerPads(scripted_ ? PadPair{} : player.portsHeld());
-  }
+  // Frame zero's pads are read on this thread in both forms: with the machine on
+  // its own thread the plugs and the pulls are taken here first, and `beginRun`
+  // reads the ports through the port's `readPads`.
+  if (posted_) player.takeEvents();
   loop.beginRun();
 
   // The device is told the rate the run delivers at rather than the rate the DSP makes:
@@ -1693,7 +1831,8 @@ std::optional<Refusal> GameSession::open(SDL_Window* window) {
   // slower too, and a device consuming the DSP's own rate would run dry every few
   // minutes. What is written to a file is untouched — a recording is the machine's
   // output at its own rate, whatever the panel showing it runs at.
-  speakers_ = std::make_unique<Sound>(pacedSampleRate(kSampleRate, consoleFrameRate(clock_), pacing.rate));
+  speakers_ = std::make_unique<Sound>(pacedSampleRate(kSampleRate, consoleFrameRate(clock_), pacing.rate),
+                                      FramePace(consoleFrameRate(clock_)).wholeNanos());
   if (!o.mute) speakers_->open();
   // A speed taken at a frame's end retunes the sound: at the console's speed it
   // arrives at the rate the pacing gives, as above; at any other it arrives at the
@@ -1707,7 +1846,11 @@ std::optional<Refusal> GameSession::open(SDL_Window* window) {
   // The thread last: from here the machine, its sound and its recording are its own
   // until `close` has joined it.
   if (posted_) {
-    thread_ = std::make_unique<EmulationThread>(loop, *posted_, takeTheWindowThreadsClass);
+    // The game's thread is scheduled as a thread due every console frame
+    // (`scheduleAsGame`), whatever speed the run plays at.
+    thread_ = std::make_unique<EmulationThread>(
+        loop, *posted_,
+        [interval = FramePace(consoleFrameRate(clock_)).wholeNanos()] { static_cast<void>(scheduleAsGame(interval)); });
     thread_->start();
   }
   return std::nullopt;
@@ -1731,7 +1874,6 @@ bool GameSession::step() {
   static_cast<void>(SDL_WaitEventTimeout(nullptr, kPassMillis));
   posted.beginPass();
   player.takeEvents();
-  if (posted.padsAsked()) posted.answerPads(scripted_ ? PadPair{} : player.portsHeld());
   static_cast<void>(showPosted());
   // The rate is posted from a frame's end and a stop from after the frame's run, so
   // the title a stop sets is set after the rate's.
@@ -1759,12 +1901,12 @@ bool GameSession::showPosted() {
   if (const std::optional<PostedShape> shape = posted.takeShape()) player.shape(shape->width, shape->rows);
   if (posted.takePicture(*picture_)) {
     player.show(Shown{.pixels = picture_->pixels.data(), .width = picture_->width, .height = picture_->height});
-    posted.presented(picture_->sequence);
+    posted.presented(picture_->sequence, static_cast<std::uint64_t>(SDL_GetTicksNS()));
     shown = true;
   }
   if (const std::optional<PostedDevice> device = posted.takeDevice()) {
     player.showDevice(device->width, device->rows);
-    posted.presented(device->sequence);
+    posted.presented(device->sequence, static_cast<std::uint64_t>(SDL_GetTicksNS()));
     shown = true;
   }
   return shown;
@@ -1772,12 +1914,9 @@ bool GameSession::showPosted() {
 
 void GameSession::whileHeld() {
   if (!thread_) return;
-  // No event is polled here: the system's loop has the events. The gamepads are
-  // read from their devices, and the keyboard is as SDL last heard it.
-  if (!scripted_) SDL_UpdateGamepads();
-  posted_->answerPads(scripted_ ? PadPair{} : player_->portsHeld());
-  // With a fit, a window resized with no new picture has its last one presented
-  // again at the new size.
+  // No event is polled here: the system's loop has the events, and the game's
+  // thread reads the controllers itself. With a fit, a window resized with no new
+  // picture has its last one presented again at the new size.
   if (!showPosted()) player_->presentIfResized();
 }
 
@@ -1837,6 +1976,24 @@ void GameSession::setMute(bool mute) {
   } else if (!speakers_->opened()) {
     speakers_->reopen();
   }
+}
+
+void GameSession::setPortKind(JoypadPort port, PortSetting kind) {
+  options_.ports[static_cast<std::size_t>(port)] = kind;
+  if (!devices_) return;
+  std::array<PortSetting, 2> kinds = devices_->kinds();
+  kinds[static_cast<std::size_t>(port)] = kind;
+  devices_->setKinds(kinds);
+}
+
+bool GameSession::setMapping(const PadConfig& config, std::string& error) {
+  if (!devices_) {
+    padConfig_ = config;
+    return true;
+  }
+  if (!devices_->reconfigure(config, error)) return false;
+  padConfig_ = config;
+  return true;
 }
 
 void GameSession::setScale(unsigned scale) {

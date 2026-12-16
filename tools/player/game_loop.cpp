@@ -190,8 +190,10 @@ void GameLoop::frame(const VideoFrame& picture) {
   // other run shows every frame.
   const std::uint64_t at = clock_.now();
   if (!thinned() || at - lastShown_ >= showEvery_) {
+    port_.presentWithin(untilDue(at));
     port_.show(shown);
     lastShown_ = at;
+    shownAt_[++shows_ % kShownKept] = at;
   }
   endFrame(shown.pixels, shown.width, shown.height, picture.field, emulated, 0u);
 }
@@ -207,8 +209,10 @@ void GameLoop::frame(const PpuTimeline& timeline) {
   port_.shape(timeline.width, shownRows);
   const std::uint64_t at = clock_.now();
   if (!thinned() || at - lastShown_ >= showEvery_) {
+    port_.presentWithin(untilDue(at));
     port_.showDevice(timeline.width, shownRows);
     lastShown_ = at;
+    shownAt_[++shows_ % kShownKept] = at;
   }
   // A recording takes the shown picture back from the texture.
   const std::uint8_t* pixels = nullptr;
@@ -277,6 +281,7 @@ void GameLoop::endFrame(const std::uint8_t* pixels, unsigned width, unsigned hei
       anchor_ += before - due;
     }
   }
+  follow();
 
   // The controllers are read after that wait rather than before it. The report stands
   // at the start of the vertical blank of frame `frames_ - 1`, whose auto-read has not
@@ -307,16 +312,18 @@ void GameLoop::endFrame(const std::uint8_t* pixels, unsigned width, unsigned hei
 
 void GameLoop::presentPads(std::uint32_t at) {
   // The port takes its events at every sample point, whoever drives the pads.
-  const PadPair held = port_.pads(at, script_ == nullptr);
-  const std::optional<Joypad> one = script_ != nullptr ? script_->padAt(JoypadPort::One, at) : held.one;
-  const std::optional<Joypad> two = script_ != nullptr ? script_->padAt(JoypadPort::Two, at) : held.two;
-  machine_.setJoypad(JoypadPort::One, one);
-  machine_.setJoypad(JoypadPort::Two, two);
+  const PortsHeld live = port_.pads(at, script_ == nullptr);
+  const PortsHeld held = script_ != nullptr
+                             ? PortsHeld{.one = script_->portAt(JoypadPort::One, at),
+                                         .two = script_->portAt(JoypadPort::Two, at)}
+                             : live;
+  disasm::presentPort(machine_, JoypadPort::One, held.one);
+  disasm::presentPort(machine_, JoypadPort::Two, held.two);
   if (live_ != nullptr) {
-    live_->joypad(JoypadPort::One, one);
-    live_->joypad(JoypadPort::Two, two);
+    live_->port(JoypadPort::One, held.one);
+    live_->port(JoypadPort::Two, held.two);
   }
-  if (!scriptAt_.empty()) recorder_.frame(at, one, two);
+  if (!scriptAt_.empty()) recorder_.frame(at, held);
 }
 
 void GameLoop::verify(const PpuTimeline& timeline) {
@@ -355,6 +362,26 @@ void GameLoop::verify(const PpuTimeline& timeline) {
   }
 }
 
+void GameLoop::follow() {
+  // The window says when each show reached the display, and the schedule moves a
+  // bounded step toward showing half a frame ahead of the refresh, so no frame lands
+  // on a refresh's edge and the run keeps the display's own rate. A present for a
+  // show not yet made, one too old to be read against its show, and one dated
+  // before its show move nothing.
+  if (!pacing_.locked || unthrottled_ || scaled_) return;
+  const std::optional<Present> present = port_.takePresent();
+  if (!present || present->sequence == 0u || present->sequence > shows_ || present->sequence + kShownKept <= shows_) {
+    return;
+  }
+  const std::uint64_t shownAt = shownAt_[present->sequence % kShownKept];
+  if (present->nanos < shownAt) return;
+  const std::int64_t lead = static_cast<std::int64_t>(interval() / 2u);
+  const std::int64_t error = static_cast<std::int64_t>(present->nanos - shownAt) - lead;
+  const std::int64_t bound = static_cast<std::int64_t>(interval() / kNudgeBound);
+  const std::int64_t nudge = std::clamp(error / kNudgeGain, -bound, bound);
+  anchor_ = static_cast<std::uint64_t>(static_cast<std::int64_t>(anchor_) + nudge);
+}
+
 void GameLoop::pace(const SpeedPlan& plan) {
   pacing_ = plan.pacing;
   panel_.reset();
@@ -379,5 +406,12 @@ std::uint64_t GameLoop::owedAt(std::uint64_t frames) const {
 }
 
 std::uint64_t GameLoop::interval() const { return panel_ ? panel_->wholeNanos() : deadline_.wholeNanos(); }
+
+std::uint64_t GameLoop::untilDue(std::uint64_t now) const {
+  // The frame being shown ends as `frames_ + 1`, owed where `endFrame` will hold it.
+  if (unthrottled_) return 0u;
+  const std::uint64_t due = anchor_ + owedAt(frames_ + 1u - anchorFrames_);
+  return due > now ? due - now : 0u;
+}
 
 }  // namespace snaggletooth::player

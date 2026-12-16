@@ -14,10 +14,12 @@
 //
 // A refusal's text is the whole of what the tool prints for it, its last line
 // ending in a newline: a malformed option prints the option list and then what
-// was wrong, with code 2; a `--disasm-*` option without `--disasm`, and
-// `--input` with `--input-dir`, print one line, with code 2. The checks run in
-// this order: each option as it is read, then a missing image, then a
-// `--disasm-*` option without `--disasm`, then `--input` with `--input-dir`.
+// was wrong, with code 2; a `--disasm-*` option without `--disasm`, `--input`
+// with `--input-dir`, and `--port1` or `--port2` with a recorded run, print one
+// line, with code 2. The checks run in this order: each option as it is read,
+// then a missing image, then a `--disasm-*` option without `--disasm`, then
+// `--input` with `--input-dir`, then a port's kind with `--input` or
+// `--input-dir`.
 // `--default-config` and `--user-files` answer as soon as they are read, and
 // whatever follows them is not read.
 //
@@ -25,6 +27,7 @@
 // turns `--apu-thread` and `--ppu-thread` on. `--emulation-thread` is on only
 // where it is given.
 
+#include <array>
 #include <cstdint>
 #include <span>
 #include <string>
@@ -35,6 +38,7 @@
 #include "player/display.h"
 #include "player/interlace.h"
 #include "player/live_disasm.h"
+#include "player/pads.h"
 
 namespace snaggletooth::player {
 
@@ -46,6 +50,8 @@ struct RunOptions {
   std::string inputDir;    // --input-dir: the directory the script named for the image is found in
   std::string configPath;  // --config: the controller mapping; empty takes the user files' or the built-in one
   std::string regionName;  // --region: "ntsc" or "pal"; empty takes the cartridge's
+  // --port1 and --port2: what is in each controller port.
+  std::array<PortSetting, 2> ports{PortSetting::Automatic, PortSetting::Automatic};
   Vsync vsync = Vsync::Auto;
   bool unthrottled = false;
   bool apuThread = false;
@@ -74,6 +80,8 @@ enum class Given : std::uint8_t {
   InputDir,            // --input-dir
   Config,              // --config
   Region,              // --region
+  Port1,               // --port1
+  Port2,               // --port2
   Vsync,               // --vsync
   Unthrottled,         // --unthrottled
   Interlace,           // --interlace

@@ -233,15 +233,17 @@ TEST(JoypadBytes, AcceptedBytesAreCanonical) {
 // ---- the whole machine ----------------------------------------------------
 
 // Every byte before the save, and where each part begins.
-constexpr std::size_t kBytesBeforeSave = 268858u;
-constexpr std::size_t kCpuAt = 131200u;
-constexpr std::size_t kApuAt = 131231u;
-constexpr std::size_t kPortsAt = 198064u;
-constexpr std::size_t kPpuAt = 198090u;
-constexpr std::size_t kDmaAt = 268762u;
+constexpr std::size_t kBytesBeforeSave = 268956u;
+constexpr std::size_t kCpuAt = 131218u;
+constexpr std::size_t kApuAt = 131249u;
+constexpr std::size_t kPortsAt = 198082u;
+constexpr std::size_t kPortBytes = 53u;  // the kind, then four sockets of a presence byte and twelve
+constexpr std::size_t kSocketBytes = 13u;
+constexpr std::size_t kPpuAt = 198188u;
+constexpr std::size_t kDmaAt = 268860u;
 constexpr std::size_t kSaveAt = kBytesBeforeSave;
 constexpr std::size_t kFilledSave = 2048u;
-constexpr std::uint64_t kFilledMachineDigest = 0xD8FBD7F204895665ull;
+constexpr std::uint64_t kFilledMachineDigest = 0xD82E89DA7571FE9Cull;
 
 // One NTSC frame in master cycles.
 constexpr std::uint64_t kFrame = 357366u;
@@ -590,11 +592,17 @@ void fillMachine(SnesState& s) {
   Joypad alternate;
   alternate.b = alternate.select = alternate.up = alternate.left = true;
   alternate.a = alternate.l = true;
-  s.pads[0] = every;
-  s.pads[1] = alternate;
+  // A pad in port 1; a multitap in port 2 with socket B empty.
+  s.portKind = {PortKind::Pad, PortKind::Multitap};
+  s.pads[0] = {every, std::nullopt, std::nullopt, std::nullopt};
+  s.pads[1] = {alternate, std::nullopt, every, alternate};
   s.joyStrobe = true;
-  for (std::uint16_t& latched : s.joyLatch) latched = c.u16();
-  for (std::uint8_t& clocks : s.joyClocks) clocks = c.u8();
+  for (std::array<std::uint16_t, 4>& port : s.joyLatch) {
+    for (std::uint16_t& latched : port) latched = c.u16();
+  }
+  for (std::array<std::uint8_t, 4>& port : s.joyClocks) {
+    for (std::uint8_t& clocks : port) clocks = c.u8();
+  }
   s.autoJoyStart = c.u64();
   s.autoJoyClocked = c.u8();
   for (std::uint8_t& byte : s.joy) byte = c.u8();
@@ -749,12 +757,12 @@ TEST(SnesStateBytes, ByteSizeIsTheLayoutsPlusTheSave) {
 }
 
 TEST(SnesStateBytes, TheHeaderIsTheVersionAndTheSaveLength) {
-  static_assert(SnesState::kBytesVersion == 1u);
+  static_assert(SnesState::kBytesVersion == 2u);
   const auto state = std::make_unique<SnesState>();
   fillMachine(*state);
   const std::vector<std::uint8_t> bytes = state->asBytes();
   ASSERT_GE(bytes.size(), 6u);
-  EXPECT_EQ(bytes[0], 0x01u);
+  EXPECT_EQ(bytes[0], 0x02u);
   EXPECT_EQ(bytes[1], 0x00u);
   EXPECT_EQ(bytes[2], 0x00u);  // 2048, low byte first
   EXPECT_EQ(bytes[3], 0x08u);
@@ -772,11 +780,28 @@ TEST(SnesStateBytes, ThePartsAndTheSaveSitWhereTheLayoutSays) {
   };
   EXPECT_TRUE(sitsAt(state->cpu.asBytes(), kCpuAt));
   EXPECT_TRUE(sitsAt(state->apu.asBytes(), kApuAt));
-  // Each port: a presence byte of 1, then the pad's own bytes.
-  EXPECT_EQ(bytes[kPortsAt], 1u);
-  EXPECT_TRUE(sitsAt(state->pads[0]->asBytes(), kPortsAt + 1u));
-  EXPECT_EQ(bytes[kPortsAt + 13u], 1u);
-  EXPECT_TRUE(sitsAt(state->pads[1]->asBytes(), kPortsAt + 14u));
+  // Each port: its kind, then four sockets, each a presence byte and the pad's own
+  // bytes or twelve zeros. Port 1 holds a pad in socket 0; port 2 a multitap with
+  // socket B empty.
+  const auto socketAt = [](std::size_t port, std::size_t socket) {
+    return kPortsAt + port * kPortBytes + 1u + socket * kSocketBytes;
+  };
+  const std::vector<std::uint8_t> none(kSocketBytes - 1u, 0u);
+  EXPECT_EQ(bytes[kPortsAt], 1u) << "PortKind::Pad";
+  EXPECT_EQ(bytes[socketAt(0u, 0u)], 1u);
+  EXPECT_TRUE(sitsAt(state->pads[0][0]->asBytes(), socketAt(0u, 0u) + 1u));
+  for (std::size_t socket = 1u; socket < 4u; ++socket) {
+    EXPECT_EQ(bytes[socketAt(0u, socket)], 0u) << socket;
+    EXPECT_TRUE(sitsAt(none, socketAt(0u, socket) + 1u)) << socket;
+  }
+  EXPECT_EQ(bytes[kPortsAt + kPortBytes], 2u) << "PortKind::Multitap";
+  for (const std::size_t socket : {0u, 2u, 3u}) {
+    EXPECT_EQ(bytes[socketAt(1u, socket)], 1u) << socket;
+    EXPECT_TRUE(sitsAt(state->pads[1][socket]->asBytes(), socketAt(1u, socket) + 1u)) << socket;
+  }
+  EXPECT_EQ(bytes[socketAt(1u, 1u)], 0u);
+  EXPECT_TRUE(sitsAt(none, socketAt(1u, 1u) + 1u));
+  EXPECT_EQ(kPortsAt + 2u * kPortBytes, kPpuAt);
   EXPECT_TRUE(sitsAt(state->ppu.asBytes(), kPpuAt));
   for (std::size_t channel = 0u; channel < 8u; ++channel) {
     EXPECT_TRUE(sitsAt(state->dma[channel].asBytes(), kDmaAt + channel * 12u)) << channel;
@@ -815,7 +840,8 @@ TEST(SnesStateBytes, FieldsSitWhereTheLayoutSays) {
   state->master = 0x0102030405060708ull;
   state->inVblank = false;
   state->mathOp = MathOp::Multiply;
-  state->joyLatch[1] = 0xBEEFu;
+  state->joyLatch[1][0] = 0xBEEFu;
+  state->joyClocks[1][3] = 0x7Eu;
   state->counterLatchAt = 0x1122334455667788ull;
   state->hdmaIniting = false;
   const std::vector<std::uint8_t> bytes = state->asBytes();
@@ -832,12 +858,14 @@ TEST(SnesStateBytes, FieldsSitWhereTheLayoutSays) {
   // A false flag, and an enum at its underlying value.
   EXPECT_EQ(bytes[131109], 0u);
   EXPECT_EQ(bytes[131140], 1u);  // MathOp::Multiply
-  // The second port's latch, 16-bit.
-  EXPECT_EQ(word16(bytes, 131147), 0xBEEFu);
-  EXPECT_EQ(word64(bytes, 131169), 0x1122334455667788ull);
+  // The latches, 16-bit, port 1's four sockets then port 2's: port 2's first.
+  EXPECT_EQ(word16(bytes, 131153), 0xBEEFu);
+  // The clock counts, a byte a socket in the same order: port 2's last.
+  EXPECT_EQ(bytes[131168], 0x7Eu);
+  EXPECT_EQ(word64(bytes, 131187), 0x1122334455667788ull);
   // The last own byte, just before the parts.
-  EXPECT_EQ(bytes[131199], 0u);
-  EXPECT_EQ(bytes[131198], 1u);
+  EXPECT_EQ(bytes[131217], 0u);
+  EXPECT_EQ(bytes[131216], 1u);
 }
 
 TEST(SnesStateBytes, TheFilledBytesHaveOneDigest) {
@@ -914,7 +942,9 @@ TEST(SnesStateBytes, AnotherVersionIsRefused) {
   const auto state = std::make_unique<SnesState>();
   fillMachine(*state);
   std::vector<std::uint8_t> bytes = state->asBytes();
-  bytes[0] = 2u;
+  bytes[0] = 1u;  // version 1, refused rather than read forward
+  EXPECT_TRUE(refused(bytes));
+  bytes[0] = 3u;
   EXPECT_TRUE(refused(bytes));
   bytes[0] = 0u;
   EXPECT_TRUE(refused(bytes));
@@ -947,8 +977,9 @@ TEST(SnesStateBytes, ABoolOrEnumOutOfRangeIsRefused) {
   EXPECT_TRUE(refused(set(kApuAt + 65568u + 484u + 7u * 96u + 55u, 4u)));
   // The last tile read's last flag, the PPU's last byte.
   EXPECT_TRUE(refused(set(kPpuAt + 70671u, 2u)));
-  // The first port's presence byte.
-  EXPECT_TRUE(refused(set(kPortsAt, 2u)));
+  // The first port's kind, one past Multitap, and its first socket's presence byte.
+  EXPECT_TRUE(refused(set(kPortsAt, 3u)));
+  EXPECT_TRUE(refused(set(kPortsAt + 1u, 2u)));
 }
 
 TEST(SnesStateBytes, TheIntoFormAllocatesNothingAtTheSameSaveSize) {
@@ -1010,28 +1041,77 @@ TEST(SnesStateBytes, AMachineRestoredMidInstructionFromTheBytesResumesOnTheCycle
   EXPECT_EQ(a.state().cpu.tcu, 0u);
 }
 
-// The port's thirteen bytes inside the machine's: a presence byte, then the pad or
-// twelve zeros, which the decoder requires.
+// A socket's thirteen bytes inside the machine's: a presence byte, then the pad or
+// twelve zeros, which the decoder requires. An empty port is its kind, 0, and four
+// such sockets.
 TEST(JoypadBytes, AnAbsentPadIsAPresenceByteAndTwelveZeros) {
   const auto state = std::make_unique<SnesState>();
   fillMachine(*state);
-  state->pads[0] = std::nullopt;
+  state->portKind[0] = PortKind::Empty;
+  state->pads[0][0] = std::nullopt;
   const std::vector<std::uint8_t> bytes = state->asBytes();
-  for (std::size_t i = 0u; i < 13u; ++i) EXPECT_EQ(bytes[kPortsAt + i], 0u) << "at " << i;
-  EXPECT_EQ(bytes[kPortsAt + 13u], 1u);  // the second port still holds its pad
+  for (std::size_t i = 0u; i < kPortBytes; ++i) EXPECT_EQ(bytes[kPortsAt + i], 0u) << "at " << i;
+  EXPECT_EQ(bytes[kPortsAt + kPortBytes], 2u);  // the second port still holds its multitap
 
   const std::optional<SnesState> decoded = SnesState::fromBytes(bytes);
   ASSERT_TRUE(decoded.has_value());
-  EXPECT_FALSE(decoded->pads[0].has_value());
-  EXPECT_TRUE(decoded->pads[1].has_value());
+  EXPECT_EQ(decoded->portKind[0], PortKind::Empty);
+  EXPECT_FALSE(decoded->pads[0][0].has_value());
+  EXPECT_EQ(decoded->portKind[1], PortKind::Multitap);
+  EXPECT_TRUE(decoded->pads[1][0].has_value());
+  EXPECT_FALSE(decoded->pads[1][1].has_value());
 
-  // An empty port with a button byte set is not one the encoder writes.
-  std::vector<std::uint8_t> pressed = bytes;
-  pressed[kPortsAt + 1u] = 1u;
-  EXPECT_FALSE(SnesState::fromBytes(pressed).has_value());
-  std::vector<std::uint8_t> lastPressed = bytes;
-  lastPressed[kPortsAt + 12u] = 1u;
-  EXPECT_FALSE(SnesState::fromBytes(lastPressed).has_value());
+  // An empty socket with a button byte set is not one the encoder writes: the
+  // empty port's first socket, and the multitap's empty socket B.
+  const std::size_t emptyB = kPortsAt + kPortBytes + 1u + kSocketBytes;
+  for (const std::size_t at : {kPortsAt + 2u, kPortsAt + 13u, emptyB + 1u, emptyB + 12u}) {
+    std::vector<std::uint8_t> pressed = bytes;
+    pressed[at] = 1u;
+    EXPECT_FALSE(SnesState::fromBytes(pressed).has_value()) << "at " << at;
+  }
+}
+
+// A port's kind bounds its sockets: an empty port holds none, a pad's port holds
+// its pad in socket 0 and nothing in the others, a multitap's any of the four.
+TEST(SnesStateBytes, APortsKindBoundsItsSockets) {
+  const auto state = std::make_unique<SnesState>();
+  fillMachine(*state);
+  // Port 1 holds a pad with nothing pressed, so a presence byte changed alone
+  // leaves twelve zeros after it, which an empty socket allows.
+  state->pads[0][0] = Joypad{};
+  const std::vector<std::uint8_t> good = state->asBytes();
+  ASSERT_TRUE(SnesState::fromBytes(good).has_value());
+  const auto set = [&good](std::size_t at, unsigned value) {
+    std::vector<std::uint8_t> bad = good;
+    bad[at] = static_cast<std::uint8_t>(value);
+    return bad;
+  };
+  const auto socketAt = [](std::size_t port, std::size_t socket) {
+    return kPortsAt + port * kPortBytes + 1u + socket * kSocketBytes;
+  };
+  EXPECT_TRUE(refused(set(kPortsAt, 3u))) << "a kind past Multitap";
+  EXPECT_TRUE(refused(set(kPortsAt, 0u))) << "an empty port with its first socket present";
+  EXPECT_TRUE(refused(set(socketAt(0u, 0u), 0u))) << "a pad's port with no pad in socket 0";
+  EXPECT_TRUE(refused(set(socketAt(0u, 1u), 1u))) << "a pad's port with a pad in socket 1";
+  EXPECT_TRUE(refused(set(socketAt(0u, 3u), 1u))) << "a pad's port with a pad in socket 3";
+
+  const std::optional<SnesState> tap = SnesState::fromBytes(set(kPortsAt, 2u));
+  ASSERT_TRUE(tap.has_value()) << "a multitap with socket A alone";
+  EXPECT_EQ(tap->portKind[0], PortKind::Multitap);
+  std::vector<std::uint8_t> filled = good;
+  filled[socketAt(1u, 1u)] = 1u;
+  const std::optional<SnesState> four = SnesState::fromBytes(filled);
+  ASSERT_TRUE(four.has_value()) << "a multitap with all four sockets";
+  EXPECT_EQ(four->pads[1][1], Joypad{});
+  std::vector<std::uint8_t> bare = good;
+  for (const std::size_t socket : {0u, 2u, 3u}) {
+    const std::size_t at = socketAt(1u, socket);
+    std::fill(bare.begin() + static_cast<std::ptrdiff_t>(at),
+              bare.begin() + static_cast<std::ptrdiff_t>(at + kSocketBytes), std::uint8_t{0u});
+  }
+  const std::optional<SnesState> empty = SnesState::fromBytes(bare);
+  ASSERT_TRUE(empty.has_value()) << "a multitap with nothing in it";
+  for (std::size_t socket = 0u; socket < 4u; ++socket) EXPECT_FALSE(empty->pads[1][socket].has_value());
 }
 
 }  // namespace

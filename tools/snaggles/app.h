@@ -85,6 +85,7 @@
 #include "player/run.h"
 #include "player/run_options.h"
 #include "snaggles/dialogs.h"
+#include "snaggles/mapping_view.h"
 #include "snaggles/menu.h"
 #include "snaggles/new_disassembly_view.h"
 #include "snaggles/settings.h"
@@ -151,8 +152,43 @@ class App {
 
   void openSettings();
   // The Settings window drawn, at most sixty times a second, and what the person
-  // did in it taken.
+  // did in it taken. While it shows the Controls tab every connected gamepad is held
+  // open (`holdPads`) and the keyboard and the pads are read for the mapping's capture.
   void paintSettings();
+  // The controller mapping the Controls tab shows, read again: the file a run
+  // would read (`player::chooseConfigPath`), filled from the built-in one, or the
+  // built-in one where there is none.
+  void readMapping();
+  // `text` written whole to the mapping's file, or to `config/input/default.snagpad`
+  // in the person's files where the built-in mapping is in use, then the mapping
+  // read again and handed to the running game and the menus' chords. A disk that
+  // refuses is an alert, and nothing else changes.
+  void writeMapping(const std::string& text);
+  // The person's presets, each `config/input/presets/<name>.snagpad` that reads,
+  // filled from `shipped`, by name; one that does not read is said on standard
+  // error and left out.
+  [[nodiscard]] std::vector<MappingPreset> readPresets(const player::PadConfig& shipped) const;
+  // The mapping in use kept as the preset `name`, replacing one of that name, and
+  // selected; a disk that refuses is an alert.
+  void savePreset(const std::string& name);
+  // The preset `name` removed, once the person confirms.
+  void deletePreset(const std::string& name);
+  // The mapping file `path` kept as a preset named after it, its text as it is,
+  // and selected; a file that does not read, or a disk that refuses, is an alert.
+  void importMapping(const std::filesystem::path& path);
+  // The preset `name` selected, empty for Default: `[controls] mapping` names its
+  // file, or nothing, and the mapping applies at once (`change`).
+  void selectPreset(const std::string& name);
+  // Where the preset `name` is kept: `config/input/presets/<name>.snagpad` in the
+  // person's files. Needs the files' root.
+  [[nodiscard]] std::filesystem::path presetPath(const std::string& name) const;
+  // Every gamepad connected held open, each one SDL already holds the same
+  // gamepad counted twice; the ones gone closed. `releasePads` closes them all.
+  void holdPads();
+  void releasePads();
+  // What the keyboard, while the Settings window has its focus, and the held gamepads
+  // hold now.
+  [[nodiscard]] CaptureInput captureInput() const;
   void openNewDisassembly();
   void paintNewDisassembly();
 
@@ -265,6 +301,14 @@ class App {
 
   OwnWindow settings_;
   SettingsEdits settingsEdits_;
+  bool settingsOnControls_ = false;  // the Settings window's last drawing showed the Controls tab
+  MappingView mapping_;              // the mapping the Controls tab shows
+  std::string mappingPath_;          // the person's file it was read from; empty for the built-in one
+  struct HeldPad {
+    SDL_JoystickID id;
+    SDL_Gamepad* handle;
+  };
+  std::vector<HeldPad> heldPads_;  // the gamepads held open while the Controls tab shows
 
   OwnWindow newDisassembly_;
   NewDisassemblyChoice newChoice_;

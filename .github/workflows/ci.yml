@@ -175,6 +175,10 @@ jobs:
       - name: Configure
         shell: powershell
         run: |
+          if (Test-Path "$env:USERPROFILE\snaggletooth-ci-build.unfinished") {
+            Write-Host "The last build did not finish: building from nothing."
+            if (Test-Path C:\snaggletooth-ci-build) { Remove-Item C:\snaggletooth-ci-build -Recurse -Force }
+          }
           cmake -S $env:GITHUB_WORKSPACE -B C:\snaggletooth-ci-build `
             -G "Visual Studio 17 2022" -A x64 `
             -DSNAGGLETOOTH_SPC700_VECTORS="$env:SPC700_VECTORS" `
@@ -183,7 +187,15 @@ jobs:
 
       - name: Build
         shell: powershell
-        run: cmake --build C:\snaggletooth-ci-build --config Release --parallel
+        # The build folder is kept between runs, and MSBuild can take an object left by
+        # a build that was killed as up to date. The .unfinished file stands from the
+        # build's start until it succeeds, and Configure clears the folder where it finds
+        # one. It is kept outside the folder, so a clearing cut short is done again.
+        run: |
+          New-Item -ItemType File -Path "$env:USERPROFILE\snaggletooth-ci-build.unfinished" -Force | Out-Null
+          cmake --build C:\snaggletooth-ci-build --config Release --parallel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item "$env:USERPROFILE\snaggletooth-ci-build.unfinished"
 
       - name: Test
         shell: powershell
@@ -455,6 +467,10 @@ jobs:
       - name: Configure
         shell: powershell
         run: |
+          if (Test-Path "$env:USERPROFILE\snaggletooth-ci-build.unfinished") {
+            Write-Host "The last build did not finish: building from nothing."
+            if (Test-Path C:\snaggletooth-ci-build) { Remove-Item C:\snaggletooth-ci-build -Recurse -Force }
+          }
           cmake -S $env:GITHUB_WORKSPACE -B C:\snaggletooth-ci-build `
             -G "Visual Studio 17 2022" -A ARM64 `
             -DSNAGGLETOOTH_SPC700_VECTORS="$env:SPC700_VECTORS" `
@@ -463,7 +479,15 @@ jobs:
 
       - name: Build
         shell: powershell
-        run: cmake --build C:\snaggletooth-ci-build --config Release --parallel
+        # The build folder is kept between runs, and MSBuild can take an object left by
+        # a build that was killed as up to date. The .unfinished file stands from the
+        # build's start until it succeeds, and Configure clears the folder where it finds
+        # one. It is kept outside the folder, so a clearing cut short is done again.
+        run: |
+          New-Item -ItemType File -Path "$env:USERPROFILE\snaggletooth-ci-build.unfinished" -Force | Out-Null
+          cmake --build C:\snaggletooth-ci-build --config Release --parallel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item "$env:USERPROFILE\snaggletooth-ci-build.unfinished"
 
       - name: Test
         shell: powershell

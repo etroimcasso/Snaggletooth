@@ -10,10 +10,10 @@
 //
 //   class Window final : public player::FramePort {
 //     void show(const player::Shown& picture) override { present(picture); }
-//     player::PadPair pads(std::uint32_t, bool live) override {
+//     player::PortsHeld pads(std::uint32_t, bool live) override {
 //       pumpEvents();
-//       return live ? player::PadPair{.one = held(JoypadPort::One), .two = held(JoypadPort::Two)}
-//                   : player::PadPair{};
+//       return live ? player::PortsHeld{.one = held(JoypadPort::One), .two = held(JoypadPort::Two)}
+//                   : player::PortsHeld{};
 //     }
 //     ...
 //   };
@@ -25,9 +25,10 @@
 //   while (game.step()) {
 //   }
 //
-// Every call arrives on the thread the game's side is stepped on. `show`,
-// `shape`, `showDevice`, `takeSpeed`, `pads` and `rate` arrive from inside the
-// machine's frame report, in that order within a frame, and `pads` once more
+// Every call arrives on the thread the game's side is stepped on. `shape`,
+// `presentWithin`, `show` or `showDevice`, `takeSpeed`, `takePresent`, `pads` and
+// `rate` arrive from inside the machine's frame report, in that order within a
+// frame, and `pads` once more
 // from `GameLoop::beginRun`; the others arrive from `GameLoop::step`, between
 // two runs of the machine.
 //
@@ -43,16 +44,10 @@
 #include "player/display.h"
 #include "player/interlace.h"
 #include "player/panel.h"
+#include "player/pads.h"
 #include "snaggletooth/snes/snes.h"
 
 namespace snaggletooth::player {
-
-// What each controller port holds at a frame's sample point; nothing is a
-// socket with no controller in it.
-struct PadPair {
-  std::optional<Joypad> one;
-  std::optional<Joypad> two;
-};
 
 // What a run paces by once the window has taken a speed.
 struct SpeedPlan {
@@ -69,6 +64,13 @@ struct SpeedPlan {
   std::uint64_t showEvery = 0;
   bool unthrottled = false;  // no frame waits for its deadline
   bool scaled = false;       // the run plays at a speed other than the console's
+};
+
+// A show the window presented: its number among the run's shows, the first being
+// 1, and the run's clock when the window reported it.
+struct Present {
+  std::uint64_t sequence = 0;
+  std::uint64_t nanos = 0;
 };
 
 class FramePort {
@@ -88,13 +90,24 @@ class FramePort {
   // Under --gpu-ppu: the top-left `width` by `rows` texels of the device's
   // texture to present, in place of `show`.
   virtual void showDevice(unsigned width, unsigned rows) = 0;
+  // Told before each `show` and `showDevice`: the nanoseconds left until the frame
+  // is due by the run's clock, 0 where it is already due. A port that waits for its
+  // present waits no longer than this, so the display never holds the run under its
+  // rate; a port that does not wait leaves it.
+  virtual void presentWithin(std::uint64_t nanos) { static_cast<void>(nanos); }
+  // At a frame's end: the newest present the window reported since the last one
+  // taken, or nothing. A run held to its display moves its schedule toward it
+  // (`GameLoop`); nothing waits for it. A port whose present is made on the game's
+  // own thread, and waits for the display there, answers nothing.
+  [[nodiscard]] virtual std::optional<Present> takePresent() { return std::nullopt; }
   // A speed asked for (`takeSpeedAsked`), taken at this frame's end: the window
   // sets its present for it and answers what the run paces by from here.
   [[nodiscard]] virtual SpeedPlan takeSpeed(const Speed& speed) = 0;
-  // The sample point of frame `frame`, after the frame's wait: every event
-  // waiting is taken, and with `live` the answer is what each port holds now. A
-  // run driven by a script passes `live` false and reads no part of the answer.
-  [[nodiscard]] virtual PadPair pads(std::uint32_t frame, bool live) = 0;
+  // The sample point of frame `frame`, after the frame's wait: with `live` the
+  // answer is what each port holds at this moment, read from the devices here:
+  // nothing, a pad, or a multitap and its four sockets (`PortsHeld`). A run
+  // driven by a script passes `live` false and reads no part of the answer.
+  [[nodiscard]] virtual PortsHeld pads(std::uint32_t frame, bool live) = 0;
   // Every thirtieth frame: the rate over those thirty as `60.098 fps`, and the
   // clock's reading it was worked out at.
   virtual void rate(const std::string& text, std::uint64_t nanos) = 0;

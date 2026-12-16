@@ -998,7 +998,7 @@ The three sizes are ceilings the host sets, and the snapshot files' ceiling is t
 | `BufferedRun(machine, rom, directory, options)` | sets the three observers and starts the threads. Throws `std::logic_error` where `ObservedRun`'s constructor does, and `std::runtime_error` when `directory` cannot be created. The buffer's files go under `directory/cpu` and `directory/sound`, 64 blocks of 1,048,576 bytes to a file, each file removed once every block in it has been read back; the snapshots go under `directory/snapshots`, one file a snapshot, removed with the buffer's. Files a run ended by a forced kill left in those three directories are removed when the next run over the directory starts. |
 | `keyframe()` | puts the whole machine into the buffer, once a frame between two of the host's calls; the run checks the work RAM it keeps against it |
 | `reset()` | pulls the console's reset line as `ObservedRun::reset()` does |
-| `joypad(port, pad)` | tells the run a pad the host presents, from wherever it calls `Snes::setJoypad`, a frame report included; the run keeps it for the values and for the machine it rebuilds at a planned routine's entry. A pad presented before the run was bound need not be told. Does nothing once the buffer is full or the run is finished. |
+| `port(port, held)` | tells the run what the host presents to a port — nothing, a pad or a multitap, as a `PortState` ([input-script.md §6](input-script.md#6-library)) — from wherever it calls `Snes::setJoypad` or `Snes::setMultitap`, a frame report included; the run keeps it for the values and for the machine it rebuilds at a planned routine's entry. What was presented before the run was bound need not be told. Does nothing once the buffer is full or the run is finished. |
 | `plan(plan)` | the routines to keep a footprint and a snapshot for, as the second run keeps them: each one's first entry from then on takes its snapshot, the machine rebuilt from the keyframe before it and checked against the entry's record, and written to a file under `directory/snapshots` while those files stand under their ceiling, kept in RAM otherwise. Called once, on any thread but a report's; a second call, or one after `finish()`, throws `std::logic_error`. An empty plan releases a run built with `awaitPlan` and keeps nothing. |
 | `enumerate(plan, notes, progress)` | runs, on the calling thread, each value of each input of each routine of `plan` the run holds a snapshot for, from the snapshot, read back from its file where it has one, one routine's at a time, and the footprint as they stood at the last `observation()`, or at `finish()` once the run is finished, with the pads the host presented, as the second run runs them; answers the outcomes and the five counts and nothing else, the values' notes to `notes` and `enumerating` to `progress` once a value. A routine the run was handed and has not entered is noted `enumerate <label>: the run did not enter it; nothing run`; one it was never handed is not. A routine whose snapshot file does not read back is noted `enumerate <label>: its snapshot could not be read back: <why>; nothing run`. Throws `std::logic_error` before the first `observation()` or `finish()` after `plan()`. |
 | `frame()` | the beam's wraps to line 0, counted on the host's thread |
@@ -1018,7 +1018,7 @@ The three sizes are ceilings the host sets, and the snapshot files' ceiling is t
 
 The thread that plays the main CPU's blocks in order works at `Normal`, the class a thread starts with: the pool's checks and every observation wait on it. Each other thread the run starts works at a class under the host's thread's (`ThreadClass`): `Lowered` for the pool's threads and the sound CPU's, `LoweredForFiles` for the two that move the buffer's blocks to files and back. `setThisThreadClass(which)` sets the calling thread's class and `thisThreadClass()` answers the one it last set, `Normal` before it set one.
 
-- Every member but `progress()`, `full()`, `atLimit()`, `memoryOver()`, `memoryAtLevel()`, `observation()`, `plan()` and `enumerate()` is called on the host's thread between two of its calls into the machine, and none from inside a report but `joypad()`. The host makes no call into the guest and restores no state while the run is bound.
+- Every member but `progress()`, `full()`, `atLimit()`, `memoryOver()`, `memoryAtLevel()`, `observation()`, `plan()` and `enumerate()` is called on the host's thread between two of its calls into the machine, and none from inside a report but `port()`. The host makes no call into the guest and restores no state while the run is bound.
 - `keyframe()`, `reset()`, `observation()`, `plan()`, `setLimits()`, `setMemoryLevel()`, `setSnapshotLimit()` and `hostStopped()` throw `std::logic_error` once the run is finished, and so does a second `finish()`. `enumerate()` answers after `finish()`.
 - Under `awaitPlan`, `observation()` waits for `plan()` as well.
 - A planned routine's machine that cannot be rebuilt from the keyframe before its entry is noted `enumerate <label>: the machine at its entry could not be rebuilt from the keyframe at frame <n>: <why>; nothing run`, once, and the routine is not snapshotted again.
@@ -1039,9 +1039,9 @@ options.atLimit = disasm::AtLimit::Keep;
 options.awaitPlan = true;
 disasm::BufferedRun run{machine, image, "cartridge/buffer", options};
 run.plan(disasm::disassembleCartridge(planning).plan);  // empty where the tree holds no record
-// ... the host's loop, and wherever it presents a pad:
-machine.setJoypad(snaggletooth::JoypadPort::One, pad);
-run.joypad(snaggletooth::JoypadPort::One, pad);
+// ... the host's loop, and wherever it presents a port's controllers:
+disasm::presentPort(machine, snaggletooth::JoypadPort::One, held);
+run.port(snaggletooth::JoypadPort::One, held);
 // ... then the tree:
 std::vector<std::string> notes;
 disasm::RunObservation seen = run.finish(notes);

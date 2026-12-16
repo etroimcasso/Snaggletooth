@@ -1160,7 +1160,7 @@ void LiveDisassembly::togglePause() {
 
 void LiveDisassembly::reset() { impl_->run->reset(); }
 
-void LiveDisassembly::joypad(JoypadPort port, const std::optional<Joypad>& pad) { impl_->run->joypad(port, pad); }
+void LiveDisassembly::port(JoypadPort port, const disasm::PortState& held) { impl_->run->port(port, held); }
 
 std::uint32_t LiveDisassembly::frame() const noexcept { return impl_->run->frame(); }
 
