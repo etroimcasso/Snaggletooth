@@ -40,12 +40,14 @@ inline void cpuRelax() noexcept {
 #endif
 }
 
-// How long a thread of the machine's stays awake with nothing to run before it
-// parks: long enough to cover the gap from one line's port reads, or one line's
-// entry, to the next line's at the console's rate, and the gap between a host's
-// calls inside one frame, so a thread the console is about to need is awake; short
-// enough that a host's sleep inside a report, or between frames, leaves no core busy.
-constexpr std::chrono::microseconds kHotWindow{100};
+// How long the audio thread stays awake with nothing to run after the console
+// waited for it: long enough to cover the gap between one port read and the next
+// of a program's handshake, so a thread the console is about to need is awake;
+// short enough that the window after a handshake's last read leaves no core busy.
+constexpr std::chrono::microseconds kApuHotWindow{100};
+// The picture thread's: nothing on the console spins for it, so it parks as soon
+// as it has drawn every entry handed to it.
+constexpr std::chrono::microseconds kPictureHotWindow{0};
 // Relaxed turns between two readings of the clock in a thread's wait loop.
 constexpr std::uint32_t kClockEvery = 64u;
 // Relaxed turns the console makes before it sleeps for the picture thread: enough
@@ -57,6 +59,12 @@ constexpr std::uint32_t kSleepAfterTurns = 256u;
 // wait, a call's return — so what a sleeping thread has not run is never more than
 // this, and what it runs is the same count in the same order.
 constexpr std::uint64_t kApuBatch = 1024u;
+// Picture entries the console logs before it publishes the count to the thread.
+// The count is also published before every wait for the thread — a report's, a
+// call's return, a full ring's, a sprite slot's — so what the thread has not been
+// handed is never more than this, and what it draws is the same entries in the
+// same order.
+constexpr std::uint64_t kPictureBatch = 32u;
 
 // The APU advances by an exact rational share of the master cycles that elapse.
 // The APU runs off a 24.576 MHz crystal divided by 24 — a 1,024,000 Hz cycle rate
@@ -3194,7 +3202,7 @@ void Snes::Worker::nudge() noexcept {
 }
 
 void Snes::Worker::beginThread() noexcept {
-  hotUntil = std::chrono::steady_clock::now() + kHotWindow;
+  hotUntil = std::chrono::steady_clock::now() + hotWindow;
   worked = false;
 }
 
@@ -3210,7 +3218,7 @@ bool Snes::Worker::awaitWork(const std::atomic<bool>& inFlight, HasWork hasWork)
     if (stop.load(std::memory_order_acquire)) return false;
     if (hasWork(std::memory_order_acquire)) return true;
     if (needed.load(std::memory_order_relaxed) && needed.exchange(false, std::memory_order_relaxed)) {
-      hotUntil = Clock::now() + kHotWindow;
+      hotUntil = Clock::now() + hotWindow;
     }
     if (++turns == kClockEvery) {
       turns = 0;
@@ -3218,7 +3226,7 @@ bool Snes::Worker::awaitWork(const std::atomic<bool>& inFlight, HasWork hasWork)
       const bool keepOpen = worked && now < hotUntil;
       worked = false;
       if (keepOpen) {
-        hotUntil = now + kHotWindow;
+        hotUntil = now + hotWindow;
       } else if (now >= hotUntil) {
         park(inFlight, hasWork);
         hotUntil = Clock::time_point{};  // shut: a need opens it
@@ -3281,6 +3289,7 @@ void Snes::Worker::waitSleeping(std::uint64_t target) noexcept {
 void Snes::startApuThread() {
   // The id is set before the flight's flag goes up, so before the first audio cycle
   // is released and before any report of the audio machine's observer.
+  link_.worker.hotWindow = kApuHotWindow;
   link_.worker.start([this] {
     if (threadStart_) threadStart_();
     apuThreadBody();
@@ -3375,6 +3384,7 @@ void Snes::apuThreadBody() noexcept {
 // ---- the picture thread ----
 
 void Snes::startPictureThread() {
+  picture_->worker.hotWindow = kPictureHotWindow;
   picture_->worker.start([this] {
     if (threadStart_) threadStart_();
     pictureThreadBody();
@@ -3396,16 +3406,33 @@ void Snes::pushEvent(const PictureEvent& event) noexcept {
   // transfer writing the chip every eight master cycles of the longest frame, plus
   // its lines and the beam's entry, and the ring holds more: a watched machine never
   // waits on a slot. The wait below is for an unwatched machine whose thread the
-  // host starves.
+  // host starves. The console hands the entries over in batches of kPictureBatch,
+  // and at every point that depends on them.
   static_assert(kEventRing > kLongLineMaster * (kPalLines + 1u) / 8u + kPalLines + 2u,
                 "the event ring holds more entries than the longest frame can log");
   PictureLink& picture = *picture_;
-  const std::uint64_t index = picture.worker.released.load(std::memory_order_relaxed);
+  const std::uint64_t index = picture.worker.released.load(std::memory_order_relaxed) + picture.pending;
   // A full ring waits, sleeping, for the thread to apply the entry this one takes
   // the slot of, so none is lost.
-  if (index >= kEventRing) [[unlikely]] picture.worker.waitSleeping(index + 1u - kEventRing);
+  if (index >= kEventRing) [[unlikely]] waitPictureFor(index + 1u - kEventRing);
   picture.events[static_cast<std::size_t>(index % kEventRing)] = event;
-  picture.worker.release(1u);
+  ++picture.pending;
+  if (picture.pending >= kPictureBatch) publishPicture();
+}
+
+void Snes::publishPicture() noexcept {
+  PictureLink& picture = *picture_;
+  if (picture.pending == 0u) return;
+  picture.worker.release(picture.pending);
+  picture.pending = 0;
+}
+
+void Snes::waitPictureFor(std::uint64_t target) noexcept {
+  // A thread already past the target needs nothing published: the paths that call
+  // this for every entry once the counts pass their rings return here.
+  if (picture_->worker.done.load(std::memory_order_acquire) >= target) return;
+  publishPicture();
+  picture_->worker.waitSleeping(target);
 }
 
 void Snes::pushAccess(PictureEventKind kind, std::uint16_t offset, std::uint8_t value,
@@ -3432,7 +3459,7 @@ void Snes::stageLine() noexcept {
   PictureLink& picture = *picture_;
   const std::size_t slot = static_cast<std::size_t>(picture.linesPushed % kLineRing);
   // A slot whose last line the thread has not taken yet waits, sleeping, for it.
-  if (picture.lineEvent[slot] != 0u) picture.worker.waitSleeping(picture.lineEvent[slot]);
+  if (picture.lineEvent[slot] != 0u) waitPictureFor(picture.lineEvent[slot]);
   picture.lines[slot] = state_.ppu.sprites;
 }
 
@@ -3440,7 +3467,7 @@ void Snes::pushLine() noexcept {
   PictureLink& picture = *picture_;
   const std::size_t slot = static_cast<std::size_t>(picture.linesPushed % kLineRing);
   ++picture.linesPushed;
-  picture.lineEvent[slot] = picture.worker.released.load(std::memory_order_relaxed) + 1u;
+  picture.lineEvent[slot] = picture.worker.released.load(std::memory_order_relaxed) + picture.pending + 1u;
   pushEvent(PictureEvent{.offset = state_.ppu.mosaicBlockLine,
                          .hpos = static_cast<std::uint16_t>(slot),
                          .hdot = 0u,
@@ -3475,7 +3502,8 @@ void Snes::waitPicture() noexcept {
                          .value = 0u,
                          .byte0 = 0u,
                          .byte1 = 0u});
-  picture.worker.waitSleeping(picture.worker.released.load(std::memory_order_relaxed));
+  // The entry and every one logged before it, published and drawn.
+  waitPictureFor(picture.worker.released.load(std::memory_order_relaxed) + picture.pending);
   // The two fields the picture writes, which nothing on this thread writes.
   state_.ppu.tiles = picture.view.tiles;
   state_.ppu.lastMain = picture.view.lastMain;

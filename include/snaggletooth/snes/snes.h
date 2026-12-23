@@ -510,13 +510,14 @@ struct SnesConfig {
   // calling thread keeps the chip's registers, its memories, the beam and the two
   // sprite passes, and logs every access to the chip and every line's start for the
   // thread, which draws the dots between them from a copy of the chip's state it
-  // keeps equal to the console's by the same accesses. The console waits for the
-  // thread, sleeping, at a call's return, before a frame, timeline or save report, and before a
-  // restore or a reset, so both stand at one picture there; the thread parks whenever
-  // it has nothing to draw. As with the audio thread, the process spends a little
-  // more CPU in total and each thread has less to do, so each core carries a lighter
-  // load and a host whose cores are each too slow keeps up by running the work in
-  // parallel. The pixels and the state are the same either way: every frame handed
+  // keeps equal to the console's by the same accesses. The console hands the entries
+  // over in batches of 32, and waits for the thread, sleeping, at a call's return,
+  // before a frame, timeline or save report, and before a restore or a reset,
+  // handing over what it holds first, so both stand at one picture there; the thread
+  // parks as soon as it has drawn everything handed to it. As with the audio thread,
+  // the process spends a little more CPU in total and each thread has less to do, so
+  // each core carries a lighter load and a host whose cores are each too slow keeps
+  // up by running the work in parallel. The pixels and the state are the same either way: every frame handed
   // over is the frame the calling thread would have drawn, and state() at every
   // return is the state it would hold. This is the first thread to turn on for such
   // a host; apuThread joins it only where it alone does not hold the console's frame
@@ -860,8 +861,8 @@ class Snes {
   // thread. On a machine built with SnesConfig::ppuThread on, they are drawn on the
   // machine's picture thread during the call instead, from the accesses to the chip
   // the console logs for it; when step() returns, the thread has drawn every dot the
-  // beam passed and both stand at one picture. The picture thread starts and parks
-  // as the audio thread does.
+  // beam passed and both stand at one picture. The picture thread starts as the
+  // audio thread does and parks as soon as it has drawn what it was handed.
   std::uint32_t step();
 
   // Runs exactly `budget` master cycles and returns that count. A cycle is priced
@@ -1311,9 +1312,16 @@ class Snes {
   // copies the two fields the picture writes, `tiles` and `lastMain`, from the
   // thread's view into the state. Nothing on a machine built with the thread off.
   void waitPicture() noexcept;
-  // Logs one entry for the thread, waiting, sleeping, for a slot when the ring is
-  // full; an access to the chip at the beam position it was applied at, with the
-  // inputs it took.
+  // Publishes the entries the console has logged and not yet handed to the thread,
+  // and wakes the thread if it parked.
+  void publishPicture() noexcept;
+  // The console's wait for the thread to have applied `target` entries: nothing when
+  // it already has; otherwise the pending entries published, then the sleeping wait.
+  void waitPictureFor(std::uint64_t target) noexcept;
+  // Logs one entry for the thread, publishing the batch once it holds
+  // kPictureBatch entries, and waiting, sleeping, for a slot when the ring is full;
+  // an access to the chip at the beam position it was applied at, with the inputs
+  // it took.
   void pushEvent(const PictureEvent& event) noexcept;
   void pushAccess(PictureEventKind kind, std::uint16_t offset, std::uint8_t value,
                   const PpuInputs& in) noexcept;
@@ -2000,14 +2008,17 @@ class Snes {
   // entries for the other — and the thread counts what it has run in `done`, never
   // running past `released`. Both count from zero at the machine's construction and
   // are equal whenever the two stand at one point, so neither is state: a snapshot
-  // carries neither, and a restore leaves them equal. The thread stays awake for a
-  // short window after it last ran work or the console last waited for it, and
-  // parks on `wake` otherwise: `parked` says it has, `needed` that the console is
-  // waiting for it, `stop` that it ends at its next look. A console that sleeps
-  // while it waits raises `awaited` and sleeps on `caughtUp`, which the thread
-  // signals after each advance of `done` while the flag is up. Each cell sits in a
-  // cache line of its own, held apart by padding written as an array; `hotUntil`
-  // and `worked` are the thread's alone.
+  // carries neither, and a restore leaves them equal. The thread stays awake for its
+  // own window, `hotWindow`, after the console last waited for it, work it runs
+  // while the window is open renewing the window, and parks on `wake` otherwise:
+  // the audio thread's window is 100 µs and the picture thread's 0, so the picture
+  // thread parks as soon as it has drawn what it was handed. `parked` says the
+  // thread has parked, `needed` that the console is waiting for it, `stop` that it
+  // ends at its next look. A console that sleeps while it waits raises `awaited` and
+  // sleeps on `caughtUp`, which the thread signals after each advance of `done`
+  // while the flag is up. Each cell sits in a cache line of its own, held apart by
+  // padding written as an array; `hotWindow`, `hotUntil` and `worked` are the
+  // thread's alone, `hotWindow` set before the thread starts.
   using LinePad = std::array<std::uint8_t, 128>;    // a cache line on the widest machine the library runs on
   struct Worker {
     std::atomic<std::uint64_t> released{0};  // what the console has handed over; written by the console
@@ -2027,6 +2038,7 @@ class Snes {
     std::condition_variable caughtUp;        // the console's sleep
     std::thread thread;
     std::thread::id id;                      // the thread's id, set before the first thing it is handed
+    std::chrono::microseconds hotWindow{0};  // how long the thread stays awake after the console waited for it
     std::chrono::steady_clock::time_point hotUntil{};  // the end of the thread's awake window
     bool worked = false;                     // the thread ran work since it last read the clock
 
@@ -2121,12 +2133,17 @@ class Snes {
   // the thread draws under and how far along the line it has drawn; the entry ring;
   // and the ring of sprite line buffers, one a line, each slot marked with one more
   // than the index of the Line entry that last filled it, so the console waits for
-  // that entry before it fills the slot again. `linesPushed` is the console's alone;
-  // `in` and `drawn` are the thread's between a load and the next, when the console
-  // sets them with the thread idle.
+  // that entry before it fills the slot again. The console counts the entries it
+  // logs in `pending` and publishes them by adding them to the worker's `released`
+  // once `pending` reaches kPictureBatch and before every wait for the thread, so
+  // `pending` is zero whenever the two stand at one picture and is not state; an
+  // entry's index, and a slot's mark, count the pending entries. `pending` and
+  // `linesPushed` are the console's alone; `in` and `drawn` are the thread's between
+  // a load and the next, when the console sets them with the thread idle.
   struct PictureLink {
     Worker worker;
     LinePad pad0{};
+    std::uint64_t pending = 0;  // entries logged and not yet published; the console's alone
     PpuState view{};
     Ppu::Derived derived{};
     PpuInputs in{};
