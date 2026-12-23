@@ -44,7 +44,7 @@ inline void cpuRelax() noexcept {
 // waited for it: long enough to cover the gap between one port read and the next
 // of a program's handshake, so a thread the console is about to need is awake;
 // short enough that the window after a handshake's last read leaves no core busy.
-constexpr std::chrono::microseconds kApuHotWindow{100};
+constexpr std::chrono::microseconds kApuHotWindow{20};
 // The picture thread's: nothing on the console spins for it, so it parks as soon
 // as it has drawn every entry handed to it.
 constexpr std::chrono::microseconds kPictureHotWindow{0};

@@ -2011,7 +2011,7 @@ class Snes {
   // carries neither, and a restore leaves them equal. The thread stays awake for its
   // own window, `hotWindow`, after the console last waited for it, work it runs
   // while the window is open renewing the window, and parks on `wake` otherwise:
-  // the audio thread's window is 100 µs and the picture thread's 0, so the picture
+  // the audio thread's window is 20 µs and the picture thread's 0, so the picture
   // thread parks as soon as it has drawn what it was handed. `parked` says the
   // thread has parked, `needed` that the console is waiting for it, `stop` that it
   // ends at its next look. A console that sleeps while it waits raises `awaited` and

@@ -709,8 +709,8 @@ TEST(SnesPpuThread, TheMachineStopsItsThreadWhenItGoes) {
     Snes never(config(rom, true));  // no call: no thread to stop
   }
   {
-    Snes spinning(config(rom, true));
-    spinning.run(kFrame);  // destroyed while its thread is awake after the call
+    Snes justRun(config(rom, true));
+    justRun.run(kFrame);  // destroyed the moment the call returns
   }
   {
     Snes parked(config(rom, true));
@@ -802,8 +802,8 @@ struct SleepsInReport final : FrameObserver {
 };
 
 TEST(SnesPpuThread, AThreadParkedInsideAReportIsWokenWhenTheConsoleRunsOn) {
-  // Each sleep is 200 times the thread's awake window, so the thread parks inside
-  // the report with the call still in progress; the console's next entries must
+  // The thread parks as soon as it has drawn the frame, so it is parked through
+  // each sleep with the call still in progress; the console's next entries must
   // wake it.
   Pair t(scene(), /*watch=*/false);
   SleepsInReport onLockstep;

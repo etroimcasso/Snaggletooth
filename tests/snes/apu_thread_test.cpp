@@ -660,8 +660,9 @@ struct SleepsInReport final : FrameObserver {
 };
 
 TEST(SnesApuThread, AThreadParkedInsideAReportIsWokenWhenTheConsoleRunsOn) {
-  // Each sleep is 200 times the thread's hot window, so the thread parks inside the
-  // report with the call still in progress; the console's next cycles must wake it.
+  // Each sleep is a thousand times the thread's hot window, so the thread parks
+  // inside the report with the call still in progress; the console's next cycles
+  // must wake it.
   Twin t = twin(handshake());
   SleepsInReport onLockstep;
   SleepsInReport onThreaded;
