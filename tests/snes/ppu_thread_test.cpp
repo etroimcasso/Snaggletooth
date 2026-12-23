@@ -709,8 +709,8 @@ TEST(SnesPpuThread, TheMachineStopsItsThreadWhenItGoes) {
     Snes never(config(rom, true));  // no call: no thread to stop
   }
   {
-    Snes spinning(config(rom, true));
-    spinning.run(kFrame);  // destroyed while its thread is awake after the call
+    Snes justRun(config(rom, true));
+    justRun.run(kFrame);  // destroyed the moment the call returns
   }
   {
     Snes parked(config(rom, true));
@@ -754,6 +754,35 @@ TEST(SnesPpuThread, TheLineRingNeverLosesALineUnderBackpressure) {
   EXPECT_TRUE(t.same());
 }
 
+TEST(SnesPpuThread, AMachineNobodyWatchesWaitsForEachSpriteLineTheThreadHasNotRead) {
+  // Four frames of lines in one call on a machine nobody watches, so no frame report
+  // waits for the thread inside the call, and a thread that sleeps as it starts: the
+  // console runs ahead until every slot of the line ring holds a line the thread has
+  // not taken, then waits for the thread before it fills each slot again, the rest of
+  // the call. A slot filled early is read by the thread while the console writes it,
+  // which ThreadSanitizer reports; the frames watched afterwards hold both machines
+  // to one picture.
+  const Bytes rom = haltedHires();
+  Snes lockstep(config(rom, false));
+  SnesConfig sleepsFirst = config(rom, true);
+  sleepsFirst.threadStart = [] { std::this_thread::sleep_for(std::chrono::milliseconds(200)); };
+  Snes threaded(sleepsFirst);
+  Pictures lockstepFrames;
+  Pictures threadedFrames;
+  lockstep.run(4u * kFrame);
+  threaded.run(4u * kFrame);
+  ASSERT_TRUE(equal(lockstep, threaded, lockstepFrames, threadedFrames)) << "after the unwatched call";
+  lockstep.setFrameObserver(&lockstepFrames);
+  threaded.setFrameObserver(&threadedFrames);
+  lockstep.run(2u * kFrame);
+  threaded.run(2u * kFrame);
+  const std::vector<Frame> a = lockstepFrames.take();
+  const std::vector<Frame> b = threadedFrames.take();
+  ASSERT_GE(b.size(), 1u);
+  EXPECT_EQ(a, b);
+  EXPECT_TRUE(equal(lockstep, threaded, lockstepFrames, threadedFrames)) << "after the watched frames";
+}
+
 TEST(SnesPpuThread, BothThreadsOnAreEqualToTheLockstepMachine) {
   Pair t(scene(), /*watch=*/true, /*audioThread=*/true);
   for (int call = 0; call < 60; ++call) {
@@ -773,8 +802,8 @@ struct SleepsInReport final : FrameObserver {
 };
 
 TEST(SnesPpuThread, AThreadParkedInsideAReportIsWokenWhenTheConsoleRunsOn) {
-  // Each sleep is 200 times the thread's awake window, so the thread parks inside
-  // the report with the call still in progress; the console's next entries must
+  // The thread parks as soon as it has drawn the frame, so it is parked through
+  // each sleep with the call still in progress; the console's next entries must
   // wake it.
   Pair t(scene(), /*watch=*/false);
   SleepsInReport onLockstep;
