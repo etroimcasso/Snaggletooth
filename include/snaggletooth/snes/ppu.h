@@ -450,10 +450,11 @@ class Ppu {
   // the CPU has the video memory, stores nothing for the column, and so does a
   // read in Mode 7, whose field is read through the matrix at every pixel. The
   // machine calls it once for the dots a cycle covers, before those dots' pixels,
-  // watched or not; a dot past the line's last read — column 32's character at
-  // dot 263, column 31's fine scroll at 270 — makes none. A span holding no read
-  // dot, and a span whose reads can only store what the columns already hold, are
-  // each passed over at one test.
+  // watched or not, and on a machine drawing on a GPU device with no frame observer
+  // for the dots up to a write or a return alone; a dot past the line's last read —
+  // column 32's character at dot 263, column 31's fine scroll at 270 — makes none. A
+  // span holding no read dot, and a span whose reads can only store what the columns
+  // already hold, are each passed over at one test.
   void tileReads(std::uint16_t first, std::uint16_t last, const PpuInputs& in) noexcept {
     if (nextReadDot(first) <= last && !readsChangeNothing()) readTiles(first, last, in);
   }

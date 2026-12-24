@@ -558,12 +558,16 @@ struct SnesConfig {
   // frame with the core's compute shader, before the timeline observer, if one is
   // set, is told of the frame; the device's texture then holds the picture, every
   // half-pixel the one the dot renderer draws, and the host presents it. The
-  // machine draws pixels on the CPU only while a frame observer is set, so a host
-  // that sets none and takes the picture from the device has the whole of the
-  // drawing on the GPU; the chip's state, the timeline and everything a program
-  // can observe are the same either way. The constructor throws std::runtime_error
-  // when the device takes no format the shader was built in, when the device
-  // cannot make the pipeline, or when the library was built without the shader.
+  // machine draws no picture line on the CPU while no frame observer is set and
+  // ppuVerify is off: a line is read up to the beam where a write lands inside it or
+  // a call returns inside it, and left to the device otherwise. So at a return
+  // inside a line's picture dots the tile reads and the last main-screen decision in
+  // state() are the line's own up to the beam, and everywhere else they are what the
+  // last line so read left; every pixel, the timeline and everything a program can
+  // observe are the same either way, and a snapshot restores into any machine and
+  // draws exactly. The constructor throws std::runtime_error when the device takes
+  // no format the shader was built in, when the device cannot make the pipeline, or
+  // when the library was built without the shader.
   // The device is the host's object, not part of the state: a snapshot does not
   // carry it, restore() leaves it in place, and the machine calls it only from
   // inside step() and run(), on the calling thread.
@@ -959,14 +963,15 @@ class Snes {
   // machine built with SnesConfig::ppuThread on — whether or not a frame observer
   // is set too, and draws pixels only while a frame observer is set, whether or not
   // this one is; its state, and what a program can observe, are the same either
-  // way. The report is made on the calling thread at the end of the cycle in which
-  // the frame's vertical blank begins, after the frame report and after the GPU
-  // PPU, where it is on, has drawn the frame, for a frame of which at least one
-  // line was recorded. On the observers' terms: the host's object, not part of the
-  // state, so a snapshot does not carry it and restore() leaves it in place. Set it
-  // between calls. Setting it, a restore and a reset each drop the frame in
-  // progress, which is then recorded from the first line whose first read dot the
-  // beam reaches.
+  // way, but for the two fields the picture writes on a machine with a GPU device
+  // (SnesConfig::gpuPpu). The report is made on the calling thread at the end of the
+  // cycle in which the frame's vertical blank begins, after the frame report and
+  // after the GPU PPU, where it is on, has drawn the frame, for a frame of which at
+  // least one line was recorded. On the observers' terms: the host's object, not
+  // part of the state, so a snapshot does not carry it and restore() leaves it in
+  // place. Set it between calls. Setting it, a restore and a reset each drop the
+  // frame in progress, which is then recorded from the first line whose first read
+  // dot the beam reaches.
   void setPpuTimelineObserver(PpuTimelineObserver* observer);
   [[nodiscard]] PpuTimelineObserver* ppuTimelineObserver() const noexcept { return timelineObserver_; }
 
@@ -978,7 +983,10 @@ class Snes {
   // gathered for it, every video-memory page and palette group its reads touch and
   // the field, where the picture reads it, are the ones it drew from then, and no
   // access to the chip landed inside its picture dots; otherwise it is drawn dot by
-  // dot, and the counts below say why. The reasons sum to `drawn`.
+  // dot, and the counts below say why. The reasons sum to `drawn`. On a machine
+  // drawing on a GPU device with no frame observer and ppuVerify off, no line is
+  // drawn and none is taken — the device draws the frame from its timeline — and
+  // every count is 0.
   struct LineReuse {
     unsigned reused = 0;      // taken from the frame before, nothing drawn
     unsigned drawn = 0;       // drawn dot by dot
@@ -1483,6 +1491,10 @@ class Snes {
   // written value stands for every dot after; with the picture drawn on the picture
   // thread, logs the redraw for it. A no-op for any other write.
   void redrawInidispEarly(std::uint32_t address, std::uint8_t busBefore);
+  // Draws the one dot ending at master cycle `endHpos` of the beam's line again, from
+  // the registers as they stand in `ppu`; on a line left to the GPU device, reads it
+  // again, the line left to the device from there as before.
+  void redrawDot(Ppu& ppu, const PpuInputs& in, std::uint16_t endHpos);
 
   // Walks the PPU's Range pass as far as master cycle `to` of a line beginning at
   // `lineStart` reaches — two dots a sprite from the picture's first — finding the
@@ -2259,10 +2271,10 @@ class Snes {
     // reason the comparison found, whether the ten scroll words alone differed,
     // whether this side drew the line from its first read dot (a line the beam was
     // put part-way along by a restore is not kept), whether it is pending (taken
-    // from the record, nothing drawn), where drawing resumes from if an access
-    // lands, whether an access landed inside its picture dots, whether the
-    // verification mode predicted it reused, and whether a picture dot of it was
-    // drawn in half-pixels.
+    // from the record, or left to the GPU device, nothing drawn), where drawing
+    // resumes from if an access lands, whether it is left to the device, whether an
+    // access landed inside its picture dots, whether the verification mode predicted
+    // it reused, and whether a picture dot of it was drawn in half-pixels.
     LineKey key{};
     std::uint64_t drawnAt = 0;
     LineReason reason = LineReason::FirstDrawn;
@@ -2274,6 +2286,10 @@ class Snes {
     bool predicted = false;
     bool drawnInHalfPixels = false;  // a picture dot of the line was drawn in half-pixels
     std::uint16_t pendingFrom = 0;
+    // A line left to the GPU device: pending, as a line the frame before stands in
+    // for is, with no record to take its outputs from; read up to the beam where a
+    // write lands inside it or a call returns inside it, and left again from there.
+    bool leftToDevice = false;
   };
   std::unique_ptr<LineCache> cache_;
 
@@ -2300,11 +2316,13 @@ class Snes {
                                           const PpuInputs& pins) noexcept;
   // The beam at master cycle `hpos` of the line being drawn, where the line must
   // stand drawn: a line pending on the frame before is drawn from its first read
-  // dot up to `hpos`, from the state as it stands, and draws on from there. Where
-  // the call is for a write that disturbs the line (`disturbing`, writeDisturbs's
-  // answer) the line is marked disturbed as well, drawn to its end and not kept,
-  // since its outputs depend on the write. A line whose first read dot has not been
-  // reached cannot be disturbed: its key, built there, sees the write.
+  // dot up to `hpos`, from the state as it stands, and draws on from there; a line
+  // left to the GPU device is read from where it was left up to `hpos`, and is
+  // pending again from there. Where the call is for a write that disturbs the line
+  // (`disturbing`, writeDisturbs's answer) the line is marked disturbed as well,
+  // drawn to its end and not kept, since its outputs depend on the write. A line
+  // whose first read dot has not been reached cannot be disturbed: its key, built
+  // there, sees the write.
   void settleLine(Ppu& ppu, const PpuInputs& in, std::uint16_t hpos, bool disturbing) noexcept;
   // The line's end: a pending line takes its outputs from the record — the tile
   // reads, the last decision and, on a watched machine, its pixels, the frame

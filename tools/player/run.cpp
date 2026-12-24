@@ -2123,14 +2123,20 @@ int GameSession::close() {
 
   if (!o.quiet) {
     std::cerr << loop.frames() << " frames at " << rateText(loop.meanMilliFps()) << " fps\n";
-    // How the picture lines were drawn over the run: taken from the frame before or
-    // drawn, and under --ppu-verify how many drawn lines disagreed with the record.
-    const std::uint64_t lines = loop.linesReused() + loop.linesDrawn();
-    std::cerr << "lines: " << loop.linesReused() << " taken from the frame before, " << loop.linesDrawn()
-              << " drawn";
-    if (lines != 0u) std::cerr << " (" << (loop.linesReused() * 1000u / lines + 5u) / 10u << " % taken)";
-    if (o.ppuVerify) std::cerr << ", " << loop.mismatches() << " mismatches";
-    std::cerr << "\n";
+    // How the picture lines were drawn over the run: every one on the GPU, where the
+    // machine draws on it with no frame observer and is not verifying its lines;
+    // otherwise taken from the frame before or drawn, and under --ppu-verify how many
+    // drawn lines disagreed with the record.
+    if (o.gpuPpu && !o.gpuVerify && !o.ppuVerify) {
+      std::cerr << "lines: every picture line drawn on the GPU\n";
+    } else {
+      const std::uint64_t lines = loop.linesReused() + loop.linesDrawn();
+      std::cerr << "lines: " << loop.linesReused() << " taken from the frame before, " << loop.linesDrawn()
+                << " drawn";
+      if (lines != 0u) std::cerr << " (" << (loop.linesReused() * 1000u / lines + 5u) / 10u << " % taken)";
+      if (o.ppuVerify) std::cerr << ", " << loop.mismatches() << " mismatches";
+      std::cerr << "\n";
+    }
     // What the GPU cost a frame, and under --gpu-verify what the comparison found.
     if (o.gpuPpu && gpuDevice_.drawCount() != 0u) {
       std::cerr << "gpu: " << (gpuDevice_.drawNanos() / gpuDevice_.drawCount() + 500u) / 1000u

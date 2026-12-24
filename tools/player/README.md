@@ -98,6 +98,8 @@ The machine draws a picture line only when something the line reads has changed 
 lines: 76188 taken from the frame before, 23436 drawn (76 % taken)
 ```
 
+Under `--gpu-ppu`, without `--gpu-verify` or `--ppu-verify`, the machine draws no picture line on the CPU, and the line says so: `lines: every picture line drawn on the GPU`.
+
 `--ppu-verify` draws every line and compares it with what the frame before would have stood in with, and the last line adds the count of lines that disagreed, which is 0 on a machine that reuses exactly. It costs the reuse, so it is for proving a run, not for playing one; the run says so —
 
 ```
