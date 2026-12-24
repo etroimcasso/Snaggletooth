@@ -10,6 +10,9 @@
 // equal at every return — the whole state, every frame's pixels and size — and the
 // verifying machine's count of disagreements is held at zero; the counts of how the
 // lines were drawn are read from the machine that reuses, through Snes::lineReuse().
+// The last cases give a machine a GPU device that draws nothing: with no frame
+// observer it leaves every line to the device, and is held to the verifying machine
+// as far as the beam has come.
 //
 // The scene: Mode 1, BG1 and BG2 over distinct tilemaps, BG1 under 4-line mosaic
 // blocks, four 8x8 sprites on a palette of their own, an NMI handler counting frames
@@ -22,13 +25,17 @@
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
+#include <memory>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "gtest/gtest.h"
+#include "snaggletooth/gpu/gpu_ppu.h"
+#include "snaggletooth/snes/ppu_timeline.h"
 #include "snaggletooth/snes/snes.h"
 
 namespace snaggletooth {
@@ -1097,6 +1104,261 @@ TEST(SnesLineReuse, TheCountsRollAsTheBlankBegins) {
     EXPECT_EQ(t.reusing.lineReuse(), t.counts(3)) << "from frame 3's report on";
     EXPECT_EQ(t.verifying.lineReuse(), t.verifyingReports.at(3).counts);
   }
+}
+
+// A GPU device that draws nothing: it takes every format, makes every pipeline, and
+// keeps a count and a digest of the frames it is handed — the packed bytes and the
+// frame's shape — which is everything the machine gives a device to draw from.
+struct StubDevice final : gpu::Device {
+  Bytes buffer;
+  std::uint64_t digest = 1469598103934665603u;
+  unsigned draws = 0;
+  [[nodiscard]] gpu::ShaderFormat formats() const override {
+    return gpu::ShaderFormat::Metallib | gpu::ShaderFormat::Spirv | gpu::ShaderFormat::Dxil;
+  }
+  bool makePipeline(gpu::Pass, const gpu::ShaderBytecode&, gpu::ShaderFormat, std::string&) override {
+    return true;
+  }
+  [[nodiscard]] std::span<std::uint8_t> frameBytes(std::size_t bytes) override {
+    if (buffer.size() < bytes) buffer.resize(bytes);
+    return {buffer.data(), bytes};
+  }
+  void draw(const gpu::Frame& frame) override {
+    ++draws;
+    for (std::size_t at = 0; at < frame.bytes; ++at) fold(buffer[at]);
+    fold(frame.width);
+    fold(frame.height);
+    fold(frame.firstLine);
+  }
+  void fold(std::uint64_t value) {
+    digest ^= value;
+    digest *= 1099511628211u;
+  }
+};
+
+// Whether the library carries the GPU PPU's shader; a machine given a device throws
+// from its constructor where it does not.
+bool carriesShader() {
+  const gpu::ShaderVariants& shader = gpu::ppuShader(gpu::Pass::Pixels);
+  return shader.metallib.data != nullptr || shader.spirv.data != nullptr || shader.dxil.data != nullptr;
+}
+
+SnesConfig deviceConfig(const Bytes& rom, gpu::Device& device, bool verify = false) {
+  SnesConfig c = config(rom, verify, false);
+  c.gpuPpu = &device;
+  return c;
+}
+
+// The counts at every frame's timeline report, from inside it.
+struct CountsAtTheBlank final : PpuTimelineObserver {
+  Snes* machine = nullptr;
+  std::vector<Snes::LineReuse> counts;
+  void frame(const PpuTimeline&) override { counts.push_back(machine->lineReuse()); }
+};
+
+// The beam's last covered dot, where it stands on a picture line before the line's
+// last picture dot, 277; nothing anywhere else, where no dot of a line is left to
+// draw from what its reads stored.
+std::optional<unsigned> pictureDot(const SnesState& s) {
+  const unsigned dot = s.hpos / 4u;
+  if (s.vpos == 0u || s.inVblank || dot >= 277u) return std::nullopt;
+  return dot;
+}
+
+// A device machine nobody watches against one that draws every line: the state equal
+// but for the two fields the picture writes, and those equal as far as the beam has
+// come — each column whose character read, at dot 8c + 7, is behind it, its fine
+// scroll once dot 8c + 22 is, and the last decision once a picture dot is.
+::testing::AssertionResult equalUpToTheBeam(const Snes& device, const Snes& oracle) {
+  const SnesState& got = device.state();
+  const SnesState& want = oracle.state();
+  auto level = std::make_unique<SnesState>(got);
+  level->ppu.tiles = want.ppu.tiles;
+  level->ppu.lastMain = want.ppu.lastMain;
+  if (!(*level == want)) {
+    return ::testing::AssertionFailure() << "a field the picture does not write differs at master " << got.master;
+  }
+  const std::optional<unsigned> dot = pictureDot(got);
+  if (!dot.has_value()) return ::testing::AssertionSuccess();
+  for (unsigned layer = 0u; layer < got.ppu.tiles.size(); ++layer) {
+    for (unsigned column = 0u; column < kTileColumns && 8u * column + 7u <= *dot; ++column) {
+      TileRead read = got.ppu.tiles[layer][column];
+      if (8u * column + 22u > *dot) read.fine = want.ppu.tiles[layer][column].fine;
+      if (!(read == want.ppu.tiles[layer][column])) {
+        return ::testing::AssertionFailure() << "line " << got.vpos << " dot " << *dot << ": background "
+                                             << layer + 1u << " column " << column << " differs";
+      }
+    }
+  }
+  if (*dot >= 22u && !want.ppu.forcedBlank() && !(got.ppu.lastMain == want.ppu.lastMain)) {
+    return ::testing::AssertionFailure() << "line " << got.vpos << " dot " << *dot << ": the last decision differs";
+  }
+  return ::testing::AssertionSuccess();
+}
+
+TEST(SnesLineReuse, AMachineOnADeviceNobodyWatchesDrawsNoLineAndTakesNone) {
+  if (!carriesShader()) GTEST_SKIP() << "the library carries no GPU PPU shader";
+  // Three machines at the same budgets: one drawing every line with no device, one on
+  // a device with a frame observer, and one on a device with none. The still scene,
+  // and the scene with a transfer to BG1's scroll register landing inside a line of
+  // every picture.
+  for (const bool midLine : {false, true}) {
+    SCOPED_TRACE(::testing::Message() << (midLine ? "a write inside a line" : "a still picture"));
+    const Bytes rom = midLine ? scene(Variant{.inPicture = dma(3u, 0x00u, 0x0Du, kBgTiles, 64u)}) : scene();
+    StubDevice watchedDevice;
+    StubDevice device;
+    Snes oracle(config(rom, /*verify=*/true, false));
+    Snes watched(deviceConfig(rom, watchedDevice));
+    Snes machine(deviceConfig(rom, device));
+    Reports oracleReports;
+    Reports watchedReports;
+    CountsAtTheBlank blanks;
+    oracleReports.machine = &oracle;
+    watchedReports.machine = &watched;
+    blanks.machine = &machine;
+    oracle.setFrameObserver(&oracleReports);
+    watched.setFrameObserver(&watchedReports);
+    machine.setPpuTimelineObserver(&blanks);
+    unsigned insideALine = 0u;
+    for (int call = 0; call < 400; ++call) {
+      // A little over a fifth of a frame, so the returns fall all along the lines.
+      const std::uint64_t budget = kFrame / 5u + 331u;
+      oracle.run(budget);
+      watched.run(budget);
+      machine.run(budget);
+      ASSERT_TRUE(equalUpToTheBeam(machine, oracle)) << "after run " << call;
+      ASSERT_TRUE(watched.state() == oracle.state()) << "after run " << call;
+      ASSERT_EQ(machine.lineReuse(), Snes::LineReuse{}) << "after run " << call;
+      if (pictureDot(machine.state()).value_or(0u) >= 22u) ++insideALine;
+    }
+    EXPECT_GE(insideALine, 100u);
+    EXPECT_GE(device.draws, 70u);
+    EXPECT_EQ(device.draws, watchedDevice.draws);
+    EXPECT_EQ(device.digest, watchedDevice.digest);
+    ASSERT_EQ(blanks.counts.size(), device.draws);
+    for (const Snes::LineReuse& counts : blanks.counts) EXPECT_EQ(counts, Snes::LineReuse{}) << describe(counts);
+    ASSERT_EQ(watchedReports.reports.size(), oracleReports.reports.size());
+    EXPECT_EQ(watchedReports.reports.back().frame, oracleReports.reports.back().frame);
+  }
+}
+
+TEST(SnesLineReuse, ALineLeftToADeviceReadsTheDotAWriteToInidispRedraws) {
+  if (!carriesShader()) GTEST_SKIP() << "the library carries no GPU PPU shader";
+  // STA $8F2100 with the screen lit: the last dot of the write's cycle is read under
+  // the byte the bus held, $8F, which is forced blank, and every dot after it under
+  // the $0F written. Where that dot is a column's read the column holds nothing. The
+  // interrupt is stepped across the dots so the write ends on reads and off them.
+  unsigned emptied = 0u;
+  for (std::uint16_t htime = 60u; htime < 76u; ++htime) {
+    SCOPED_TRACE(::testing::Message() << "the interrupt at dot " << htime);
+    const Bytes rom = scene(Variant{.irqBody = {0xA9u, 0x0Fu, 0x8Fu, 0x00u, 0x21u, 0x8Fu},
+                                    .htime = htime,
+                                    .vtime = 100u,
+                                    .irq = true});
+    StubDevice device;
+    Snes oracle(config(rom, /*verify=*/true, false));
+    Snes machine(deviceConfig(rom, device));
+    const auto both = [&](std::uint64_t budget) {
+      oracle.run(budget);
+      machine.run(budget);
+    };
+    while (oracle.state().wram[kFrameCounter] < 2u) both(kFrame / 4u);
+    while (oracle.state().vpos != 99u) both(1000u);
+    while (oracle.state().vpos < 102u) {
+      both(1u);
+      ASSERT_TRUE(equalUpToTheBeam(machine, oracle));
+      if (oracle.state().vpos != 100u || pictureDot(oracle.state()).value_or(0u) < 270u) continue;
+      for (unsigned column = 0u; column < kTileColumns; ++column) {
+        if (oracle.state().ppu.tiles[0][column].planes == 0u) ++emptied;
+      }
+    }
+  }
+  EXPECT_GE(emptied, 1u) << "the redrawn dot was a read on one line at least";
+}
+
+TEST(SnesLineReuse, ASnapshotOfADeviceMachineRestoresIntoAWatchedMachineAndDrawsExactly) {
+  if (!carriesShader()) GTEST_SKIP() << "the library carries no GPU PPU shader";
+  // The scene as it stands, and drawn in half-pixels with BG2 on the sub screen added
+  // to the main one, where each position's left half takes the decision the position
+  // before it made: a snapshot part-way along a line hands on both.
+  const Bytes halfPixels = joined({store(0x2133u, 0x08u), store(0x212Cu, 0x11u), store(0x212Du, 0x02u),
+                                   store(0x2130u, 0x02u), store(0x2131u, 0x61u)});
+  for (const Bytes& inBlank : {Bytes{}, halfPixels}) {
+    SCOPED_TRACE(::testing::Message() << (inBlank.empty() ? "whole pixels" : "half-pixels"));
+    const Bytes rom = scene(Variant{.inBlank = inBlank});
+    unsigned midLine = 0u;
+    for (unsigned at = 0u; at < 24u; ++at) {
+      SCOPED_TRACE(::testing::Message() << "snapshot " << at);
+      StubDevice device;
+      Snes oracle(config(rom, /*verify=*/true, false));
+      Snes machine(deviceConfig(rom, device));
+      Reports oracleReports;
+      oracleReports.machine = &oracle;
+      oracle.setFrameObserver(&oracleReports);
+      const auto both = [&](std::uint64_t budget) {
+        oracle.run(budget);
+        machine.run(budget);
+      };
+      for (int call = 0; call < 17; ++call) both(kFrame / 4u);
+      while (oracle.state().vpos != 90u) both(1000u);
+      both(1364u + at * 57u);
+      const SnesState saved = machine.state();
+      const unsigned line = saved.vpos;
+      const unsigned dot = saved.hpos / 4u;
+      if (dot >= 22u && dot < 277u) ++midLine;
+
+      Snes restored(config(rom, /*verify=*/false, false));
+      Reports restoredReports;
+      restoredReports.machine = &restored;
+      restored.setFrameObserver(&restoredReports);
+      ASSERT_TRUE(restored.restore(saved));
+      oracleReports.reports.clear();
+      for (int call = 0; call < 4; ++call) {
+        oracle.run(kFrame);
+        restored.run(kFrame);
+      }
+      ASSERT_GE(oracleReports.reports.size(), 4u);
+      ASSERT_EQ(restoredReports.reports.size(), oracleReports.reports.size());
+      for (std::size_t frame = 1u; frame < oracleReports.reports.size(); ++frame) {
+        ASSERT_EQ(restoredReports.reports[frame].frame, oracleReports.reports[frame].frame) << "frame " << frame;
+      }
+      // The first frame, from the beam's next position on: the ones before it were
+      // passed before the restore.
+      const Frame& got = restoredReports.reports.front().frame;
+      const Frame& want = oracleReports.reports.front().frame;
+      ASSERT_EQ(got.width, want.width);
+      ASSERT_EQ(got.height, want.height);
+      EXPECT_TRUE(lit(want));
+      const unsigned position = dot < 22u ? 0u : std::min(dot - 21u, 256u);
+      const std::size_t from =
+          (static_cast<std::size_t>(line - 1u) * want.width + position * (want.width / 256u)) * 4u;
+      ASSERT_TRUE(std::equal(got.pixels.begin() + static_cast<std::ptrdiff_t>(from), got.pixels.end(),
+                             want.pixels.begin() + static_cast<std::ptrdiff_t>(from)))
+          << "line " << line << " from position " << position;
+      ASSERT_TRUE(restored.state() == oracle.state()) << "four frames on";
+    }
+    EXPECT_GE(midLine, 12u);
+  }
+}
+
+TEST(SnesLineReuse, UnderPpuVerifyADeviceMachineDrawsEveryLine) {
+  if (!carriesShader()) GTEST_SKIP() << "the library carries no GPU PPU shader";
+  // The verification mode draws every line and counts the ones the frame before could
+  // have stood in for as reused, on a device as on none.
+  const Bytes rom = scene();
+  StubDevice device;
+  Snes oracle(config(rom, /*verify=*/true, false));
+  Snes machine(deviceConfig(rom, device, /*verify=*/true));
+  for (int call = 0; call < 40; ++call) {
+    oracle.run(kFrame / 4u + 331u);
+    machine.run(kFrame / 4u + 331u);
+    ASSERT_TRUE(machine.state() == oracle.state()) << "after run " << call;
+    ASSERT_EQ(machine.lineReuse(), oracle.lineReuse()) << "after run " << call;
+  }
+  const Snes::LineReuse counts = machine.lineReuse();
+  EXPECT_EQ(counts.reused + counts.drawn, kLines) << describe(counts);
+  EXPECT_EQ(counts.mismatches, 0u);
+  EXPECT_GE(device.draws, 9u);
 }
 
 }  // namespace

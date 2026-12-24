@@ -571,14 +571,17 @@ class GpuCase : public ::testing::Test {
   }
 
   // The scene run for `frames` frames on a machine with the device, every report
-  // checked; the checker is returned for what a case asks of the reports.
-  Checker run(const Scene& scene, unsigned frames, bool keepTimelines = false, bool pictureThread = false) {
+  // checked; the checker is returned for what a case asks of the reports. With
+  // `watch` false the machine has no frame observer, and the texture is held to the
+  // timeline's own draw alone.
+  Checker run(const Scene& scene, unsigned frames, bool keepTimelines = false, bool pictureThread = false,
+              bool watch = true) {
     Checker checker;
     checker.keepTimelines = keepTimelines;
     Snes machine(config(image(scene), &device_, pictureThread));
     checker.machine = &machine;
     checker.device = &device_;
-    machine.setFrameObserver(&checker);
+    if (watch) machine.setFrameObserver(&checker);
     machine.setPpuTimelineObserver(&checker);
     for (unsigned call = 0u; call < frames; ++call) machine.run(kFrame);
     machine.setFrameObserver(nullptr);
@@ -1300,6 +1303,38 @@ TEST_F(GpuCase, ARunSettlesItsBuffers) {
   EXPECT_GE(after, 1u);
   EXPECT_TRUE(drawsAlike(run(baseScene(), 8u), 7u));
   EXPECT_EQ(device_.growths(), after);
+}
+
+TEST_F(GpuCase, AMachineNobodyWatchesDrawsTheSameTextureOnTheDevice) {
+  // With no frame observer the machine leaves every line to the device: the texture
+  // is still the timeline's picture, over the base scene, a line in half-pixels, and
+  // writes landing inside a line.
+  const auto unwatched = [this](const Scene& scene) {
+    const Checker checker = run(scene, 6u, false, false, /*watch=*/false);
+    EXPECT_FALSE(checker.kept.has_value());
+    return drawsAlike(checker, 5u);
+  };
+  EXPECT_TRUE(unwatched(baseScene())) << "the base scene";
+  {
+    Scene scene = modeScene(5u);
+    scene.registers.insert(scene.registers.end(), {{0x2131u, 0x7Fu}, {0x2130u, 0x42u}, {0x212Du, 0x02u}});
+    scene.inBlank.clear();
+    EXPECT_TRUE(unwatched(scene)) << "half-pixels under math";
+  }
+  {
+    Scene scene = baseScene();
+    scene.inPicture = {0xA9u, 0x0Fu, 0x8Fu, 0x00u, 0x21u, 0x8Fu};
+    EXPECT_TRUE(unwatched(scene)) << "the early read of $2100";
+  }
+  {
+    Scene scene = baseScene();
+    scene.inBlank = joined({scene.inBlank, store(0x212Cu, 0x13u)});
+    scene.irqBody = store(0x212Cu, 0x11u);
+    scene.htime = 90u;
+    scene.vtime = 100u;
+    scene.irq = true;
+    EXPECT_TRUE(unwatched(scene)) << "the main screen's layers inside a line";
+  }
 }
 
 }  // namespace

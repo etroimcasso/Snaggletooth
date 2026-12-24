@@ -19,7 +19,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
+#include <span>
 #include <stdexcept>
+#include <string>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -33,6 +35,7 @@
 #endif
 
 #include "gtest/gtest.h"
+#include "snaggletooth/gpu/gpu_ppu.h"
 #include "snaggletooth/snes/snes.h"
 
 namespace snaggletooth {
@@ -882,23 +885,31 @@ TEST(SnesPpuThread, TheConsoleSleepsWhileItWaitsForThePicture) {
   // the thread parks through the sleep and the console sleeps for the thread where
   // it waits, so the sleeping stretch adds wall time and next to no CPU. A thread
   // spinning through the sleeps would add a core's worth of CPU for the whole of it.
-  // The flat-out stretch is the control, which holds whatever the host or a
-  // sanitizer makes the emulation itself cost.
+  // The flat-out stretch is the control for what the emulation itself costs on the
+  // host or under a sanitizer. Another process taking the core during one stretch and
+  // not the other moves the difference, so the pair is measured up to five times and
+  // has to hold once; a thread that spins fails every one.
   const Bytes rom = scene();
   Snes machine(config(rom, true));
   SleepsInReport sleeps;
   sleeps.sleep = std::chrono::milliseconds(0);
   machine.setFrameObserver(&sleeps);
-  machine.run(kFrame);  // the first frame, before either stretch
-  const Stretch flatOut = stretch(machine, 8);
-  sleeps.frames = 0;
-  sleeps.sleep = std::chrono::milliseconds(100);
-  const Stretch sleeping = stretch(machine, 8);
-  EXPECT_GE(sleeps.frames, 8);
-  EXPECT_GT(sleeping.wall - flatOut.wall, 0.7);
-  EXPECT_LT(sleeping.cpu - flatOut.cpu, (sleeping.wall - flatOut.wall) / 2.0)
-      << "flat out " << flatOut.cpu << " s cpu over " << flatOut.wall << " s; sleeping " << sleeping.cpu
-      << " s cpu over " << sleeping.wall << " s";
+  machine.run(kFrame);  // the first frame, before any stretch
+  bool held = false;
+  Stretch flatOut{};
+  Stretch sleeping{};
+  for (int attempt = 0; attempt < 5 && !held; ++attempt) {
+    sleeps.sleep = std::chrono::milliseconds(0);
+    flatOut = stretch(machine, 8);
+    sleeps.frames = 0;
+    sleeps.sleep = std::chrono::milliseconds(100);
+    sleeping = stretch(machine, 8);
+    ASSERT_GE(sleeps.frames, 8);
+    const double added = sleeping.wall - flatOut.wall;
+    held = added > 0.7 && sleeping.cpu - flatOut.cpu < added / 2.0;
+  }
+  EXPECT_TRUE(held) << "the last of five: flat out " << flatOut.cpu << " s cpu over " << flatOut.wall
+                    << " s; sleeping " << sleeping.cpu << " s cpu over " << sleeping.wall << " s";
 }
 
 // Where the machine stands at each frame report, the count the handler had reached,
@@ -989,6 +1000,73 @@ TEST(SnesPpuThread, TheWidthIsSettledAtTheBlankOnEitherThread) {
   }
   EXPECT_GE(lit, 30u);
   EXPECT_EQ(wide, 2u) << "counts 16 and 32";
+}
+
+// A GPU device that draws nothing: it takes every format, makes every pipeline, and
+// keeps a count and a digest of the frames it is handed — the packed bytes and the
+// frame's shape — which is everything the machine gives a device to draw from.
+struct StubDevice final : gpu::Device {
+  Bytes buffer;
+  std::uint64_t digest = 1469598103934665603u;
+  unsigned draws = 0;
+  [[nodiscard]] gpu::ShaderFormat formats() const override {
+    return gpu::ShaderFormat::Metallib | gpu::ShaderFormat::Spirv | gpu::ShaderFormat::Dxil;
+  }
+  bool makePipeline(gpu::Pass, const gpu::ShaderBytecode&, gpu::ShaderFormat, std::string&) override {
+    return true;
+  }
+  [[nodiscard]] std::span<std::uint8_t> frameBytes(std::size_t bytes) override {
+    if (buffer.size() < bytes) buffer.resize(bytes);
+    return {buffer.data(), bytes};
+  }
+  void draw(const gpu::Frame& frame) override {
+    ++draws;
+    for (std::size_t at = 0; at < frame.bytes; ++at) fold(buffer[at]);
+    fold(frame.width);
+    fold(frame.height);
+    fold(frame.firstLine);
+  }
+  void fold(std::uint64_t value) {
+    digest ^= value;
+    digest *= 1099511628211u;
+  }
+};
+
+// Whether the library carries the GPU PPU's shader; a machine given a device throws
+// from its constructor where it does not.
+bool carriesShader() {
+  const gpu::ShaderVariants& shader = gpu::ppuShader(gpu::Pass::Pixels);
+  return shader.metallib.data != nullptr || shader.spirv.data != nullptr || shader.dxil.data != nullptr;
+}
+
+TEST(SnesPpuThread, ADeviceMachineOnEitherThreadIsEqualAtEveryReturn) {
+  if (!carriesShader()) GTEST_SKIP() << "the library carries no GPU PPU shader";
+  // Nobody watches either machine, so both leave every line to the device and read it
+  // up to the same beam: over the scene, and over the one whose write to $2100
+  // redraws a dot.
+  for (const Bytes& rom : {scene(), earlyRedraw()}) {
+    for (const bool audioThread : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << (audioThread ? "both threads" : "the picture thread"));
+      StubDevice lockstepDevice;
+      StubDevice threadedDevice;
+      SnesConfig lockstepConfig = config(rom, false);
+      SnesConfig threadedConfig = config(rom, true, audioThread);
+      lockstepConfig.gpuPpu = &lockstepDevice;
+      threadedConfig.gpuPpu = &threadedDevice;
+      Snes lockstep(lockstepConfig);
+      Snes threaded(threadedConfig);
+      for (int call = 0; call < 120; ++call) {
+        lockstep.run(kQuarterFrame);
+        threaded.run(kQuarterFrame);
+        ASSERT_TRUE(lockstep.state() == threaded.state()) << "after run " << call;
+        ASSERT_EQ(lockstep.takeFrames(), threaded.takeFrames()) << "after run " << call;
+        ASSERT_EQ(threaded.lineReuse(), Snes::LineReuse{}) << "after run " << call;
+      }
+      EXPECT_GE(threadedDevice.draws, 29u);
+      EXPECT_EQ(threadedDevice.draws, lockstepDevice.draws);
+      EXPECT_EQ(threadedDevice.digest, lockstepDevice.digest);
+    }
+  }
 }
 
 }  // namespace

@@ -20,7 +20,7 @@ The picture drawn on a GPU by the core's own compute shader, from each frame's t
 
 The machine's dot renderer draws the picture on the CPU, a dot at a time inside the cycles that pass it ([ppu.md](ppu.md)). The GPU PPU draws the same picture on a GPU from the frame's timeline — the registers the picture reads as each line's first read dot found them, every write a line's dots read at the dot it reaches, the palette and sprite table as each line read them, and VRAM with every write that landed inside the picture ([ppu.md §The picture as a timeline](ppu.md#the-picture-as-a-timeline)). Every rule the dot renderer applies, the shader applies at the same dot from the same inputs, so the texture it leaves is the frame the chip drew, half-pixel for half-pixel.
 
-It is the core's third way of drawing the picture, beside the calling thread and the picture thread, and it is its own option: `SnesConfig::gpuPpu` takes a device, and the machine draws on it whether or not either thread is on. The chip's state, the timeline and everything a program can observe are the same whichever way the picture is drawn.
+It is the core's third way of drawing the picture, beside the calling thread and the picture thread, and it is its own option: `SnesConfig::gpuPpu` takes a device, and the machine draws on it whether or not either thread is on. The timeline, every pixel and everything a program can observe are the same whichever way the picture is drawn. Two fields of the chip's state, `tiles` and `lastMain`, are the picture's own working: the tile reads and the last main-screen decision. On a machine that leaves its lines to the device they are the line's own up to the beam at a return inside the line's picture dots, and what the last line so read left everywhere else, where nothing is left to draw from them.
 
 ## Switching it on
 
@@ -34,7 +34,7 @@ Snes machine(SnesConfig{.rom = rom, .gpuPpu = &device});
 machine.run(cycles);  // every finished frame is drawn on the device before run() returns
 ```
 
-With a device set the machine records every frame's timeline and, at the end of the cycle in which the frame's vertical blank begins, packs it into the device's buffer and has the device draw it, before a timeline observer, if one is set, is told of the frame, and before the save observer. The call reaches the device on the thread the machine is stepped on, from inside `step()` or `run()`. The machine draws pixels on the CPU only while a frame observer is set, so a host that sets none and takes the picture from the device has the whole of the drawing on the GPU.
+With a device set the machine records every frame's timeline and, at the end of the cycle in which the frame's vertical blank begins, packs it into the device's buffer and has the device draw it, before a timeline observer, if one is set, is told of the frame, and before the save observer. The call reaches the device on the thread the machine is stepped on, from inside `step()` or `run()`. The machine draws no picture line on the CPU while no frame observer is set and `SnesConfig::ppuVerify` is off, so a host that sets none and takes the picture from the device has the whole of the drawing on the GPU: each line's tile reads and decisions are made there, from the timeline. A line is read on the CPU only up to the beam, where a write its dots read lands inside it or a call returns inside it, so a snapshot carries what the rest of the line is drawn from and restores into any machine.
 
 The constructor throws `std::runtime_error` when the device takes no shader format the library was built in, when the device cannot make a pipeline, or when the library was built with `SNAGGLETOOTH_GPU_PPU` off and carries no shader. The device is the host's object, not part of the state: a snapshot does not carry it and `restore()` leaves it in place.
 
@@ -128,6 +128,8 @@ The dot renderer is the reference. `PpuTimeline::draw()` draws a frame from its 
 ## Gotchas
 
 - **The device is called from inside the machine.** `draw()` runs on the thread that stepped the machine, inside the report that ends the frame; a host presents afterwards, from a timeline observer or after the call returns, never from inside `draw()` on another thread.
+- **`lineReuse()` is zero in every count** on a machine that leaves its lines to the device: none is drawn on the CPU and none is taken from the frame before.
+- **A frame observer set part-way down a picture draws from the next line.** The line the beam is on stays the device's to its end.
 - **The texture keeps the last frame.** A frame 256 wide leaves columns 256 to 511 as they were, and a field leaves the other parity's rows; clear the texture when the shape changes.
 - **The float texture is exact by rounding.** Each channel is the byte over 255 as a 32-bit float; reading it back takes `round(v × 255)`. A blit to an 8-bit swapchain rounds the same way.
 - **A frame recorded from part-way down** (`firstLine` above 1) draws its rows from there; the rows above hold what the texture held.

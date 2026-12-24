@@ -2012,7 +2012,8 @@ void Snes::drawDots(Ppu& ppu, const PpuInputs& in, std::uint16_t fromHpos, std::
 
   // The tile reads, and what the chip carries from one position to the next, are
   // made whether or not anyone is watching, since both are part of the state a
-  // snapshot holds.
+  // snapshot holds; a line left to a GPU device makes them up to the beam alone,
+  // where decideLine leaves it pending.
   ppu.tileReads(static_cast<std::uint16_t>(dot), static_cast<std::uint16_t>(stop), in);
   if (frameObserver_ == nullptr) {
     // What the chip carries to the next position is the span's last pixel's alone:
@@ -2100,9 +2101,19 @@ void Snes::redrawInidispEarly(std::uint32_t address, std::uint8_t busBefore) {
   const std::uint8_t written = state_.ppu.inidisp;  // the value the write applied, restored after
   state_.ppu.inidisp = busBefore;
   Ppu ppu{state_.ppu, derived_};
-  drawDots(ppu, pictureInputs(), static_cast<std::uint16_t>(endHpos - 4u), endHpos);
+  redrawDot(ppu, pictureInputs(), endHpos);
   state_.ppu.inidisp = written;
   if (recordsTimeline_) [[unlikely]] recordInidispEarly(state_.vpos, endHpos, busBefore, written);
+}
+
+void Snes::redrawDot(Ppu& ppu, const PpuInputs& in, std::uint16_t endHpos) {
+  // A line left to the GPU device was read up to this dot by the write and is
+  // pending again from it: the dot is read again here, and the line stays left.
+  LineCache& cache = *cache_;
+  const bool left = cache.pending && cache.leftToDevice;
+  if (left) cache.pending = false;
+  drawDots(ppu, in, static_cast<std::uint16_t>(endHpos - 4u), endHpos);
+  if (left) cache.pending = true;
 }
 
 void Snes::deliverFrame() {
@@ -3591,12 +3602,13 @@ void Snes::applyPictureEvent(const PictureEvent& event) {
     case PictureEventKind::InidispEarly: {
       // The one dot the write's cycle ended on, drawn again under the bus byte; the
       // write that owes it has drawn and marked the line where the dot is one of
-      // the line's, and a line still pending has no dot of its own to draw again.
+      // the line's; a line still pending on the frame before has no dot of its own to
+      // draw again, and one left to the GPU device reads the dot again (redrawDot).
       if (!cache_->pending) drawTo(event.hpos);
       const std::uint8_t written = picture.view.inidisp;
       picture.view.inidisp = event.byte0;
       Ppu ppu{picture.view, picture.derived};
-      drawDots(ppu, picture.in, static_cast<std::uint16_t>(event.hpos - 4u), event.hpos);
+      redrawDot(ppu, picture.in, event.hpos);
       picture.view.inidisp = written;
       if (recordsTimeline_) [[unlikely]] {
         recordInidispEarly(picture.in.vpos, event.hpos, event.byte0, written);
@@ -3728,6 +3740,7 @@ void Snes::decideLine(Ppu& ppu, const PpuInputs& in, std::uint16_t fromHpos) noe
   const PpuState& s = ppu.s_;
   cache.decided = true;
   cache.pending = false;
+  cache.leftToDevice = false;
   cache.disturbed = false;
   cache.predicted = false;
   cache.scrollOnly = false;
@@ -3740,6 +3753,19 @@ void Snes::decideLine(Ppu& ppu, const PpuInputs& in, std::uint16_t fromHpos) noe
   // The timeline records the line as its first read dot finds it, when this side
   // draws it from its start.
   if (recordsTimeline_ && cache.recordable) [[unlikely]] recordLine(s, in);
+  // On a machine drawing on a GPU device that no frame observer watches, the line
+  // is left to the device: the GPU reads its tiles and decides its pixels from the
+  // timeline recorded above, and nothing on this side reads what the dots would
+  // leave, so none is drawn and none is kept. A write landing inside the line or a
+  // call returning inside it reads the dots up to there (settleLine), and the line
+  // is left again from there. Under ppuVerify every line is drawn and compared,
+  // device or none.
+  if (gpuPpu_ != nullptr && frameObserver_ == nullptr && !ppuVerify_) {
+    cache.pending = true;
+    cache.pendingFrom = fromHpos;
+    cache.leftToDevice = true;
+    return;
+  }
   cache.drawnAt = cache.writes;
   const LineRecord& record = cache.lines[static_cast<std::size_t>(in.vpos) - 1u];
 
@@ -3808,15 +3834,21 @@ void Snes::settleLine(Ppu& ppu, const PpuInputs& in, std::uint16_t hpos, bool di
   if (cache.pending) {
     // Past the last picture dot nothing of the line is left to draw, and a write
     // landing there may already have changed a register the line's dots read, so
-    // the line is complete, from the record, as at its end. Before it, or for the
-    // write that reaches its last dot, the line is drawn from its first read dot up
-    // to the beam, from the state as it still stands, and draws on dot by dot.
+    // the line is complete, as at its end. Before it, or for the write that reaches
+    // its last dot, the line is drawn from where it was left up to the beam, from
+    // the state as it still stands, and draws on dot by dot.
     if (!disturbing && hpos >= 4u * kLastPictureDot) {
       completeLine(ppu, in);
       return;
     }
     cache.pending = false;
     drawDots(ppu, in, cache.pendingFrom, hpos);
+    // A line left to the device is read up to here and no further: it is pending
+    // again from this position, its reads so far made in dot order and kept.
+    if (cache.leftToDevice) {
+      cache.pending = true;
+      cache.pendingFrom = hpos;
+    }
   }
   if (disturbing && cache.decided) cache.disturbed = true;
 }
@@ -3830,7 +3862,10 @@ void Snes::completeLine(Ppu& ppu, const PpuInputs& in) noexcept {
   const std::size_t line = static_cast<std::size_t>(in.vpos) - 1u;
   LineReuse& counts = cache.frame;
 
-  if (cache.pending) {
+  if (cache.pending && cache.leftToDevice) {
+    // The device draws the line: nothing is drawn here, taken from the frame before
+    // or kept for the next, and no field of LineReuse counts it.
+  } else if (cache.pending) {
     // Taken whole from the frame before: the tile reads and the last decision as
     // that line left them, with the derived view's knowledge of the columns, and on
     // a watched machine its pixels, at the frame's current width, with the frame
