@@ -37,6 +37,7 @@
 //   pixel shape = square
 //   interface size = medium
 //   pause in background = off
+//   state slot = 1
 //   [controls]
 //   mapping = automatic
 //   replay = off
@@ -82,7 +83,9 @@
 // two stand together or not at all, and choosing a preset sets both back to
 // `automatic`. `full screen` is whether the last game was left in full screen.
 // `pixel shape` is `square` or `tv`, and `interface size` one of `small`,
-// `medium`, `large` and `extra large`.
+// `medium`, `large` and `extra large`. `state slot` is the slot Save State and
+// Load State work, 1 to 10, as the Slot menu and the slot hotkeys last chose it;
+// it is never given on the command line.
 //
 // `port 1` and `port 2` are what is in each controller port: `automatic`, a
 // controller while the keyboard or a controller drives the port and nothing
@@ -181,6 +184,7 @@ struct Settings {
   player::PixelShape pixelShape = player::PixelShape::Square;
   InterfaceSize interfaceSize = InterfaceSize::Medium;
   bool pauseInBackground = false;  // the game pauses while Snaggles is not the active application
+  unsigned stateSlot = 1;          // the slot Save State and Load State work, 1 to 10
   // [controls]
   std::string mapping;  // the controller mapping's file; empty takes the user files' or the built-in one
   Replay replay = Replay::Off;
@@ -230,6 +234,7 @@ enum class Setting : std::uint8_t {
   PixelShape,
   InterfaceSize,
   PauseInBackground,
+  StateSlot,
   Mapping,
   Replay,  // the mode and its path together
   Port1,

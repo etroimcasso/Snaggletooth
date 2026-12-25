@@ -712,6 +712,37 @@ PanelActions drawPanel(const PanelModel& model, PanelEdits& edits, PanelLayout* 
   return did;
 }
 
+void drawNotice(const std::string& text, PanelLayout* layout) {
+  // Sizes in the font's points: the platform's font is 15 of them, so a larger
+  // interface draws a larger notice.
+  const float point = ImGui::GetFontSize() / 15.0f;
+  const ImGuiViewport* viewport = ImGui::GetMainViewport();
+  const float inset = 8.0f * point;
+  ImGui::SetNextWindowPos(ImVec2(viewport->Pos.x + inset, viewport->Pos.y + viewport->Size.y - inset),
+                          ImGuiCond_Always, ImVec2(0.0f, 1.0f));
+  ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.0f, 0.0f, 0.0f, 0.72f));
+  ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 1.0f, 1.0f));
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 8.0f * point);
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f * point, 6.0f * point));
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+  constexpr ImGuiWindowFlags kFlags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoMove |
+                                      ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse |
+                                      ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing |
+                                      ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav |
+                                      ImGuiWindowFlags_AlwaysAutoResize;
+  if (ImGui::Begin("##notice", nullptr, kFlags)) {
+    ImGui::TextUnformatted(text.c_str());
+    if (layout != nullptr) {
+      const ImVec2 at = ImGui::GetWindowPos();
+      const ImVec2 size = ImGui::GetWindowSize();
+      layout->notice = PanelRect{.left = at.x, .top = at.y, .right = at.x + size.x, .bottom = at.y + size.y};
+    }
+  }
+  ImGui::End();
+  ImGui::PopStyleVar(3);
+  ImGui::PopStyleColor(2);
+}
+
 float panelTextScale(unsigned windowScale) noexcept {
   return std::max(1.0f, static_cast<float>(windowScale) / 3.0f);
 }

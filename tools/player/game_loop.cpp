@@ -81,7 +81,10 @@ void GameLoop::record(const std::filesystem::path& directory, const std::string&
 void GameLoop::beginRun() { presentPads(0u); }
 
 bool GameLoop::step() {
-  if (port_.closing() || (bound_ != 0u && beforeResets_ + machine_.state().master >= bound_)) return false;
+  if (port_.closing() || (bound_ != 0u && masterOffset_ + static_cast<std::int64_t>(machine_.state().master) >=
+                                              static_cast<std::int64_t>(bound_))) {
+    return false;
+  }
   if (const std::optional<Speed> asked = port_.takeSpeedAsked()) pendingSpeed_ = *asked;
   machine_.run(chunk_);
   const std::vector<StereoFrame> produced = machine_.takeFrames();
@@ -135,12 +138,30 @@ bool GameLoop::step() {
   // The button is taken here, between two runs of the machine: the events are
   // taken from inside one, where the machine is part-way through a cycle.
   if (port_.takeReset()) {
-    beforeResets_ += machine_.state().master;
+    masterOffset_ += static_cast<std::int64_t>(machine_.state().master);
     if (live_ != nullptr) {
       live_->reset();
     } else {
       machine_.reset();
     }
+  }
+  // A save or a load is taken here too, one a step: a save copies the state out,
+  // and a load puts the window's state in, the bound's count kept where it was.
+  if (std::optional<StateRequest> request = port_.takeStateRequest()) {
+    StateOutcome outcome{.action = request->action, .slot = request->slot, .done = false, .bytes = {}, .why = {}};
+    if (request->action == StateAction::Save) {
+      outcome.bytes = machine_.state().asBytes();
+      outcome.done = true;
+    } else if (request->state) {
+      const std::int64_t before = static_cast<std::int64_t>(machine_.state().master);
+      outcome.done = machine_.restore(*request->state);
+      if (outcome.done) {
+        masterOffset_ += before - static_cast<std::int64_t>(machine_.state().master);
+      } else {
+        outcome.why = "the state's save is another size than this cartridge's";
+      }
+    }
+    port_.stateDone(std::move(outcome));
   }
   port_.idle();
   return true;

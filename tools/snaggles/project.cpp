@@ -38,7 +38,7 @@ namespace {
 std::optional<Project> parseProject(std::string_view text) {
   std::string section;
   std::optional<std::string> game;
-  std::optional<Sha1> hash;
+  std::optional<player::Sha1> hash;
   while (!text.empty()) {
     const std::size_t end = text.find('\n');
     const std::string_view line = trim(text.substr(0, end));
@@ -53,7 +53,7 @@ std::optional<Project> parseProject(std::string_view text) {
     const std::string_view name = trim(line.substr(0, equals));
     const std::string_view value = trim(line.substr(equals + 1u));
     if (name == "game") game = std::string(value);
-    if (name == "sha1") hash = sha1FromHex(value);
+    if (name == "sha1") hash = player::sha1FromHex(value);
   }
   if (!game || !plainName(*game) || !hash) return std::nullopt;
   return Project{.folder = {}, .game = *game, .sha1 = *hash};
@@ -63,7 +63,7 @@ std::string writeProject(const Project& project) {
   return "# A Snaggles disassembly. Snaggles writes this file; open the folder with File ▸ Open Disassembly…\n"
          "[project]\n"
          "game = " +
-         project.game + "\nsha1 = " + hexOf(project.sha1) + "\n";
+         project.game + "\nsha1 = " + player::hexOf(project.sha1) + "\n";
 }
 
 std::filesystem::path projectImage(const Project& project) { return project.folder / project.game; }
@@ -152,7 +152,7 @@ std::optional<Project> openProject(const std::filesystem::path& folder, ProjectR
     refusal = ProjectRefusal::GameMissing;
     return std::nullopt;
   }
-  if (gameHash(*rom) != project->sha1) {
+  if (player::gameHash(*rom) != project->sha1) {
     refusal = ProjectRefusal::GameChanged;
     return std::nullopt;
   }
@@ -161,7 +161,7 @@ std::optional<Project> openProject(const std::filesystem::path& folder, ProjectR
 
 FolderCheck checkFolder(const std::filesystem::path& folder, std::span<const std::uint8_t> rom,
                         std::string_view gameName) {
-  const Sha1 hash = gameHash(rom);
+  const player::Sha1 hash = player::gameHash(rom);
   const std::vector<std::filesystem::path> files = projectFiles(folder);
   if (!files.empty()) {
     for (const std::filesystem::path& file : files) {
@@ -189,7 +189,7 @@ FolderCheck checkFolder(const std::filesystem::path& folder, std::span<const std
     if (name.starts_with('.')) continue;
     if (name == gameName && it->is_regular_file(error)) {
       const std::optional<std::vector<std::uint8_t>> copy = readBytes(it->path());
-      if (copy && gameHash(*copy) == hash) continue;
+      if (copy && player::gameHash(*copy) == hash) continue;
     }
     return FolderCheck::NotEmpty;
   }

@@ -1,5 +1,5 @@
 // The player's input: the pad vocabulary, the mapping a configuration resolves to,
-// which port a controller takes, and the run recorded as a script; the rates a run
+// its sixteen hotkeys, which port a controller takes, and the run recorded as a script; the rates a run
 // is held to, the ratio the sound follows its queue at, and how the game's thread
 // is scheduled. None of it opens a device — a pad's state is a value handed in, and
 // the letters a pad prints are reported by whoever owns it — so every case here runs
@@ -61,6 +61,8 @@ const std::map<std::string, KeyId>& keyNumbers() {
       {"z", 0},   {"x", 1},    {"a", 2},          {"s", 3},   {"q", 4},    {"w", 5},
       {"return", 6}, {"backspace", 7}, {"up", 8}, {"down", 9}, {"left", 10}, {"right", 11},
       {"r", 12}, {"f9", 13}, {"f10", 14}, {"p", 15},
+      {"l", 16}, {"=", 17}, {"-", 18}, {"keypad +", 19}, {"keypad -", 20},
+      {"0", 30}, {"1", 31}, {"2", 32}, {"3", 33}, {"4", 34}, {"5", 35}, {"6", 36}, {"7", 37}, {"8", 38}, {"9", 39},
   };
   return kKeys;
 }
@@ -557,7 +559,7 @@ TEST(PlayerConfig, AConfigRefusesWhatItCannotRead) {
   EXPECT_NE(refusal("[gamepad]\nb = elbow\n").find("not a place on a pad"), std::string::npos);
   EXPECT_NE(refusal("[gamepad]\nport = 3\n").find("not a port"), std::string::npos);
   EXPECT_NE(refusal("[keyboard]\nport = auto\n").find("never auto"), std::string::npos);
-  EXPECT_NE(refusal("[hotkeys]\nquit = escape\n").find("not a hotkey; they are `reset` and `pause`"),
+  EXPECT_NE(refusal("[hotkeys]\nquit = escape\n").find("not a hotkey; they are `reset`, `pause`, `save state`"),
             std::string::npos);
   EXPECT_NE(refusal("[hotkeys]\nreset =\n").find("given nothing"), std::string::npos);
   EXPECT_NE(refusal("[hotkeys]\nreset = f5\nreset = f6\n").find("given twice"), std::string::npos);
@@ -599,17 +601,17 @@ TEST(PlayerConfig, TheShippedResetChordIsCommandOnAMacAndControlElsewhereAndNeve
       resolveHotkeys(theDefault(), *keys, KeyboardKind::Mac, numberFor, error);
   ASSERT_TRUE(mac.has_value()) << error;
   const std::vector<Chord> command = {Chord{.modifiers = kModifierCmd, .key = r}};
-  EXPECT_EQ(mac->reset, command);
-  EXPECT_TRUE(pressed(mac->reset, r, kModifierCmd));
-  EXPECT_FALSE(pressed(mac->reset, r, kModifierCtrl)) << "Control and R is not a Mac's reset";
+  EXPECT_EQ(mac->of(Hotkey::Reset), command);
+  EXPECT_TRUE(pressed(mac->of(Hotkey::Reset), r, kModifierCmd));
+  EXPECT_FALSE(pressed(mac->of(Hotkey::Reset), r, kModifierCtrl)) << "Control and R is not a Mac's reset";
 
   const std::optional<HotkeyMap> other =
       resolveHotkeys(theDefault(), *keys, KeyboardKind::Other, numberFor, error);
   ASSERT_TRUE(other.has_value()) << error;
   const std::vector<Chord> control = {Chord{.modifiers = kModifierCtrl, .key = r}};
-  EXPECT_EQ(other->reset, control);
-  EXPECT_TRUE(pressed(other->reset, r, kModifierCtrl));
-  EXPECT_FALSE(pressed(other->reset, r, kModifierCmd)) << "nor the Windows key and R anyone else's";
+  EXPECT_EQ(other->of(Hotkey::Reset), control);
+  EXPECT_TRUE(pressed(other->of(Hotkey::Reset), r, kModifierCtrl));
+  EXPECT_FALSE(pressed(other->of(Hotkey::Reset), r, kModifierCmd)) << "nor the Windows key and R anyone else's";
 }
 
 TEST(PlayerConfig, CmdOrCtrlKeepsTheModifiersWrittenBesideIt) {
@@ -625,7 +627,7 @@ TEST(PlayerConfig, CmdOrCtrlKeepsTheModifiersWrittenBesideIt) {
       Chord{.modifiers = static_cast<std::uint8_t>(kModifierShift | kModifierCtrl),
             .key = keyNumbers().at("r")},
       Chord{.modifiers = kModifierCmd, .key = keyNumbers().at("f9")}};  // a plain `cmd` stays Command
-  EXPECT_EQ(other->reset, resolved);
+  EXPECT_EQ(other->of(Hotkey::Reset), resolved);
 }
 
 TEST(PlayerConfig, AChordIsPressedByExactlyItsModifiers) {
@@ -646,29 +648,29 @@ TEST(PlayerConfig, AChordReadsItsModifiersInAnyCaseAndOrder) {
       ChordName{.modifiers = static_cast<std::uint8_t>(kModifierShift | kModifierCtrl), .key = "f9"},
       ChordName{.modifiers = 0u, .key = "f10"},
       ChordName{.modifiers = static_cast<std::uint8_t>(kModifierAlt | kModifierCmd), .key = "r"}};
-  EXPECT_EQ(config.hotkeys.reset, read);
+  EXPECT_EQ(config.hotkeys.of(Hotkey::Reset), read);
 
   // A word that is not a modifier begins the key's name, so a key named with a `+`
   // of its own still reads, and a modifier nobody has is a key nobody has.
   const PadConfig keypad = parsed("[hotkeys]\nreset = ctrl+keypad +\n");
   const std::vector<ChordName> plus = {ChordName{.modifiers = kModifierCtrl, .key = "keypad +"}};
-  EXPECT_EQ(keypad.hotkeys.reset, plus);
-  EXPECT_EQ(parsed("[hotkeys]\nreset = hyper+r\n").hotkeys.reset[0].key, "hyper+r");
+  EXPECT_EQ(keypad.hotkeys.of(Hotkey::Reset), plus);
+  EXPECT_EQ(parsed("[hotkeys]\nreset = hyper+r\n").hotkeys.of(Hotkey::Reset)[0].key, "hyper+r");
 }
 
 TEST(PlayerConfig, AHotkeyAFileDoesNotNameComesFromTheDefault) {
   // A file written before the section had a key carries it empty, and still has a
   // reset button; one that names the key has its own, and as many as it lists.
   PadConfig silent = parsed("[hotkeys]\n");
-  EXPECT_TRUE(silent.hotkeys.reset.empty());
+  EXPECT_TRUE(silent.hotkeys.of(Hotkey::Reset).empty());
   fillFrom(silent, theDefault());
-  EXPECT_EQ(silent.hotkeys.reset, theDefault().hotkeys.reset);
-  EXPECT_EQ(silent.hotkeys.reset.size(), 1u);
+  EXPECT_EQ(silent.hotkeys.of(Hotkey::Reset), theDefault().hotkeys.of(Hotkey::Reset));
+  EXPECT_EQ(silent.hotkeys.of(Hotkey::Reset).size(), 1u);
 
   PadConfig named = parsed("[HotKeys]\nReset = f9\n");
   fillFrom(named, theDefault());
   const std::vector<ChordName> own = {ChordName{.modifiers = 0u, .key = "f9"}};
-  EXPECT_EQ(named.hotkeys.reset, own);
+  EXPECT_EQ(named.hotkeys.of(Hotkey::Reset), own);
 }
 
 TEST(PlayerConfig, AHotkeyIsRefusedWhenTheKeyboardDoesNotHaveItOrAButtonAlreadyDoes) {
@@ -700,31 +702,31 @@ TEST(PlayerConfig, TheShippedPauseChordIsCommandOnAMacAndControlElsewhereAndNeve
   const KeyId p = keyNumbers().at("p");
   const std::optional<HotkeyMap> mac = resolveHotkeys(theDefault(), *keys, KeyboardKind::Mac, numberFor, error);
   ASSERT_TRUE(mac.has_value()) << error;
-  EXPECT_EQ(mac->pause, (std::vector<Chord>{Chord{.modifiers = kModifierCmd, .key = p}}));
-  EXPECT_FALSE(pressed(mac->pause, p, kModifierCtrl)) << "Control and P is not a Mac's pause";
+  EXPECT_EQ(mac->of(Hotkey::Pause), (std::vector<Chord>{Chord{.modifiers = kModifierCmd, .key = p}}));
+  EXPECT_FALSE(pressed(mac->of(Hotkey::Pause), p, kModifierCtrl)) << "Control and P is not a Mac's pause";
   const std::optional<HotkeyMap> other =
       resolveHotkeys(theDefault(), *keys, KeyboardKind::Other, numberFor, error);
   ASSERT_TRUE(other.has_value()) << error;
-  EXPECT_EQ(other->pause, (std::vector<Chord>{Chord{.modifiers = kModifierCtrl, .key = p}}));
-  EXPECT_FALSE(pressed(other->pause, p, kModifierCmd)) << "nor the Windows key and P anyone else's";
+  EXPECT_EQ(other->of(Hotkey::Pause), (std::vector<Chord>{Chord{.modifiers = kModifierCtrl, .key = p}}));
+  EXPECT_FALSE(pressed(other->of(Hotkey::Pause), p, kModifierCmd)) << "nor the Windows key and P anyone else's";
 }
 
 TEST(PlayerConfig, APauseChordAFileDoesNotNameComesFromTheDefault) {
   PadConfig silent = parsed("[hotkeys]\n");
-  EXPECT_TRUE(silent.hotkeys.pause.empty());
+  EXPECT_TRUE(silent.hotkeys.of(Hotkey::Pause).empty());
   fillFrom(silent, theDefault());
-  EXPECT_EQ(silent.hotkeys.pause, theDefault().hotkeys.pause);
-  EXPECT_EQ(silent.hotkeys.pause.size(), 1u);
+  EXPECT_EQ(silent.hotkeys.of(Hotkey::Pause), theDefault().hotkeys.of(Hotkey::Pause));
+  EXPECT_EQ(silent.hotkeys.of(Hotkey::Pause).size(), 1u);
   // A file that names only `reset` keeps its own reset and takes the shipped pause.
   PadConfig resetOnly = parsed("[hotkeys]\nreset = f9\n");
   fillFrom(resetOnly, theDefault());
-  EXPECT_EQ(resetOnly.hotkeys.reset, (std::vector<ChordName>{ChordName{.modifiers = 0u, .key = "f9"}}));
-  EXPECT_EQ(resetOnly.hotkeys.pause, theDefault().hotkeys.pause);
+  EXPECT_EQ(resetOnly.hotkeys.of(Hotkey::Reset), (std::vector<ChordName>{ChordName{.modifiers = 0u, .key = "f9"}}));
+  EXPECT_EQ(resetOnly.hotkeys.of(Hotkey::Pause), theDefault().hotkeys.of(Hotkey::Pause));
   // And one that names only `pause` keeps the shipped reset.
   PadConfig pauseOnly = parsed("[hotkeys]\npause = f10\n");
   fillFrom(pauseOnly, theDefault());
-  EXPECT_EQ(pauseOnly.hotkeys.pause, (std::vector<ChordName>{ChordName{.modifiers = 0u, .key = "f10"}}));
-  EXPECT_EQ(pauseOnly.hotkeys.reset, theDefault().hotkeys.reset);
+  EXPECT_EQ(pauseOnly.hotkeys.of(Hotkey::Pause), (std::vector<ChordName>{ChordName{.modifiers = 0u, .key = "f10"}}));
+  EXPECT_EQ(pauseOnly.hotkeys.of(Hotkey::Reset), theDefault().hotkeys.of(Hotkey::Reset));
 }
 
 TEST(PlayerConfig, APauseChordGivenTwiceIsRefused) {
@@ -750,10 +752,97 @@ TEST(PlayerConfig, OneChordGivenToBothHotkeysIsRefusedNamingBoth) {
   EXPECT_NE(error.find("`z` is the pause hotkey and holds b"), std::string::npos) << error;
 }
 
-TEST(PlayerConfig, AKeyUnderHotkeysThatIsNeitherIsRefusedNamingBoth) {
+// The sixteen hotkeys, their words in the file and their rows' labels, and the
+// slot each slot hotkey chooses.
+TEST(PlayerConfig, TheSixteenHotkeysHaveTheirWordsTitlesAndSlots) {
+  ASSERT_EQ(allHotkeys().size(), kHotkeyCount);
+  EXPECT_EQ(kHotkeyCount, 16u);
+  EXPECT_EQ(allHotkeys().front(), Hotkey::Reset);
+  EXPECT_EQ(allHotkeys().back(), Hotkey::Slot10);
+  EXPECT_EQ(hotkeyName(Hotkey::SaveState), "save state");
+  EXPECT_EQ(hotkeyName(Hotkey::PreviousSlot), "previous slot");
+  EXPECT_EQ(hotkeyName(Hotkey::Slot10), "slot 10");
+  EXPECT_EQ(hotkeyTitle(Hotkey::LoadState), "Load State:");
+  EXPECT_EQ(hotkeyTitle(Hotkey::NextSlot), "Next Slot:");
+  EXPECT_EQ(hotkeyTitle(Hotkey::Slot1), "Slot 1:");
+  for (const Hotkey hotkey : allHotkeys()) EXPECT_EQ(hotkeyOfName(hotkeyName(hotkey)), hotkey);
+  EXPECT_EQ(hotkeyOfName("Save State"), Hotkey::SaveState) << "in any case";
+  EXPECT_FALSE(hotkeyOfName("slot 11").has_value());
+  EXPECT_FALSE(hotkeyOfName("savestate").has_value());
+  EXPECT_EQ(slotOf(Hotkey::Slot1), 1u);
+  EXPECT_EQ(slotOf(Hotkey::Slot7), 7u);
+  EXPECT_EQ(slotOf(Hotkey::Slot10), 10u);
+  EXPECT_FALSE(slotOf(Hotkey::SaveState).has_value());
+  EXPECT_FALSE(slotOf(Hotkey::NextSlot).has_value());
+}
+
+// Every shipped chord, on both keyboards: the state's two, the slot steps on the
+// main row's `=` and `-` keys and the keypad's `+` and `-`, and a digit a slot,
+// `0` the tenth.
+TEST(PlayerConfig, TheShippedStateChordsAreCommandOnAMacAndControlElsewhere) {
+  std::string error;
+  const std::optional<KeyboardMap> keys = resolveKeyboard(theDefault(), numberFor, error);
+  ASSERT_TRUE(keys.has_value()) << error;
+  for (const KeyboardKind kind : {KeyboardKind::Mac, KeyboardKind::Other}) {
+    const std::uint8_t held = kind == KeyboardKind::Mac ? kModifierCmd : kModifierCtrl;
+    const std::optional<HotkeyMap> map = resolveHotkeys(theDefault(), *keys, kind, numberFor, error);
+    ASSERT_TRUE(map.has_value()) << error;
+    const auto chords = [&](std::initializer_list<const char*> named) {
+      std::vector<Chord> out;
+      for (const char* name : named) out.push_back(Chord{.modifiers = held, .key = keyNumbers().at(name)});
+      return out;
+    };
+    EXPECT_EQ(map->of(Hotkey::SaveState), chords({"s"}));
+    EXPECT_EQ(map->of(Hotkey::LoadState), chords({"l"}));
+    EXPECT_EQ(map->of(Hotkey::NextSlot), chords({"=", "keypad +"}));
+    EXPECT_EQ(map->of(Hotkey::PreviousSlot), chords({"-", "keypad -"}));
+    for (unsigned slot = 1; slot <= 9u; ++slot) {
+      const Hotkey hotkey = static_cast<Hotkey>(static_cast<unsigned>(Hotkey::Slot1) + slot - 1u);
+      EXPECT_EQ(map->of(hotkey), chords({std::to_string(slot).c_str()})) << slot;
+    }
+    EXPECT_EQ(map->of(Hotkey::Slot10), chords({"0"}));
+  }
+  // The keypad's key is named with a `+` of its own, and still reads as one key.
+  EXPECT_EQ(theDefault().hotkeys.of(Hotkey::NextSlot)[1],
+            (ChordName{.modifiers = kModifierCmdOrCtrl, .key = "keypad +"}));
+}
+
+// A file that names one hotkey keeps its own chord for it and takes the other
+// fifteen from the shipped mapping.
+TEST(PlayerConfig, EveryHotkeyAFileDoesNotNameComesFromTheDefault) {
+  PadConfig own = parsed("[hotkeys]\nslot 10 = f9\n");
+  for (const Hotkey hotkey : allHotkeys()) EXPECT_EQ(own.hotkeys.isGiven(hotkey), hotkey == Hotkey::Slot10);
+  fillFrom(own, theDefault());
+  for (const Hotkey hotkey : allHotkeys()) {
+    EXPECT_TRUE(own.hotkeys.isGiven(hotkey)) << hotkeyName(hotkey);
+    if (hotkey == Hotkey::Slot10) continue;
+    EXPECT_EQ(own.hotkeys.of(hotkey), theDefault().hotkeys.of(hotkey)) << hotkeyName(hotkey);
+  }
+  EXPECT_EQ(own.hotkeys.of(Hotkey::Slot10), (std::vector<ChordName>{ChordName{.modifiers = 0u, .key = "f9"}}));
+}
+
+// One chord given to two hotkeys is refused, naming the two in the file's order.
+TEST(PlayerConfig, OneChordGivenToTwoOfTheSixteenIsRefusedNamingBoth) {
+  PadConfig both = parsed("[hotkeys]\nsave state = cmdorctrl+p\n");
+  fillFrom(both, theDefault());
+  std::string error;
+  const std::optional<KeyboardMap> keys = resolveKeyboard(both, numberFor, error);
+  ASSERT_TRUE(keys.has_value()) << error;
+  EXPECT_FALSE(resolveHotkeys(both, *keys, KeyboardKind::Other, numberFor, error).has_value());
+  EXPECT_EQ(error, "`cmdorctrl+p` is both pause and save state");
+  PadConfig slots = parsed("[hotkeys]\nslot 10 = cmdorctrl+=\n");
+  fillFrom(slots, theDefault());
+  EXPECT_FALSE(resolveHotkeys(slots, *keys, KeyboardKind::Mac, numberFor, error).has_value());
+  EXPECT_EQ(error, "`cmdorctrl+=` is both next slot and slot 10");
+  EXPECT_NE(refusal("[hotkeys]\nslot 3 = f5\nslot 3 = f6\n").find("`slot 3` is given twice"), std::string::npos);
+}
+
+TEST(PlayerConfig, AKeyUnderHotkeysThatIsNoneOfThemIsRefusedNamingTheSixteen) {
   const std::string error = refusal("[hotkeys]\nreset = f9\nstop = f10\n");
-  EXPECT_NE(error.find("`stop` is not a hotkey; they are `reset` and `pause`"), std::string::npos) << error;
-  EXPECT_EQ(error.find("line 3"), 0u);
+  EXPECT_EQ(error,
+            "line 3: `stop` is not a hotkey; they are `reset`, `pause`, `save state`, `load state`, `next slot`, "
+            "`previous slot`, `slot 1`, `slot 2`, `slot 3`, `slot 4`, `slot 5`, `slot 6`, `slot 7`, `slot 8`, "
+            "`slot 9` and `slot 10`");
 }
 
 TEST(PlayerConfig, ThePortWordsAreTheEleven) {
@@ -811,9 +900,9 @@ PadConfig everyFieldChanged() {
   GamepadSection unknown;
   unknown.port = PortChoice::Auto;
   config.families[PadFamily::Unknown] = unknown;
-  config.hotkeys.reset = {ChordName{.modifiers = static_cast<std::uint8_t>(kModifierCmd | kModifierShift), .key = "r"},
+  config.hotkeys.of(Hotkey::Reset) = {ChordName{.modifiers = static_cast<std::uint8_t>(kModifierCmd | kModifierShift), .key = "r"},
                           ChordName{.modifiers = 0, .key = "f9"}};
-  config.hotkeys.pause = {ChordName{.modifiers = static_cast<std::uint8_t>(kModifierCtrl | kModifierAlt), .key = "p"}};
+  config.hotkeys.of(Hotkey::Pause) = {ChordName{.modifiers = static_cast<std::uint8_t>(kModifierCtrl | kModifierAlt), .key = "p"}};
   return config;
 }
 
@@ -832,7 +921,11 @@ TEST(PlayerConfig, TheWriterRoundTripsTheDefaultAndEveryChangedField) {
             "right = dpad right, left stick right\na = east\nx = north\nl = left shoulder\n"
             "r = right shoulder\n"
             "\n[gamepad gamecube]\nb = b\ny = y\na = a\nx = x\nl = left trigger\nr = right trigger\n"
-            "\n[hotkeys]\nreset = cmdorctrl+r\npause = cmdorctrl+p\n");
+            "\n[hotkeys]\nreset = cmdorctrl+r\npause = cmdorctrl+p\nsave state = cmdorctrl+s\n"
+            "load state = cmdorctrl+l\nnext slot = cmdorctrl+=, cmdorctrl+keypad +\n"
+            "previous slot = cmdorctrl+-, cmdorctrl+keypad -\nslot 1 = cmdorctrl+1\nslot 2 = cmdorctrl+2\n"
+            "slot 3 = cmdorctrl+3\nslot 4 = cmdorctrl+4\nslot 5 = cmdorctrl+5\nslot 6 = cmdorctrl+6\n"
+            "slot 7 = cmdorctrl+7\nslot 8 = cmdorctrl+8\nslot 9 = cmdorctrl+9\nslot 10 = cmdorctrl+0\n");
   EXPECT_EQ(parsed(written), theDefault());
 
   const PadConfig changed = everyFieldChanged();
@@ -850,8 +943,8 @@ TEST(PlayerConfig, TheWriterRoundTripsTheDefaultAndEveryChangedField) {
   EXPECT_EQ(parsed(changedText), changed);
 
   PadConfig sparse;
-  sparse.hotkeys.pause = {ChordName{.modifiers = kModifierCmdOrCtrl, .key = "p"}};
-  sparse.hotkeys.pauseGiven = true;
+  sparse.hotkeys.of(Hotkey::Pause) = {ChordName{.modifiers = kModifierCmdOrCtrl, .key = "p"}};
+  sparse.hotkeys.setGiven(Hotkey::Pause, true);
   EXPECT_EQ(writePadConfig(sparse),
             "# Your controller mapping. Snaggles writes this file; Settings > Controls changes it.\n"
             "\n[hotkeys]\npause = cmdorctrl+p\n")
@@ -894,7 +987,7 @@ TEST(PlayerConfig, TheWriterAndTheParserAgreeOnEverySourceAndChordName) {
 
   for (unsigned modifiers = 0; modifiers < 32; ++modifiers) {
     PadConfig config = theDefault();
-    config.hotkeys.reset = {ChordName{.modifiers = static_cast<std::uint8_t>(modifiers), .key = "r"}};
+    config.hotkeys.of(Hotkey::Reset) = {ChordName{.modifiers = static_cast<std::uint8_t>(modifiers), .key = "r"}};
     EXPECT_EQ(parsed(writePadConfig(config)), config) << "modifiers " << modifiers;
   }
 

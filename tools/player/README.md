@@ -77,7 +77,7 @@ Two things cross between the two threads, and the pads do not.
 | What | How it crosses |
 |---|---|
 | The picture | Each frame shown is copied for the window, and the window presents the newest one it finds. A frame still waiting when the next arrives is replaced by it and not presented; `--out` keeps every frame all the same. Under `--gpu-ppu` no pixels cross: the window presents the device's texture as it stands. |
-| What you ask for | A close, the reset and pause chords and what you do in the disassembly's panel are handed to the game, which takes them between two runs of the machine, as it does without the option. |
+| What you ask for | A close, the reset and pause chords, a save or a load of the state and what you do in the disassembly's panel are handed to the game, which takes them between two runs of the machine, as it does without the option; the state's file is read and written on the window's thread. |
 | The pads | Nothing crosses. At each frame's sample point the game's thread reads what each port holds itself — every controller from its device, and the keyboard as the window's thread last heard it — exactly as the run on the window's thread does, and waits for nothing. A run a script drives reads nothing. |
 
 A run held to the display waits, in each frame, until the window has presented that frame, as a run on the window's thread waits in its present for the display. A frame waits no longer than its own deadline, so a window the system presents late or seldom — one in the background, one being resized — never slows the run or its sound: the machine keeps its rate, and the window shows what it can. Where the window has not presented a frame within two frame intervals — the system is holding its thread — the frames after it do not wait again until the window next presents one. Each present the window reports carries the time it was made, and the game takes the newest at each frame's end: a window presenting on time sets where in a refresh the frames land, each frame moving the schedule by at most a four-hundredth of a frame, so the machine keeps within a quarter of a percent of its own clock and a window presenting late never slows it past what its sound can follow; a window that reports nothing leaves the schedule where it is.
@@ -185,6 +185,8 @@ Command and `R` on a Mac, Control and `R` everywhere else, is the console's rese
 
 Command and `P` on a Mac, Control and `P` everywhere else, is the pause chord: under `--disasm` it stops the game and resumes it ([When the buffer reaches its ceilings](#when-the-buffer-reaches-its-ceilings)).
 
+Command and `S` saves the game's state and Command and `L` loads it, Command and a digit chooses a slot, and Command and `=` or `-` steps through them ([Saving a state](#saving-a-state)); Control in place of Command everywhere but a Mac.
+
 `--config <file>` hands the tool a mapping of your own, and `--default-config` prints the one it ships with so you have something to copy. The whole form is [pad-config.md](../../docs/pad-config.md).
 
 With no `--config`, a mapping kept at `config/input/default.snagpad` where your files go is what the run takes, and the built-in one when there is none. The tool says which it took. `--user-files` prints that directory and exits — see [user-files.md](../../docs/user-files.md).
@@ -196,6 +198,35 @@ A cartridge whose header declares a battery keeps what it writes, in `sram/<cart
 The window asks to be raised when it opens. A window opened from a terminal does not take the keyboard on every platform, and a run you cannot press a button on is not a run — if the keys are going to the terminal instead, click the window once.
 
 A run driven by a recorded script leaves the keyboard and the pads alone: `--input` names a script and `--input-dir` a directory of them, from which the one named for the image is replayed, or the directory's `default.snaginput` when the image has none — the same [input scripts](../../docs/input-script.md) the cartridge disassembler replays. Two runs of one cartridge are then the same run, which is what makes two recordings worth setting beside each other, and the tool says so at the start rather than leaving you pressing buttons at a replay.
+
+## Saving a state
+
+A state is the whole machine at one moment, the cartridge's save with it, kept in a file; loading it puts the game back at that moment. A game has ten slots, and the slot standing is the one saved to and loaded from. The run starts at slot 1.
+
+| Keys | What it does |
+|---|---|
+| Command-S (Control-S) | saves the state to the slot standing, replacing what was there |
+| Command-L (Control-L) | loads the state kept in the slot standing |
+| Command-1 to Command-9, Command-0 | slots 1 to 9, and Command-0 slot 10 |
+| Command-= or the keypad's Command-+ | the next slot, from 10 to 1 |
+| Command-- or the keypad's Command-- | the previous slot, from 1 to 10 |
+
+Each says what it did in a line at the bottom left of the picture, for two seconds — over a stopped game and its panel too — and on standard error:
+
+| On screen | On standard error |
+|---|---|
+| `Slot 3 — Saved`, `Slot 3 — Empty` | `state: slot 3, saved`, `state: slot 3, empty` |
+| `State Saved in Slot 3` | `state: saved in states/game/3.snagstate` |
+| `State Loaded from Slot 3` | `state: loaded from states/game/3.snagstate` |
+| `Slot 3 Is Empty` | `state: slot 3 is empty` |
+| `The State Can't Be Saved` | `state: ` and what the disk said |
+| `The State Can't Be Loaded` | `state: ` and why: `This state belongs to another game.`, `This state was saved on a PAL console.`, and the rest of [user-files.md §A saved state](../../docs/user-files.md#a-saved-state) |
+
+`--quiet` keeps the ordinary lines off standard error; a state that can't be saved or loaded is said whatever it says. The state is taken out of the machine, and put back into it, between two runs of the machine, a quarter of a frame apart; a save or a load pressed while the game is paused is taken as it resumes. `--seconds` counts the game time the run played, so a load moves no bound.
+
+The file is `states/<cartridge>/<slot>.snagstate` where your files go ([user-files.md](../../docs/user-files.md#a-saved-state)). A state belongs to the game and the region's console it was saved on, and any other is refused with the game left as it was.
+
+Load State is left alone in two runs, which say so the first time it is pressed: under `--disasm` (`Load State Is Off While Disassembling`; `load state: a disassembly keeps the run as it was played; it is left alone`), and in a run replayed from a script or recorded to one (`Load State Is Off in a Recorded Run`; `load state: a recorded run has no word for it; it is left alone`). Save State works in every run. The keys are lines of the mapping's `[hotkeys]` section, so a mapping of your own can move them ([pad-config.md §6](../../docs/pad-config.md#6-hotkeys)).
 
 ## Recording it
 

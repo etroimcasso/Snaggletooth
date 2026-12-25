@@ -1,6 +1,6 @@
 // Snaggles's settings: the file's form and its defaults, a line that does not
 // read, the window's size, full screen, the pixel shape and the interface size,
-// what is in each controller port, the run options a game takes from the settings, the launch's command line over them
+// the state slot, what is in each controller port, the run options a game takes from the settings, the launch's command line over them
 // and what of it is written, and the recent list.
 
 #include <algorithm>
@@ -40,6 +40,7 @@ Settings everyChanged() {
   s.pixelShape = player::PixelShape::Television;
   s.interfaceSize = InterfaceSize::ExtraLarge;
   s.pauseInBackground = true;
+  s.stateSlot = 9;
   s.mapping = "/maps/mine.snagpad";
   s.replay = Replay::Folder;
   s.replayPath = "/runs/inputs";
@@ -116,6 +117,7 @@ TEST(SnagglesSettings, TheDefaultFileIsTheForm) {
             "pixel shape = square\n"
             "interface size = medium\n"
             "pause in background = off\n"
+            "state slot = 1\n"
             "[controls]\n"
             "mapping = automatic\n"
             "replay = off\n"
@@ -312,6 +314,23 @@ TEST(SnagglesSettings, AScaleOnTheCommandLineReplacesAKeptSize) {
   kept.windowHeight = 700.0f;
   const Settings plain = overlay(kept, launchOf(commandLine({"game.sfc", "--mute"})));
   EXPECT_EQ(plain.windowWidth, std::optional<float>(900.0f));
+}
+
+// The slot Save State and Load State work, 1 to 10, 1 by default; a value outside
+// them, or one that does not read, keeps 1. It is never a launch option.
+TEST(SnagglesSettings, TheStateSlotIsReadAndWritten) {
+  EXPECT_EQ(Settings{}.stateSlot, 1u);
+  EXPECT_EQ(parseSettings("[general]\nstate slot = 10\n").stateSlot, 10u);
+  EXPECT_EQ(parseSettings("[general]\nstate slot = 4\n").stateSlot, 4u);
+  for (const char* value : {"0", "11", "two", "-3", ""}) {
+    EXPECT_EQ(parseSettings(std::string("[general]\nstate slot = ") + value + "\n").stateSlot, 1u) << value;
+  }
+  Settings s;
+  s.stateSlot = 6;
+  const std::string written = writeSettings(s);
+  EXPECT_NE(written.find("pause in background = off\nstate slot = 6\n[controls]\n"), std::string::npos) << written;
+  EXPECT_EQ(parseSettings(written).stateSlot, 6u);
+  EXPECT_EQ(parseSettings("[controls]\nstate slot = 6\n").stateSlot, 1u) << "a line of [general]";
 }
 
 TEST(SnagglesSettings, ThePortKindsAreReadAndWritten) {

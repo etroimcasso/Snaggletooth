@@ -9,6 +9,7 @@
 #include <string>
 
 #include "player/pause.h"
+#include "player/user_files.h"
 
 namespace snaggletooth::snaggles {
 namespace {
@@ -70,6 +71,7 @@ void visitSetting(Setting setting, Visit&& visit) {
     case Setting::PixelShape: visit(&Settings::pixelShape); break;
     case Setting::InterfaceSize: visit(&Settings::interfaceSize); break;
     case Setting::PauseInBackground: visit(&Settings::pauseInBackground); break;
+    case Setting::StateSlot: visit(&Settings::stateSlot); break;
     case Setting::Mapping: visit(&Settings::mapping); break;
     case Setting::Replay:
       visit(&Settings::replay);
@@ -157,6 +159,10 @@ void readLine(Settings& s, std::string_view section, std::string_view name, std:
       if (value == "extra large") s.interfaceSize = InterfaceSize::ExtraLarge;
     } else if (name == "pause in background") {
       if (const auto on = readSwitch(value)) s.pauseInBackground = *on;
+    } else if (name == "state slot") {
+      if (const auto slot = readWhole(value); slot && *slot >= 1u && *slot <= player::kStateSlots) {
+        s.stateSlot = static_cast<unsigned>(*slot);
+      }
     }
   } else if (section == "controls") {
     if (name == "mapping") {
@@ -247,8 +253,8 @@ const std::vector<Setting>& allSettings() {
   static const std::vector<Setting> every = {
       Setting::Region,        Setting::Vsync,        Setting::Interlace,   Setting::Sound,
       Setting::WindowSize,    Setting::FullScreen,   Setting::PixelShape,  Setting::InterfaceSize,
-      Setting::PauseInBackground, Setting::Mapping,  Setting::Replay,      Setting::Port1,
-      Setting::Port2,         Setting::Record,
+      Setting::PauseInBackground, Setting::StateSlot, Setting::Mapping, Setting::Replay,
+      Setting::Port1,         Setting::Port2,        Setting::Record,
       Setting::RecordFolder,  Setting::PictureThread, Setting::SoundThread, Setting::Gpu,
       Setting::GitRepository, Setting::CommitEachSession, Setting::Ram,   Setting::Files,
       Setting::Snapshots,     Setting::BufferFolder, Setting::Threads,     Setting::ResumeAt,
@@ -319,6 +325,7 @@ std::string writeSettings(const Settings& s) {
                          : s.interfaceSize == InterfaceSize::ExtraLarge ? "extra large"
                                                                         : "medium");
   line("pause in background", switchText(s.pauseInBackground));
+  line("state slot", std::to_string(s.stateSlot));
   out += "[controls]\n";
   line("mapping", s.mapping.empty() ? "automatic" : s.mapping);
   line("replay", s.replay == Replay::Off ? "off" : s.replay == Replay::Script ? "script" : "folder");

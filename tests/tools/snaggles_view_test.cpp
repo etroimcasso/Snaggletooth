@@ -314,8 +314,10 @@ TEST(SnagglesSettingsView, TheControlsTabCarriesTheMapping) {
   MappingView mapping;
   mapping.config = player::parsePadConfig(player::kDefaultPadConfig, error).value_or(player::PadConfig{});
   mapping.builtIn = mapping.config;
-  const std::vector<std::string> names{"z", "x", "a", "s", "q", "w", "return", "backspace",
-                                       "up", "down", "left", "right", "r", "p", "space"};
+  const std::vector<std::string> names{"z", "x", "a", "s", "q",        "w",        "return", "backspace",
+                                       "up", "down", "left", "right", "r", "p",   "space", "l",
+                                       "=", "-", "keypad +", "keypad -", "0", "1", "2", "3",
+                                       "4", "5", "6", "7", "8", "9"};
   mapping.keyName = [names](player::KeyId key) { return names.at(static_cast<std::size_t>(key)); };
   mapping.idFor = [names](std::string_view name) -> std::optional<player::KeyId> {
     std::string lower(name);
@@ -336,10 +338,11 @@ TEST(SnagglesSettingsView, TheControlsTabCarriesTheMapping) {
   const auto at = [&](const std::string& text) {
     return std::find(layout.said.begin(), layout.said.end(), text) - layout.said.begin();
   };
-  for (const char* text : {"Preset:", "Reset All to Default", "Device:", "B", "Port:", "Hotkeys", "Reset:", "Pause:"}) {
+  for (const char* text : {"Preset:", "Reset All to Default", "Device:", "B", "Port:", "Hotkeys", "Reset:", "Pause:",
+                           "Save State:", "Load State:", "Next Slot:", "Previous Slot:", "Slot 1:", "Slot 10:"}) {
     EXPECT_TRUE(says(layout, text)) << text;
   }
-  EXPECT_LT(at("Pause:"), at("Replay a Recorded Run:")) << "the mapping first, then the replay";
+  EXPECT_LT(at("Slot 10:"), at("Replay a Recorded Run:")) << "the mapping first, then the replay";
   EXPECT_LT(at("Replay a Recorded Run:"), at(kNextGame)) << "the next-game line under the replay";
 
   ASSERT_TRUE(layout.controls["B Field"].drawn());

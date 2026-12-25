@@ -3,7 +3,8 @@
 // asks of the port and in which order; the deadlines a run is held to and the
 // lost time it writes off; a run that shows no faster than its interval; a
 // script's pads; the reset and the pause taken between two runs; a stop that
-// runs no cycle; the bound; a speed taken at a frame's end; the recording, the
+// runs no cycle; the bound; a save and a load taken between two runs, and the
+// bound counted on across a load; a speed taken at a frame's end; the recording, the
 // sound and the script held to the machine run plainly; a GPU device's frame;
 // and a disassembly's stop with the panel's actions.
 
@@ -65,6 +66,7 @@ struct Port final : FramePort {
   std::optional<Speed> speedAsked;       // the answer to the next takeSpeedAsked
   std::optional<PanelActions> panel;     // the answer to the next takePanel
   std::deque<Present> presents;          // the answers to takePresent, front first
+  std::deque<StateRequest> stateAsked;   // the answers to takeStateRequest, front first
   std::function<void()> onShow;
   std::function<void()> onSample;        // every pads call
   std::function<void(unsigned pass)> onStopped;
@@ -92,6 +94,9 @@ struct Port final : FramePort {
   std::uint64_t pauseTakenMaster = 0;    // the machine's cycles at the last takePause that answered true
   std::uint64_t resetTakenMaster = 0;    // and at the last takeReset that did
   std::uint64_t speedTakenMaster = 0;    // and at the last takeSpeedAsked that answered a speed
+  std::vector<std::uint64_t> stateTakenMaster;  // and at each takeStateRequest that answered one
+  std::vector<StateOutcome> stateOutcomes;      // each stateDone, in order
+  std::vector<std::size_t> stateDoneAfter;      // the frames shown before each
 
   void show(const Shown& picture) override {
     trace.push_back("show");
@@ -150,6 +155,17 @@ struct Port final : FramePort {
     return std::exchange(speedAsked, std::nullopt);
   }
   [[nodiscard]] std::optional<PanelActions> takePanel() override { return std::exchange(panel, std::nullopt); }
+  [[nodiscard]] std::optional<StateRequest> takeStateRequest() override {
+    if (stateAsked.empty()) return std::nullopt;
+    stateTakenMaster.push_back(machine.state().master);
+    StateRequest request = stateAsked.front();
+    stateAsked.pop_front();
+    return request;
+  }
+  void stateDone(StateOutcome outcome) override {
+    stateOutcomes.push_back(std::move(outcome));
+    stateDoneAfter.push_back(shownAfter.size());
+  }
   void idle() override { ++idles; }
   void attention() override { ++attentions; }
   void stopped(const std::string& status) override {
@@ -778,6 +794,161 @@ TEST_F(PlayerGameLoop, TheBoundEndsTheRunWithNothingRunPastIt) {
     EXPECT_EQ(bench.machine.state().master, stood);
     bench.machine.setFrameObserver(nullptr);
   }
+}
+
+// A save is taken once the step's run has ended, and answers the machine's state
+// as bytes as the step leaves it; nothing else of the run moves.
+TEST_F(PlayerGameLoop, ASaveIsTakenBetweenTwoRunsAndAnswersTheMachinesState) {
+  const std::uint64_t chunk = consoleClock(Region::Ntsc).masterCyclesPerFrame / 4u;
+  Bench bench(examples::movingImage());
+  Bench plain(examples::movingImage());
+  GameLoop game(bench.machine, bench.port, bench.clock(), paced());
+  GameLoop control(plain.machine, plain.port, plain.clock(), paced());
+  bench.machine.setFrameObserver(&game);
+  plain.machine.setFrameObserver(&control);
+  game.beginRun();
+  control.beginRun();
+  for (unsigned step = 0; step < 20u; ++step) {
+    ASSERT_TRUE(game.step());
+    ASSERT_TRUE(control.step());
+  }
+  const std::uint64_t before = bench.machine.state().master;
+  bench.port.stateAsked.push_back(StateRequest{.action = StateAction::Save, .slot = 4, .state = nullptr});
+  ASSERT_TRUE(game.step());
+  ASSERT_TRUE(control.step());
+  ASSERT_EQ(bench.port.stateOutcomes.size(), 1u);
+  const StateOutcome& saved = bench.port.stateOutcomes.front();
+  EXPECT_EQ(saved.action, StateAction::Save);
+  EXPECT_EQ(saved.slot, 4u);
+  EXPECT_TRUE(saved.done);
+  EXPECT_EQ(saved.bytes, bench.machine.state().asBytes()) << "the state as the step left it";
+  ASSERT_EQ(bench.port.stateTakenMaster.size(), 1u);
+  EXPECT_GT(bench.port.stateTakenMaster.front(), before + chunk / 2u) << "taken after the step's run";
+  EXPECT_TRUE(bench.port.stateAsked.empty());
+  for (unsigned step = 0; step < 20u; ++step) {
+    ASSERT_TRUE(game.step());
+    ASSERT_TRUE(control.step());
+  }
+  EXPECT_EQ(game.frames(), control.frames());
+  EXPECT_EQ(bench.now, plain.now) << "the deadlines are where they were";
+  EXPECT_TRUE(bench.machine.state() == plain.machine.state());
+
+  // Two asked at once are taken one a step.
+  bench.port.stateAsked.push_back(StateRequest{.action = StateAction::Save, .slot = 5, .state = nullptr});
+  bench.port.stateAsked.push_back(StateRequest{.action = StateAction::Save, .slot = 6, .state = nullptr});
+  ASSERT_TRUE(game.step());
+  ASSERT_EQ(bench.port.stateOutcomes.size(), 2u);
+  EXPECT_EQ(bench.port.stateOutcomes.back().slot, 5u);
+  EXPECT_EQ(bench.port.stateAsked.size(), 1u);
+  ASSERT_TRUE(game.step());
+  ASSERT_EQ(bench.port.stateOutcomes.size(), 3u);
+  EXPECT_EQ(bench.port.stateOutcomes.back().slot, 6u);
+  EXPECT_NE(bench.port.stateOutcomes[1].bytes, bench.port.stateOutcomes[2].bytes) << "each its own step's state";
+  bench.machine.setFrameObserver(nullptr);
+  plain.machine.setFrameObserver(nullptr);
+}
+
+// A load is taken once the step's run has ended, and the machine is the state
+// handed in, as a machine restored to it directly is; the devices present the
+// ports again at the next sample point.
+TEST_F(PlayerGameLoop, ALoadRestoresBetweenTwoRunsAndThePortsArePresentedAgain) {
+  Bench bench(examples::movingImage());
+  GameLoop game(bench.machine, bench.port, bench.clock(), paced());
+  bench.machine.setFrameObserver(&game);
+  game.beginRun();
+  runTo(game, 4u);
+  const SnesState kept = bench.machine.state();
+  runTo(game, 9u);
+  const std::uint64_t frames = game.frames();
+  bench.port.stateAsked.push_back(
+      StateRequest{.action = StateAction::Load, .slot = 2, .state = std::make_shared<const SnesState>(kept)});
+  ASSERT_TRUE(game.step());
+  ASSERT_EQ(bench.port.stateOutcomes.size(), 1u);
+  EXPECT_EQ(bench.port.stateOutcomes.front().action, StateAction::Load);
+  EXPECT_EQ(bench.port.stateOutcomes.front().slot, 2u);
+  EXPECT_TRUE(bench.port.stateOutcomes.front().done);
+  EXPECT_TRUE(bench.port.stateOutcomes.front().why.empty());
+  EXPECT_TRUE(bench.machine.state() == kept);
+
+  Snes direct(Bench::configOf(bench.rom, false, false));
+  ASSERT_TRUE(direct.restore(kept));
+  EXPECT_TRUE(bench.machine.state() == direct.state());
+
+  // The state held nothing in port 1; the devices hold B there, and from the next
+  // sample point the machine has it.
+  EXPECT_NE(kept.portKind[0], PortKind::Pad);
+  bench.port.held = PortsHeld{.one = portHolding(holding(&Joypad::b)), .two = {}};
+  runTo(game, frames + 1u);
+  EXPECT_EQ(bench.machine.joypad(JoypadPort::One), std::optional<Joypad>(holding(&Joypad::b)));
+  bench.machine.setFrameObserver(nullptr);
+}
+
+// `--seconds` counts the cycles run in this run: a load of an earlier state and
+// one of a later state move the machine's count back and on, and the run's count
+// with neither.
+TEST_F(PlayerGameLoop, TheBoundCountsOnAcrossALoad) {
+  const ConsoleClock console = consoleClock(Region::Ntsc);
+  const std::uint64_t chunk = console.masterCyclesPerFrame / 4u;
+  const std::uint64_t second = console.hertzNumerator / console.hertzDenominator;
+  Bench ahead(examples::movingImage());
+  static_cast<void>(ahead.machine.run(3u * second));
+  const auto later = std::make_shared<const SnesState>(ahead.machine.state());
+
+  Bench bench(examples::movingImage());
+  GameSetup setup = unthrottled(0u);
+  setup.seconds = 1u;
+  GameLoop game(bench.machine, bench.port, bench.clock(), setup);
+  bench.machine.setFrameObserver(&game);
+  game.beginRun();
+  std::shared_ptr<const SnesState> earlier;
+  std::uint64_t steps = 0;
+  while (game.step()) {
+    ++steps;
+    if (steps == 50u) earlier = std::make_shared<const SnesState>(bench.machine.state());
+    if (steps == 120u) {
+      bench.port.stateAsked.push_back(StateRequest{.action = StateAction::Load, .slot = 1, .state = earlier});
+    }
+    if (steps == 160u) {
+      bench.port.stateAsked.push_back(StateRequest{.action = StateAction::Load, .slot = 2, .state = later});
+    }
+    ASSERT_LT(steps, kTooManySteps);
+  }
+  ASSERT_EQ(bench.port.stateOutcomes.size(), 2u);
+  EXPECT_TRUE(bench.port.stateOutcomes[0].done);
+  EXPECT_TRUE(bench.port.stateOutcomes[1].done);
+  ASSERT_EQ(bench.port.stateTakenMaster.size(), 2u);
+  EXPECT_GT(later->master, bench.port.stateTakenMaster[1]) << "the second load moves the count on";
+  // What the machine ran: where it stands, and what each load moved it off.
+  const std::int64_t run = static_cast<std::int64_t>(bench.machine.state().master) +
+                           static_cast<std::int64_t>(bench.port.stateTakenMaster[0]) -
+                           static_cast<std::int64_t>(earlier->master) +
+                           static_cast<std::int64_t>(bench.port.stateTakenMaster[1]) -
+                           static_cast<std::int64_t>(later->master);
+  EXPECT_GE(run, static_cast<std::int64_t>(second));
+  EXPECT_LT(run, static_cast<std::int64_t>(second + 2u * chunk));
+  bench.machine.setFrameObserver(nullptr);
+}
+
+// A state `Snes::restore` refuses — a save of another size than the cartridge's —
+// leaves the machine as it was and says why.
+TEST_F(PlayerGameLoop, ALoadTheMachineRefusesSaysWhyAndLeavesTheMachineAlone) {
+  Bench bench(examples::movingImage());
+  GameLoop game(bench.machine, bench.port, bench.clock(), paced());
+  bench.machine.setFrameObserver(&game);
+  game.beginRun();
+  ASSERT_TRUE(game.step());
+  auto other = std::make_shared<SnesState>(bench.machine.state());
+  other->sram.resize(other->sram.size() + 2048u);
+  bench.port.stateAsked.push_back(StateRequest{.action = StateAction::Load, .slot = 7, .state = other});
+  ASSERT_TRUE(game.step());
+  const SnesState after = bench.machine.state();
+  ASSERT_EQ(bench.port.stateOutcomes.size(), 1u);
+  EXPECT_FALSE(bench.port.stateOutcomes.front().done);
+  EXPECT_EQ(bench.port.stateOutcomes.front().slot, 7u);
+  EXPECT_EQ(bench.port.stateOutcomes.front().why, "the state's save is another size than this cartridge's");
+  EXPECT_FALSE(after == *other);
+  EXPECT_EQ(after.sram.size(), other->sram.size() - 2048u);
+  bench.machine.setFrameObserver(nullptr);
 }
 
 TEST_F(PlayerGameLoop, ASpeedIsTakenAtAFramesEndAndCountedFromThere) {

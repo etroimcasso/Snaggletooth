@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -46,7 +47,9 @@
 #include "player/panel.h"
 #include "player/panel_sdl.h"
 #include "player/pause.h"
+#include "player/sha1.h"
 #include "player/sound_follow.h"
+#include "player/state_file.h"
 #include "player/thread_schedule.h"
 #include "snaggletooth/snes/cartridge.h"
 #include "spc/wav_writer.h"
@@ -315,21 +318,22 @@ class Devices {
     return true;
   }
 
-  // Whether `key`, pressed with `held`, is a chord the configuration gives to the
-  // console's reset button, or to the pause chord. Left and right of a modifier are
+  // The hotkey `key`, pressed with `held`, is a chord of, the first in
+  // `allHotkeys` order; nothing where it is none. Left and right of a modifier are
   // one, and the locks are no part of a chord.
-  [[nodiscard]] bool isReset(KeyId key, SDL_Keymod held) const {
-    return pressed(hotkeys_.reset, key, modifiersOf(held));
-  }
-  [[nodiscard]] bool isPause(KeyId key, SDL_Keymod held) const {
-    return pressed(hotkeys_.pause, key, modifiersOf(held));
+  [[nodiscard]] std::optional<Hotkey> hotkeyPressed(KeyId key, SDL_Keymod held) const {
+    for (const Hotkey hotkey : allHotkeys()) {
+      if (pressed(hotkeys_.of(hotkey), key, modifiersOf(held))) return hotkey;
+    }
+    return std::nullopt;
   }
   // The pause chord as the person presses it, for the panel: the first one the
   // configuration gives, its modifiers and its key as the keyboard names them —
   // `Cmd+P` on a Mac, `Ctrl+P` elsewhere by default. Empty where none is given.
   [[nodiscard]] std::string pauseChordText() const {
-    if (hotkeys_.pause.empty()) return {};
-    return chordText(hotkeys_.pause.front());
+    const std::vector<Chord>& pause = hotkeys_.of(Hotkey::Pause);
+    if (pause.empty()) return {};
+    return chordText(pause.front());
   }
   [[nodiscard]] const HotkeyMap& hotkeys() const noexcept { return hotkeys_; }
   // `key` pressed with `held`, as a chord.
@@ -880,6 +884,37 @@ class Player final : public FramePort {
     resetRefused_ = true;
   }
 
+  // The state's hotkeys — Save State, Load State, a slot, the next slot and the
+  // previous one — pressed since the session last took one, oldest first.
+  [[nodiscard]] std::optional<Hotkey> takeHotkeyAsked() {
+    if (hotkeysAsked_.empty()) return std::nullopt;
+    const Hotkey hotkey = hotkeysAsked_.front();
+    hotkeysAsked_.pop_front();
+    return hotkey;
+  }
+  // A save or a load for the game's side, which takes one a step (`takeStateRequest`).
+  void askState(StateRequest request) { stateAsked_.push_back(std::move(request)); }
+  // What the game's side did with a request, oldest first, once each.
+  [[nodiscard]] std::optional<StateOutcome> takeStateOutcome() {
+    if (stateDone_.empty()) return std::nullopt;
+    StateOutcome outcome = std::move(stateDone_.front());
+    stateDone_.pop_front();
+    return outcome;
+  }
+  // Called at each `idle`, before the host's: the session's work between two runs.
+  void setBetweenRuns(std::function<void()> work) { betweenRuns_ = std::move(work); }
+
+  // `text` over the picture, at the bottom left, for two seconds from now: drawn at
+  // every present, every pass of a stop and every present made again, over the
+  // host's overlay and the panel (`drawNotice`). A notice set while one stands
+  // takes its place and its two seconds. Where no context can be made over the
+  // window the run says so once, and the notice is not drawn.
+  void notice(std::string text) {
+    notice_ = std::move(text);
+    noticeUntil_ = static_cast<std::uint64_t>(SDL_GetTicksNS()) + kNoticeNanos;
+    exposed_ = true;  // a stop's next pass shows it
+  }
+
   // The game is ended as the window's close button ends it.
   void requestClose() noexcept {
     closed_ = true;
@@ -951,7 +986,10 @@ class Player final : public FramePort {
       SDL_RenderClear(renderer_);
       SDL_RenderTexture(renderer_, texture_, &source, pictureRect());
     }
-    if (overlaid) panelHost_->end(renderer_);
+    if (overlaid) {
+      drawNoticeLast();
+      panelHost_->end(renderer_);
+    }
     SDL_RenderPresent(renderer_);
     lastSource_ = source;
     notePresented();
@@ -971,7 +1009,10 @@ class Player final : public FramePort {
 
   void showDevice(unsigned width, unsigned rows) override {
     const bool overlaid = beginOverlay();
-    if (overlaid) overlayOnDevice();
+    if (overlaid) {
+      drawNoticeLast();
+      overlayOnDevice();
+    }
     if (!gpu_->present(width, rows, top_) && !presentRefused_) {
       std::cerr << "the GPU device cannot present: " << SDL_GetError() << "\n";
       presentRefused_ = true;
@@ -1026,7 +1067,16 @@ class Player final : public FramePort {
   [[nodiscard]] bool takeReset() override { return std::exchange(resetAsked_, false); }
   [[nodiscard]] std::optional<Speed> takeSpeedAsked() override { return std::exchange(speedAsked_, std::nullopt); }
   [[nodiscard]] std::optional<PanelActions> takePanel() override { return std::exchange(panelDid_, std::nullopt); }
+  [[nodiscard]] std::optional<StateRequest> takeStateRequest() override {
+    if (stateAsked_.empty()) return std::nullopt;
+    StateRequest request = std::move(stateAsked_.front());
+    stateAsked_.pop_front();
+    return request;
+  }
+  void stateDone(StateOutcome outcome) override { stateDone_.push_back(std::move(outcome)); }
+  // The session's work between two runs first, then the host's.
   void idle() override {
+    if (betweenRuns_) betweenRuns_();
     if (hooks_.idle) hooks_.idle();
   }
 
@@ -1093,6 +1143,8 @@ class Player final : public FramePort {
   // The texture holds the largest thing shown: a woven interlaced frame, twice the
   // taller field's height.
   static constexpr unsigned kTextureHeight = 2u * kTallHeight;
+  // How long a notice stands.
+  static constexpr std::uint64_t kNoticeNanos = 2'000'000'000u;
 
   // What a title bar keeps for the window's buttons and its margins, and the width
   // of a character of its text, in points. Both are estimates: no window system
@@ -1299,10 +1351,18 @@ class Player final : public FramePort {
 
   // A frame of the window's context begun and the host's overlay drawn in it, the
   // band it takes at the top of the window kept and the window resized where it
-  // changed. False, with nothing begun, where the host draws no overlay.
+  // changed; or begun for the notice where one stands, the context made over the
+  // window at its first need. False, with nothing begun, where the host draws no
+  // overlay and no notice stands.
   [[nodiscard]] bool beginOverlay() {
-    if (!hooks_.overlay || panelHost_ == nullptr) return false;
+    noticeFrame_ = noticeStands();
+    if (!hooks_.overlay && !noticeFrame_) return false;
+    if (panelHost_ == nullptr && (hooks_.overlay || noticeRefused_ || !makeNoticeHost())) {
+      noticeFrame_ = false;
+      return false;
+    }
     panelHost_->begin();
+    if (!hooks_.overlay) return true;
     const float band = hooks_.overlay();
     const unsigned top = band > 0.0f ? static_cast<unsigned>(std::lround(band)) : 0u;
     if (top != top_) {
@@ -1314,6 +1374,31 @@ class Player final : public FramePort {
       }
     }
     return true;
+  }
+
+  // Whether a notice stands. One whose two seconds have passed is gone, and a
+  // stop's next pass presents the picture again without it.
+  [[nodiscard]] bool noticeStands() {
+    if (noticeUntil_ == 0u) return false;
+    if (static_cast<std::uint64_t>(SDL_GetTicksNS()) < noticeUntil_) return true;
+    noticeUntil_ = 0;
+    exposed_ = true;
+    return false;
+  }
+
+  // The window's context made for a notice; false, said once, where it cannot be.
+  [[nodiscard]] bool makeNoticeHost() {
+    std::string error;
+    if (makeHost(error)) return true;
+    std::cerr << "the notice cannot be drawn over the window: " << error << "\n";
+    noticeRefused_ = true;
+    return false;
+  }
+
+  // The notice drawn last in the frame begun, over the host's overlay and the
+  // panel, where `beginOverlay` began the frame with one standing.
+  void drawNoticeLast() {
+    if (noticeFrame_) drawNotice(notice_);
   }
 
   // The frame begun drawn over the GPU device's next present.
@@ -1328,6 +1413,7 @@ class Player final : public FramePort {
   // where no picture has been presented yet — a disassembly's opening stops the
   // game before its first frame.
   void presentAgain(bool drawn) {
+    if (drawn) drawNoticeLast();
     if (gpu_ != nullptr) {
       if (lastShownWidth_ == 0u && !drawn) return;
       if (drawn) overlayOnDevice();
@@ -1372,8 +1458,14 @@ class Player final : public FramePort {
         const KeyId key = static_cast<KeyId>(event.key.scancode);
         // A chord the host's menu carries is the menu's to act on.
         if (hooks_.menuTakes && hooks_.menuTakes(Devices::chordOf(key, event.key.mod))) continue;
-        if (devices_.isReset(key, event.key.mod)) pressReset();
-        if (devices_.isPause(key, event.key.mod)) pauseAsked_ = true;
+        const std::optional<Hotkey> hotkey = devices_.hotkeyPressed(key, event.key.mod);
+        if (hotkey == Hotkey::Reset) {
+          pressReset();
+        } else if (hotkey == Hotkey::Pause) {
+          pauseAsked_ = true;
+        } else if (hotkey) {
+          hotkeysAsked_.push_back(*hotkey);
+        }
       }
     }
   }
@@ -1433,6 +1525,14 @@ class Player final : public FramePort {
   std::function<std::string(const std::string&, std::uint64_t, std::size_t)> titleExtra_;
   std::string stoppedTitle_;        // the title last set during a stop or the close
   std::uint64_t stoppedTitleAt_ = 0;
+  std::deque<Hotkey> hotkeysAsked_;        // the state's hotkeys pressed, oldest first, until the session takes them
+  std::deque<StateRequest> stateAsked_;    // the saves and loads asked, oldest first, until the game takes them
+  std::deque<StateOutcome> stateDone_;     // and what became of each, until the session takes it
+  std::function<void()> betweenRuns_;      // the session's work at each `idle`
+  std::string notice_;                     // the notice standing over the picture
+  std::uint64_t noticeUntil_ = 0;          // and when it goes; 0 for none
+  bool noticeFrame_ = false;               // the frame begun is to draw the notice
+  bool noticeRefused_ = false;             // no context could be made for the notice, and the run said so
 };
 
 // ---- the session -------------------------------------------------------------------
@@ -1500,7 +1600,8 @@ std::optional<Refusal> GameSession::prepare() {
   std::string filesError;
   filesRoot_ = userFilesRoot(filesError);
   if (!filesRoot_) {
-    say("no user files: " + filesError + " — the run keeps nothing and takes the built-in configuration\n");
+    filesError_ = "no user files: " + filesError;
+    say(filesError_ + " — the run keeps nothing and takes the built-in configuration\n");
   }
 
   {
@@ -1601,6 +1702,10 @@ std::optional<Refusal> GameSession::build() {
                                            : o.interlace == Interlace::Bob ? gpu::FieldPlacement::Bob
                                                                            : gpu::FieldPlacement::Field));
   }
+
+  // A saved state is of this game, by its image past the copier header `prepare`
+  // dropped, on this region's console.
+  identity_ = StateIdentity{.game = sha1(rom_), .region = region_};
 
   SnesConfig machineConfig{.rom = rom_, .region = region_};
   machineConfig.apuThread = o.apuThread;
@@ -1715,6 +1820,7 @@ std::optional<Refusal> GameSession::open(SDL_Window* window) {
     }
   }
   player.setOutsideClose([this] { return closeAsked(); });
+  player.setBetweenRuns([this] { serviceStates(); });
   // With the machine on its own thread the game's side is given a port that posts,
   // and each post wakes this thread with one event unless one is already waiting.
   // The game's thread reads the controllers and the keyboard itself at each
@@ -1954,6 +2060,135 @@ void GameSession::reset() {
   if (player_) player_->pressReset();
 }
 
+void GameSession::askState(StateRequest request) {
+  if (posted_) {
+    posted_->askState(std::move(request));
+  } else {
+    player_->askState(std::move(request));
+  }
+}
+
+void GameSession::stateRefused(const std::string& title, const std::string& why) {
+  player_->notice(title);
+  std::cerr << "state: " << why << "\n";
+  if (hooks_.alert) hooks_.alert(title, why);
+}
+
+void GameSession::saveState() {
+  if (!player_ || closing_) return;
+  if (!filesRoot_) {
+    stateRefused("The State Can't Be Saved", filesError_);
+    return;
+  }
+  askState(StateRequest{.action = StateAction::Save, .slot = stateSlot_, .state = nullptr});
+}
+
+void GameSession::loadState() {
+  if (!player_ || closing_) return;
+  const unsigned slot = stateSlot_;
+  // A disassembly replays the machine it was bound to from power-on, and a
+  // recorded run is pads and frames: a state put in would make either a run that
+  // was never played.
+  if (live_ || recorded()) {
+    player_->notice(live_ ? "Load State Is Off While Disassembling" : "Load State Is Off in a Recorded Run");
+    if (!std::exchange(loadRefusalSaid_, true)) {
+      std::cerr << (live_ ? "load state: a disassembly keeps the run as it was played; it is left alone\n"
+                          : "load state: a recorded run has no word for it; it is left alone\n");
+    }
+    return;
+  }
+  if (!filesRoot_) {
+    stateRefused("The State Can't Be Loaded", filesError_);
+    return;
+  }
+  std::optional<std::vector<std::uint8_t>> bytes;
+  try {
+    bytes = UserFiles(*filesRoot_).read(UserFiles::stateNameFor(options_.image, slot));
+  } catch (const std::exception& e) {
+    stateRefused("The State Can't Be Loaded", e.what());
+    return;
+  }
+  const std::string number = std::to_string(slot);
+  if (!bytes) {
+    player_->notice("Slot " + number + " Is Empty");
+    say("state: slot " + number + " is empty\n");
+    return;
+  }
+  auto state = std::make_shared<SnesState>();
+  StateRefusal why = StateRefusal::None;
+  if (!readStateFile(*bytes, identity_, *state, why)) {
+    stateRefused("The State Can't Be Loaded", refusalText(why, stateFileRegion(*bytes)));
+    return;
+  }
+  askState(StateRequest{.action = StateAction::Load, .slot = slot, .state = std::move(state)});
+}
+
+void GameSession::setStateSlot(unsigned slot, bool said) {
+  stateSlot_ = slot;
+  if (!said || !player_) return;
+  const std::string number = std::to_string(slot);
+  const bool kept = stateKept(slot);
+  player_->notice("Slot " + number + (kept ? " — Saved" : " — Empty"));
+  say("state: slot " + number + (kept ? ", saved\n" : ", empty\n"));
+}
+
+void GameSession::stepStateSlot(int by) {
+  const int slots = static_cast<int>(kStateSlots);
+  const int from = static_cast<int>(std::clamp(stateSlot_, 1u, kStateSlots)) - 1;
+  setStateSlot(static_cast<unsigned>(((from + by) % slots + slots) % slots + 1));
+}
+
+bool GameSession::stateKept(unsigned slot) const {
+  if (!filesRoot_) return false;
+  try {
+    return UserFiles(*filesRoot_).exists(UserFiles::stateNameFor(options_.image, slot));
+  } catch (const std::exception&) {
+    return false;
+  }
+}
+
+void GameSession::serviceStates() {
+  if (!player_) return;
+  while (const std::optional<Hotkey> hotkey = player_->takeHotkeyAsked()) {
+    if (const std::optional<unsigned> slot = slotOf(*hotkey)) {
+      setStateSlot(*slot);
+    } else if (*hotkey == Hotkey::SaveState) {
+      saveState();
+    } else if (*hotkey == Hotkey::LoadState) {
+      loadState();
+    } else if (*hotkey == Hotkey::NextSlot) {
+      stepStateSlot(1);
+    } else if (*hotkey == Hotkey::PreviousSlot) {
+      stepStateSlot(-1);
+    }
+  }
+  while (const std::optional<StateOutcome> outcome =
+             posted_ ? posted_->takeStateOutcome() : player_->takeStateOutcome()) {
+    finishState(*outcome);
+  }
+}
+
+void GameSession::finishState(const StateOutcome& outcome) {
+  const std::string number = std::to_string(outcome.slot);
+  if (outcome.action == StateAction::Load) {
+    if (!outcome.done) {
+      stateRefused("The State Can't Be Loaded", outcome.why);
+      return;
+    }
+    player_->notice("State Loaded from Slot " + number);
+    say("state: loaded from " + UserFiles::stateNameFor(options_.image, outcome.slot) + "\n");
+    return;
+  }
+  try {
+    const std::string name = UserFiles::stateNameFor(options_.image, outcome.slot);
+    UserFiles(*filesRoot_).write(name, writeStateFile(identity_, outcome.bytes));
+    player_->notice("State Saved in Slot " + number);
+    say("state: saved in " + name + "\n");
+  } catch (const std::exception& e) {
+    stateRefused("The State Can't Be Saved", e.what());
+  }
+}
+
 void GameSession::setSpeed(Speed speed) {
   if (speed == speed_) return;
   speed_ = speed;
@@ -2018,7 +2253,11 @@ std::optional<WindowFollow> GameSession::windowFollow() const {
 }
 
 SessionStatus GameSession::status() const {
-  SessionStatus status{.disassembling = live_.has_value(), .running = false, .resumable = false, .closing = closing_};
+  SessionStatus status{.disassembling = live_.has_value(),
+                       .running = false,
+                       .resumable = false,
+                       .closing = closing_,
+                       .loadsStates = !live_ && !recorded()};
   if (live_) {
     const LiveStatus look = live_->status();
     const bool stopped = look.stopped != Stopped::No;
@@ -2059,6 +2298,8 @@ int GameSession::close() {
     thread_.reset();
     static_cast<void>(showPosted());
     if (const std::optional<std::uint64_t> held = posted_->takeResumed()) player.resumed(*held);
+    // A save the game's side took before it ended is written.
+    while (const std::optional<StateOutcome> outcome = posted_->takeStateOutcome()) finishState(*outcome);
   }
   machine.setFrameObserver(nullptr);
   machine.setPpuTimelineObserver(nullptr);

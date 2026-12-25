@@ -1,5 +1,7 @@
 #include "player/pad_config.h"
 
+#include <algorithm>
+#include <array>
 #include <cstddef>
 
 namespace snaggletooth::player {
@@ -69,7 +71,70 @@ ChordName chordFromText(std::string_view text) {
 // Which section a header names. A header this does not know refuses the file.
 enum class SectionKind : std::uint8_t { None, Keyboard, Gamepad, Family, Hotkeys };
 
+// Each hotkey's word in the file and its label in a row, in `Hotkey`'s order.
+static_assert(static_cast<std::size_t>(Hotkey::Slot10) + 1u == kHotkeyCount, "a word for every hotkey");
+struct HotkeyWords {
+  std::string_view name;
+  std::string_view title;
+};
+constexpr std::array<HotkeyWords, kHotkeyCount> kHotkeyWords = {{
+    {"reset", "Reset:"},
+    {"pause", "Pause:"},
+    {"save state", "Save State:"},
+    {"load state", "Load State:"},
+    {"next slot", "Next Slot:"},
+    {"previous slot", "Previous Slot:"},
+    {"slot 1", "Slot 1:"},
+    {"slot 2", "Slot 2:"},
+    {"slot 3", "Slot 3:"},
+    {"slot 4", "Slot 4:"},
+    {"slot 5", "Slot 5:"},
+    {"slot 6", "Slot 6:"},
+    {"slot 7", "Slot 7:"},
+    {"slot 8", "Slot 8:"},
+    {"slot 9", "Slot 9:"},
+    {"slot 10", "Slot 10:"},
+}};
+
+// The sixteen words as a refusal lists them: `reset`, `pause`, … and `slot 10`.
+std::string hotkeyWordList() {
+  std::string out;
+  for (std::size_t at = 0; at < kHotkeyWords.size(); ++at) {
+    if (at != 0u) out += at + 1u == kHotkeyWords.size() ? " and " : ", ";
+    out += "`" + std::string(kHotkeyWords[at].name) + "`";
+  }
+  return out;
+}
+
 }  // namespace
+
+const std::vector<Hotkey>& allHotkeys() {
+  static const std::vector<Hotkey> all = [] {
+    std::vector<Hotkey> out;
+    for (std::size_t at = 0; at < kHotkeyCount; ++at) out.push_back(static_cast<Hotkey>(at));
+    return out;
+  }();
+  return all;
+}
+
+std::string_view hotkeyName(Hotkey hotkey) noexcept { return kHotkeyWords[static_cast<std::size_t>(hotkey)].name; }
+
+std::string_view hotkeyTitle(Hotkey hotkey) noexcept { return kHotkeyWords[static_cast<std::size_t>(hotkey)].title; }
+
+std::optional<Hotkey> hotkeyOfName(std::string_view word) {
+  const std::string low = lowered(trimmed(word));
+  for (std::size_t at = 0; at < kHotkeyWords.size(); ++at) {
+    if (kHotkeyWords[at].name == low) return static_cast<Hotkey>(at);
+  }
+  return std::nullopt;
+}
+
+std::optional<unsigned> slotOf(Hotkey hotkey) noexcept {
+  const unsigned at = static_cast<unsigned>(hotkey);
+  const unsigned first = static_cast<unsigned>(Hotkey::Slot1);
+  if (at < first || at > static_cast<unsigned>(Hotkey::Slot10)) return std::nullopt;
+  return at - first + 1u;
+}
 
 std::optional<PadConfig> parsePadConfig(std::string_view text, std::string& error) {
   PadConfig config;
@@ -137,18 +202,14 @@ std::optional<PadConfig> parsePadConfig(std::string_view text, std::string& erro
     if (value.empty()) return fail("`" + key + "` is given nothing to be held by");
 
     if (kind == SectionKind::Hotkeys) {
-      if (key != "reset" && key != "pause") {
-        return fail("`" + key + "` is not a hotkey; they are `reset` and `pause`");
-      }
-      const bool reset = key == "reset";
-      bool& given = reset ? config.hotkeys.resetGiven : config.hotkeys.pauseGiven;
-      std::vector<ChordName>& chords = reset ? config.hotkeys.reset : config.hotkeys.pause;
-      if (given) return fail("`" + key + "` is given twice");
-      given = true;
+      const std::optional<Hotkey> hotkey = hotkeyOfName(key);
+      if (!hotkey) return fail("`" + key + "` is not a hotkey; they are " + hotkeyWordList());
+      if (config.hotkeys.isGiven(*hotkey)) return fail("`" + key + "` is given twice");
+      config.hotkeys.setGiven(*hotkey, true);
       for (const std::string_view piece : pieces(value)) {
         const ChordName chord = chordFromText(piece);
         if (chord.key.empty()) return fail("`" + key + "` names an empty key");
-        chords.push_back(chord);
+        config.hotkeys.of(*hotkey).push_back(chord);
       }
       continue;
     }
@@ -289,10 +350,13 @@ std::string writePadConfig(const PadConfig& config) {
     out += "\n[gamepad " + std::string(padFamilyName(family)) + "]\n";
     writeSection(out, found->second.port, found->second.given, padSources(found->second));
   }
-  if (config.hotkeys.resetGiven || config.hotkeys.pauseGiven) {
+  const std::vector<Hotkey>& hotkeys = allHotkeys();
+  if (std::any_of(hotkeys.begin(), hotkeys.end(), [&](Hotkey hotkey) { return config.hotkeys.isGiven(hotkey); })) {
     out += "\n[hotkeys]\n";
-    if (config.hotkeys.resetGiven) out += "reset = " + joined(config.hotkeys.reset, chordText) + "\n";
-    if (config.hotkeys.pauseGiven) out += "pause = " + joined(config.hotkeys.pause, chordText) + "\n";
+    for (const Hotkey hotkey : hotkeys) {
+      if (!config.hotkeys.isGiven(hotkey)) continue;
+      out += std::string(hotkeyName(hotkey)) + " = " + joined(config.hotkeys.of(hotkey), chordText) + "\n";
+    }
   }
   return out;
 }
@@ -306,13 +370,10 @@ void fillFrom(PadConfig& config, const PadConfig& defaults) {
     config.gamepad = defaults.gamepad;
     config.hasGamepad = defaults.hasGamepad;
   }
-  if (!config.hotkeys.resetGiven) {
-    config.hotkeys.reset = defaults.hotkeys.reset;
-    config.hotkeys.resetGiven = defaults.hotkeys.resetGiven;
-  }
-  if (!config.hotkeys.pauseGiven) {
-    config.hotkeys.pause = defaults.hotkeys.pause;
-    config.hotkeys.pauseGiven = defaults.hotkeys.pauseGiven;
+  for (const Hotkey hotkey : allHotkeys()) {
+    if (config.hotkeys.isGiven(hotkey)) continue;
+    config.hotkeys.of(hotkey) = defaults.hotkeys.of(hotkey);
+    config.hotkeys.setGiven(hotkey, defaults.hotkeys.isGiven(hotkey));
   }
 }
 
@@ -382,7 +443,7 @@ std::string chordText(const ChordName& chord) {
 }
 
 // One hotkey's chords, as `resolveHotkeys` resolves them.
-bool resolveChords(const std::vector<ChordName>& names, const char* hotkey, const KeyboardMap& keyboard,
+bool resolveChords(const std::vector<ChordName>& names, const std::string& hotkey, const KeyboardMap& keyboard,
                    KeyboardKind kind, const std::function<std::optional<KeyId>(std::string_view)>& idFor,
                    std::vector<Chord>& out, std::string& error) {
   for (const ChordName& chord : names) {
@@ -417,14 +478,25 @@ std::optional<HotkeyMap> resolveHotkeys(
     const PadConfig& config, const KeyboardMap& keyboard, KeyboardKind kind,
     const std::function<std::optional<KeyId>(std::string_view)>& idFor, std::string& error) {
   HotkeyMap map;
-  if (!resolveChords(config.hotkeys.reset, "reset", keyboard, kind, idFor, map.reset, error)) return std::nullopt;
-  if (!resolveChords(config.hotkeys.pause, "pause", keyboard, kind, idFor, map.pause, error)) return std::nullopt;
-  // One press would both reset the console and stop the game.
-  for (std::size_t p = 0; p < map.pause.size(); ++p) {
-    for (const Chord& reset : map.reset) {
-      if (reset != map.pause[p]) continue;
-      error = "`" + chordText(config.hotkeys.pause[p]) + "` is both reset and pause";
+  const std::vector<Hotkey>& hotkeys = allHotkeys();
+  for (const Hotkey hotkey : hotkeys) {
+    if (!resolveChords(config.hotkeys.of(hotkey), std::string(hotkeyName(hotkey)), keyboard, kind, idFor,
+                       map.of(hotkey), error)) {
       return std::nullopt;
+    }
+  }
+  // One press would work two hotkeys. The refusal names the chord as the later
+  // hotkey's line writes it, and the two hotkeys in the file's order.
+  for (std::size_t later = 0; later < hotkeys.size(); ++later) {
+    const std::vector<Chord>& chords = map.of(hotkeys[later]);
+    for (std::size_t c = 0; c < chords.size(); ++c) {
+      for (std::size_t earlier = 0; earlier < later; ++earlier) {
+        const std::vector<Chord>& others = map.of(hotkeys[earlier]);
+        if (std::find(others.begin(), others.end(), chords[c]) == others.end()) continue;
+        error = "`" + chordText(config.hotkeys.of(hotkeys[later])[c]) + "` is both " +
+                std::string(hotkeyName(hotkeys[earlier])) + " and " + std::string(hotkeyName(hotkeys[later]));
+        return std::nullopt;
+      }
     }
   }
   return map;

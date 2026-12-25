@@ -9,7 +9,8 @@
 //   snaggles::MenuState state;
 //   state.hasGame = true;
 //   state.running = true;
-//   state.pauseChord = snaggles::MenuChord{.modifiers = player::kModifierCmd, .key = "P"};
+//   state.chords[static_cast<std::size_t>(player::Hotkey::Pause)] =
+//       snaggles::MenuChord{.modifiers = player::kModifierCmd, .key = "P"};
 //   const std::vector<snaggles::Menu> bar = snaggles::menuBar(state, snaggles::Platform::Mac);
 //
 // The Mac's bar is the application menu (About Snaggles, Settings…, Services, Hide
@@ -18,6 +19,14 @@
 // Settings… and Exit (Quit on Linux) at the end of File, and on Windows `&` marks
 // each item's mnemonic. Open Recent lists the recent games, then the recent disassemblies,
 // each newest first, a separator between the two, and Clear Menu last.
+//
+// Emulation holds Resume, Pause and Stop; Reset; Save State, Load State and Slot,
+// a submenu of the slots 1 to 10, each saying whether a state is kept in it —
+// `3 — Saved`, `4 — Empty` — and the one standing checked; Next Slot and Previous
+// Slot; then Speed. Each item a hotkey works carries that hotkey's first chord
+// (`MenuState::chords`). Save State, Load State and Slot are dimmed with no game,
+// Save State and Load State while the game closes too, and Load State in a run
+// that disassembles as it plays or reads or writes a script (`loadsStates`).
 //
 // View holds Window Size, 1× to 6×, the preset standing checked, none checked
 // while the window is at a size of the person's, and every one dimmed in full
@@ -46,7 +55,9 @@
 #include <array>
 
 #include "player/display.h"
+#include "player/pad_config.h"
 #include "player/pads.h"
+#include "player/user_files.h"
 #include "snaggles/settings.h"
 
 namespace snaggletooth::snaggles {
@@ -76,6 +87,11 @@ enum class Command : std::uint8_t {
   Pause,
   Stop,
   Reset,
+  SaveState,
+  LoadState,
+  StateSlot,   // `MenuItem::value` is the slot, 1 to 10
+  NextSlot,
+  PreviousSlot,
   Speed,       // `MenuItem::value` is the percent, or 0 for Unlimited
   WindowSize,  // `MenuItem::value` is the multiple, 1 to 6
   FullScreen,  // the game's window into or out of full screen
@@ -176,8 +192,14 @@ struct MenuState {
   // What each controller port holds, port 1 first, as the settings give it.
   std::array<player::PortSetting, 2> ports{player::PortSetting::Automatic, player::PortSetting::Automatic};
   std::vector<RecentEntry> recent;  // the recent list, newest first (`recentEntries`)
-  std::optional<MenuChord> pauseChord;  // the mapping's first pause chord, which Resume and Pause carry
-  std::optional<MenuChord> resetChord;  // and its first reset chord, which Reset carries
+  // The mapping's first chord of each hotkey, by `player::Hotkey`, which its item
+  // carries: Resume and Pause the pause chord, Reset the reset chord, and each
+  // state item its own.
+  std::array<std::optional<MenuChord>, player::kHotkeyCount> chords{};
+  unsigned stateSlot = 1;    // the slot standing, which the Slot submenu checks
+  // Whether a state is kept in each slot, slot 1 first (`player::GameSession::stateKept`).
+  std::array<bool, player::kStateSlots> slotsKept{};
+  bool loadsStates = false;  // Load State answers (`player::SessionStatus::loadsStates`)
   friend bool operator==(const MenuState&, const MenuState&) = default;
 };
 

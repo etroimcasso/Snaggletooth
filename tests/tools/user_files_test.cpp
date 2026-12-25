@@ -1,6 +1,6 @@
 // Where the player keeps a person's files: the store rooted at a directory handed
-// in, the layout under it, and a cartridge's save kept as the file other emulators
-// read. The store's cases hold it to naming files under the root and refusing
+// in, the layout under it, a saved state's name, and a cartridge's save kept as the
+// file other emulators read. The store's cases hold it to naming files under the root and refusing
 // anything that could leave it, and to writing whole or not at all; the save's
 // cases run a real machine and hold the file to what the machine reported — loaded
 // before the first instruction, written when the window changed, and not rewritten
@@ -12,6 +12,7 @@
 #include <fstream>
 #include <initializer_list>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -150,6 +151,26 @@ TEST_F(UserFilesTest, AnImagePathCannotReachOutOfTheSaveDirectory) {
   EXPECT_NO_THROW((void)files.pathFor(UserFiles::saveNameFor("../../../etc/game.sfc")));
   EXPECT_EQ(files.pathFor(UserFiles::saveNameFor("../../../etc/game.sfc")),
             dir_ / "sram" / "game.srm");
+}
+
+// A game's saved states: a directory named for the image with its extension
+// dropped, wherever it was opened from, and a file a slot, 1 to 10.
+TEST_F(UserFilesTest, AStateIsNamedForItsGameAndItsSlot) {
+  const UserFiles files = store();
+  EXPECT_EQ(UserFiles::stateNameFor("game.sfc", 3), "states/game/3.snagstate");
+  EXPECT_EQ(UserFiles::stateNameFor("/somewhere/else/game.smc", 1), "states/game/1.snagstate");
+  EXPECT_EQ(UserFiles::stateNameFor("../../../etc/a game. with dots.sfc", 10), "states/a game. with dots/10.snagstate");
+  EXPECT_EQ(files.pathFor(UserFiles::stateNameFor("../game.sfc", 10)), dir_ / "states" / "game" / "10.snagstate");
+  EXPECT_EQ(files.states(), dir_ / "states");
+  EXPECT_FALSE(std::filesystem::exists(files.states())) << "named without being made";
+  EXPECT_EQ(kStateSlots, 10u);
+}
+
+TEST_F(UserFilesTest, AStatesSlotIsOneToTenAndItsNameStaysInTheStore) {
+  EXPECT_THROW((void)UserFiles::stateNameFor("game.sfc", 0), std::invalid_argument);
+  EXPECT_THROW((void)UserFiles::stateNameFor("game.sfc", 11), std::invalid_argument);
+  EXPECT_THROW((void)UserFiles::stateNameFor("games/..", 3), std::invalid_argument)
+      << "an image path whose last part climbs out";
 }
 
 // ---- which mapping the tool runs with -------------------------------------------

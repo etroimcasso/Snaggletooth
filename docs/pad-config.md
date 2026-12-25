@@ -175,14 +175,34 @@ A port with no controller on it is **empty**, which a program can tell from a co
 [hotkeys]
 reset = cmdorctrl+r
 pause = cmdorctrl+p
+save state = cmdorctrl+s
+load state = cmdorctrl+l
+next slot = cmdorctrl+=, cmdorctrl+keypad +
+previous slot = cmdorctrl+-, cmdorctrl+keypad -
+slot 1 = cmdorctrl+1
+slot 2 = cmdorctrl+2
+slot 3 = cmdorctrl+3
+slot 4 = cmdorctrl+4
+slot 5 = cmdorctrl+5
+slot 6 = cmdorctrl+6
+slot 7 = cmdorctrl+7
+slot 8 = cmdorctrl+8
+slot 9 = cmdorctrl+9
+slot 10 = cmdorctrl+0
 ```
 
-The chords that work the console and the run, where the other sections work a pad in one of its ports.
+The chords that work the console and the run, where the other sections work a pad in one of its ports. There are sixteen, and a file writes them in this order.
 
 | Key | What it is |
 |---|---|
 | `reset` | the reset button on the console's front: `Snes::reset()` ([snes-machine.md §The reset line](snes-machine.md#the-reset-line)) |
 | `pause` | stops the game and resumes it, in a run that disassembles as it plays; the player's page says what a stop is ([When the buffer reaches its ceilings](../tools/player/README.md#when-the-buffer-reaches-its-ceilings)) |
+| `save state` | keeps the whole machine in the slot standing ([user-files.md §A saved state](user-files.md#a-saved-state)) |
+| `load state` | puts the machine back in the state kept in the slot standing |
+| `next slot`, `previous slot` | the slot after the one standing, or the one before it, from 10 to 1 and from 1 to 10 |
+| `slot 1` to `slot 10` | that slot, standing from then on |
+
+The `+` key beside Backspace is the key `[keyboard]` names `=`, so the next slot's chord is written `cmdorctrl+=`; the keypad's is `keypad +`, and its `-` is `keypad -`.
 
 A hotkey takes chords, as many as the line lists. A chord is a key, named as `[keyboard]` names it, with any of four modifiers joined to its front by `+`:
 
@@ -194,13 +214,13 @@ A hotkey takes chords, as many as the line lists. A chord is a key, named as `[k
 | `alt` | Alt; Option on a Mac |
 | `shift` | Shift |
 
-Left and right of a modifier are one key. A chord is pressed by exactly its modifiers: `cmd+r` is not pressed by `r` alone, nor by `cmd+shift+r`. A press is one reset; holding the chord down does not repeat it. A key may stand with no modifier, unless `[keyboard]` gives it to a button.
+Left and right of a modifier are one key. A chord is pressed by exactly its modifiers: `cmd+r` is not pressed by `r` alone, nor by `cmd+shift+r`. A press is one reset, one save or one step of the slot; holding the chord down does not repeat it. A key may stand with no modifier, unless `[keyboard]` gives it to a button. A key whose own name carries a `+` reads as that key: every word before a `+` that is not one of the modifiers begins the key's name, so `cmdorctrl+keypad +` is the modifier and the key `keypad +`.
 
-The shipped file says `cmdorctrl+r`, so the reset button is Command and R on a Mac, where Control and R does nothing, and Control and R everywhere else; and `cmdorctrl+p`, so the pause chord is Command and P on a Mac and Control and P everywhere else.
+Every shipped chord is `cmdorctrl` and a key: on a Mac Command and the key, where Control and the key does nothing, and everywhere else Control and the key. So the reset button is Command and R on a Mac, the pause chord Command and P, Save State Command and S, Load State Command and L, the next and the previous slot Command and `=` or `-` on the main row or `+` or `-` on the keypad, and slots 1 to 9 Command and the digit, with Command and 0 the tenth.
 
-A hotkey the file does not name comes from the shipped default, so a file with an empty `[hotkeys]` section, or with none, still has both hotkeys, and one that names only `reset` still has the shipped pause chord.
+A hotkey the file does not name comes from the shipped default, so a file with an empty `[hotkeys]` section, or with none, still has all sixteen, and one that names only `reset` still has the shipped chord of every other.
 
-A run that is read from an input script, or written to one, leaves the button alone and says so the first time it is pressed: a script is pads and frames and has no word for the reset line, so a run reset part-way through could not be played back.
+A run that is read from an input script, or written to one, leaves the button alone and says so the first time it is pressed: a script is pads and frames and has no word for the reset line, so a run reset part-way through could not be played back. Load State is left alone in such a run, and in one that disassembles as it plays, for the same reason; the others work in every run.
 
 ## 7. Refusals
 
@@ -212,7 +232,8 @@ A configuration is read whole before the window opens, and a line that cannot be
 - a phrase that names no place on a pad;
 - a `port` that is not one of the eleven words — `auto`, `1`, `2`, `1a` to `1d` and `2a` to `2d` — or `auto` under `[keyboard]`;
 - two sections pinned to the same port or socket;
-- a key under `[hotkeys]` that is neither `reset` nor `pause`, either one given twice, or one chord given to both;
+- a key under `[hotkeys]` that is not one of the sixteen, which the refusal lists, or one given twice;
+- one chord given to two hotkeys, naming both: `` `cmdorctrl+p` is both pause and save state ``;
 - a key name the keyboard does not have;
 - a key with no modifier that a hotkey and one of the twelve buttons both name — one press would do both.
 
@@ -266,11 +287,22 @@ edited.keyboard.keys[static_cast<std::size_t>(snaggletooth::Button::B)] = {"z", 
 const std::string text = snaggletooth::player::writePadConfig(edited);  // `b = z, space` under [keyboard]
 ```
 
+The hotkeys are the enumeration `Hotkey` — `Reset`, `Pause`, `SaveState`, `LoadState`, `NextSlot`, `PreviousSlot` and `Slot1` to `Slot10` — and `allHotkeys()` lists them in the file's order. `hotkeyName` answers a hotkey's word in the file (`save state`), `hotkeyTitle` its label in a row (`Save State:`), `hotkeyOfName` the hotkey a word names, in any case, and `slotOf` the slot `Slot1` to `Slot10` choose. `PadConfig::hotkeys.of(hotkey)` is a hotkey's chords as the file named them and `isGiven(hotkey)` whether the file gave its line. `resolveHotkeys` turns every chord into the application's own key ids for one keyboard, `cmdorctrl` becoming Command on a Mac and Control elsewhere, and refuses as [Refusals](#7-refusals) lists; `pressed` says whether a key with exactly the modifiers held is one of a hotkey's chords.
+
+```cpp
+std::string error;
+const std::optional<snaggletooth::player::KeyboardMap> keys =
+    snaggletooth::player::resolveKeyboard(*config, idFor, error);
+const std::optional<snaggletooth::player::HotkeyMap> hotkeys = snaggletooth::player::resolveHotkeys(
+    *config, *keys, snaggletooth::player::thisKeyboard(), idFor, error);
+if (snaggletooth::player::pressed(hotkeys->of(snaggletooth::player::Hotkey::SaveState), key, modifiers)) save();
+```
+
 The library target is `snaggletooth_player_pads`.
 
 ## 9. Stability
 
-This document defines a published surface, held to the same rule as the [input script](input-script.md#7-stability): once a release reads a configuration, a later release reads it to the same effect. New sections, new keys and new phrases may be added — the socket words `1a` to `2d` under `port` are such additions, and every file written before them reads to the same effect — and the meaning of a line this page describes does not change, and nothing described here is removed.
+This document defines a published surface, held to the same rule as the [input script](input-script.md#7-stability): once a release reads a configuration, a later release reads it to the same effect. New sections, new keys and new phrases may be added — the socket words `1a` to `2d` under `port` and the fourteen hotkeys after `reset` and `pause` are such additions, and every file written before them reads to the same effect — and the meaning of a line this page describes does not change, and nothing described here is removed.
 
 ## See also
 

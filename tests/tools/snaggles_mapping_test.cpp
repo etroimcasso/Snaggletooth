@@ -37,6 +37,9 @@ const std::map<std::string, player::KeyId>& keys() {
       {"Z", 1},     {"X", 2},     {"A", 3},          {"S", 4},     {"Q", 5},         {"W", 6},
       {"Return", 7}, {"Backspace", 8}, {"Up", 9},     {"Down", 10}, {"Left", 11},     {"Right", 12},
       {"R", 13},    {"P", 14},    {"Space", 15},     {"Escape", 16}, {"Left Shift", 17}, {"Left GUI", 18},
+      {"L", 19},    {"=", 20},    {"-", 21},         {"Keypad +", 22}, {"Keypad -", 23},
+      {"0", 30},    {"1", 31},    {"2", 32},         {"3", 33},    {"4", 34},        {"5", 35},
+      {"6", 36},    {"7", 37},    {"8", 38},         {"9", 39},
   };
   return kKeys;
 }
@@ -232,6 +235,25 @@ TEST(SnagglesMappingView, TheScreenDrawsEveryRowOfTheDeviceShown) {
   EXPECT_TRUE(screen.drawn("Port: Reset"));
   EXPECT_TRUE(screen.drawn("Reset: Reset"));
   EXPECT_TRUE(screen.drawn("Pause: Reset"));
+  // The sixteen hotkeys' rows, in the mapping's order, with the shipped chords.
+  const std::vector<std::pair<std::string, std::string>> hotkeys{
+      {"Reset:", "Cmd or Ctrl+R"},     {"Pause:", "Cmd or Ctrl+P"},
+      {"Save State:", "Cmd or Ctrl+S"}, {"Load State:", "Cmd or Ctrl+L"},
+      {"Next Slot:", "Cmd or Ctrl+=, Cmd or Ctrl+Keypad +"},
+      {"Previous Slot:", "Cmd or Ctrl+-, Cmd or Ctrl+Keypad -"},
+      {"Slot 1:", "Cmd or Ctrl+1"},    {"Slot 2:", "Cmd or Ctrl+2"},
+      {"Slot 3:", "Cmd or Ctrl+3"},    {"Slot 4:", "Cmd or Ctrl+4"},
+      {"Slot 5:", "Cmd or Ctrl+5"},    {"Slot 6:", "Cmd or Ctrl+6"},
+      {"Slot 7:", "Cmd or Ctrl+7"},    {"Slot 8:", "Cmd or Ctrl+8"},
+      {"Slot 9:", "Cmd or Ctrl+9"},    {"Slot 10:", "Cmd or Ctrl+0"}};
+  for (std::size_t h = 0; h < hotkeys.size(); ++h) {
+    EXPECT_EQ(screen.field(hotkeys[h].first), hotkeys[h].second) << hotkeys[h].first;
+    EXPECT_TRUE(screen.drawn(hotkeys[h].first + " Reset")) << hotkeys[h].first;
+    EXPECT_TRUE(screen.drawn(hotkeys[h].first + " Add")) << hotkeys[h].first;
+    if (h != 0u) {
+      EXPECT_LT(screen.rowAt(hotkeys[h - 1].first), screen.rowAt(hotkeys[h].first)) << hotkeys[h].first;
+    }
+  }
 
   screen.pick("Device:", "Controller");
   screen.settle();
@@ -373,6 +395,41 @@ TEST(SnagglesMappingView, EscapeStopsACapture) {
   EXPECT_EQ(screen.field("B"), "South") << "Escape stops a controller's capture too";
 }
 
+// A slot's row captures as Reset's does: the key with its modifiers replaces the
+// row's chord, the other fifteen stand, and the row's Reset puts the shipped one back.
+TEST(SnagglesMappingView, ASlotsRowTakesItsChordAndResetsToTheShippedOne) {
+  const std::uint8_t commandShift = static_cast<std::uint8_t>(player::kModifierCmd | player::kModifierShift);
+  Screen screen;
+  screen.click("Slot 10: Field");
+  EXPECT_EQ(screen.field("Slot 10:"), kWaiting);
+  screen.press(CaptureInput{.keysDown = {key("Left GUI"), key("Left Shift"), key("9")},
+                            .modifiers = commandShift,
+                            .pads = {}});
+  MappingActions did = screen.take();
+  ASSERT_TRUE(did.changed.has_value());
+  EXPECT_EQ(did.changed->hotkeys.of(player::Hotkey::Slot10),
+            (std::vector<player::ChordName>{{.modifiers = commandShift, .key = "9"}}));
+  EXPECT_TRUE(did.changed->hotkeys.isGiven(player::Hotkey::Slot10));
+  for (const player::Hotkey hotkey : player::allHotkeys()) {
+    if (hotkey == player::Hotkey::Slot10) continue;
+    EXPECT_EQ(did.changed->hotkeys.of(hotkey), builtIn().hotkeys.of(hotkey)) << player::hotkeyName(hotkey);
+  }
+  screen.mapping.config = *did.changed;
+
+  screen.click("Slot 10: Reset");
+  did = screen.take();
+  ASSERT_TRUE(did.changed.has_value());
+  EXPECT_EQ(did.changed->hotkeys.of(player::Hotkey::Slot10), builtIn().hotkeys.of(player::Hotkey::Slot10));
+  screen.mapping.config = *did.changed;
+
+  // `Cmd+9` on a Mac is slot 9's own chord: the change is refused under the row and
+  // nothing is answered.
+  screen.click("Slot 10: Field");
+  screen.press(CaptureInput{.keysDown = {key("Left GUI"), key("9")}, .modifiers = player::kModifierCmd, .pads = {}});
+  EXPECT_FALSE(screen.take().changed.has_value());
+  EXPECT_TRUE(screen.says("`cmd+9` is both slot 9 and slot 10")) << "the reason, under the row";
+}
+
 TEST(SnagglesMappingView, AHotkeyTakesItsModifiers) {
   Screen screen;
   screen.click("Reset: Field");
@@ -388,17 +445,17 @@ TEST(SnagglesMappingView, AHotkeyTakesItsModifiers) {
                             .pads = {}});
   MappingActions did = screen.take();
   ASSERT_TRUE(did.changed.has_value());
-  EXPECT_EQ(did.changed->hotkeys.reset,
+  EXPECT_EQ(did.changed->hotkeys.of(player::Hotkey::Reset),
             (std::vector<player::ChordName>{{.modifiers = static_cast<std::uint8_t>(player::kModifierCmd |
                                                                                     player::kModifierShift),
                                              .key = "R"}}));
-  EXPECT_EQ(did.changed->hotkeys.pause, screen.mapping.config.hotkeys.pause) << "the other hotkey stands";
+  EXPECT_EQ(did.changed->hotkeys.of(player::Hotkey::Pause), screen.mapping.config.hotkeys.of(player::Hotkey::Pause)) << "the other hotkey stands";
 
   screen.click("Pause: Add");
   screen.press(CaptureInput{.keysDown = {key("P")}, .modifiers = player::kModifierAlt, .pads = {}});
   did = screen.take();
   ASSERT_TRUE(did.changed.has_value());
-  EXPECT_EQ(did.changed->hotkeys.pause,
+  EXPECT_EQ(did.changed->hotkeys.of(player::Hotkey::Pause),
             (std::vector<player::ChordName>{{.modifiers = player::kModifierCmdOrCtrl, .key = "p"},
                                             {.modifiers = player::kModifierAlt, .key = "P"}}))
       << "Add keeps `cmdorctrl+p` as the file wrote it";
@@ -479,18 +536,18 @@ TEST(SnagglesMappingView, EachRowsResetPutsTheShippedRowBack) {
   // The controller's port and a hotkey.
   screen.mapping.config = builtIn();
   screen.mapping.config.gamepad.port = player::PortChoice::TwoB;
-  screen.mapping.config.hotkeys.pause = {player::ChordName{.modifiers = player::kModifierAlt, .key = "p"}};
+  screen.mapping.config.hotkeys.of(player::Hotkey::Pause) = {player::ChordName{.modifiers = player::kModifierAlt, .key = "p"}};
   screen.edits.device = MappingDevice::Controller;
   screen.settle();
   screen.click("Port: Reset");
   did = screen.take();
   ASSERT_TRUE(did.changed.has_value());
   EXPECT_EQ(did.changed->gamepad.port, player::PortChoice::Auto);
-  EXPECT_EQ(did.changed->hotkeys.pause, screen.mapping.config.hotkeys.pause) << "only the port";
+  EXPECT_EQ(did.changed->hotkeys.of(player::Hotkey::Pause), screen.mapping.config.hotkeys.of(player::Hotkey::Pause)) << "only the port";
   screen.click("Pause: Reset");
   did = screen.take();
   ASSERT_TRUE(did.changed.has_value());
-  EXPECT_EQ(did.changed->hotkeys.pause, builtIn().hotkeys.pause);
+  EXPECT_EQ(did.changed->hotkeys.of(player::Hotkey::Pause), builtIn().hotkeys.of(player::Hotkey::Pause));
   EXPECT_EQ(did.changed->gamepad.port, player::PortChoice::TwoB) << "only the hotkey";
 }
 

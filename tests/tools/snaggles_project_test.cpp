@@ -15,7 +15,7 @@
 #include "gtest/gtest.h"
 #include "rom/rom_disasm.h"
 #include "snaggles/project.h"
-#include "snaggles/sha1.h"
+#include "player/sha1.h"
 
 namespace snaggletooth::snaggles {
 namespace {
@@ -54,7 +54,7 @@ class SnagglesProject : public ::testing::Test {
   std::filesystem::path root_;
 };
 
-const Sha1 kAbc = *sha1FromHex("a9993e364706816aba3e25717850c26c9cd0d89d");
+const player::Sha1 kAbc = *player::sha1FromHex("a9993e364706816aba3e25717850c26c9cd0d89d");
 
 TEST_F(SnagglesProject, AProjectIsWrittenInItsFormAndReadsBack) {
   const Project project{.folder = {}, .game = "Some Game (USA).sfc", .sha1 = kAbc};
@@ -118,7 +118,7 @@ TEST_F(SnagglesProject, AnOpenFindsTheOneFileAndChecksTheGame) {
   EXPECT_FALSE(openProject(folder, refusal, game).has_value());
   EXPECT_EQ(refusal, ProjectRefusal::NotADisassembly) << "a file that does not read";
 
-  write(folder / "Renamed.snagdism", writeProject(Project{.folder = {}, .game = "moving.sfc", .sha1 = gameHash(rom)}));
+  write(folder / "Renamed.snagdism", writeProject(Project{.folder = {}, .game = "moving.sfc", .sha1 = player::gameHash(rom)}));
   EXPECT_FALSE(openProject(folder, refusal, game).has_value());
   EXPECT_EQ(refusal, ProjectRefusal::GameMissing);
   EXPECT_EQ(game, "moving.sfc");
@@ -145,7 +145,7 @@ TEST_F(SnagglesProject, AnOpenFindsTheOneFileAndChecksTheGame) {
             "disassembly again.");
 
   write(folder / "moving.sfc", rom);
-  write(folder / "Second.snagdism", writeProject(Project{.folder = {}, .game = "moving.sfc", .sha1 = gameHash(rom)}));
+  write(folder / "Second.snagdism", writeProject(Project{.folder = {}, .game = "moving.sfc", .sha1 = player::gameHash(rom)}));
   EXPECT_FALSE(openProject(folder, refusal, game).has_value());
   EXPECT_EQ(refusal, ProjectRefusal::MoreThanOne);
   const Alert two = alertFor(refusal, folder, game);
@@ -175,7 +175,7 @@ TEST_F(SnagglesProject, NewDisassemblyTakesAnEmptyFolderOrThisGamesAndRefusesThe
   EXPECT_EQ(notEmpty.text, "Choose an empty folder, or one holding this game's disassembly.");
 
   const std::filesystem::path project = root_ / "project";
-  write(project / "project.snagdism", writeProject(Project{.folder = {}, .game = "moving.sfc", .sha1 = gameHash(rom)}));
+  write(project / "project.snagdism", writeProject(Project{.folder = {}, .game = "moving.sfc", .sha1 = player::gameHash(rom)}));
   EXPECT_EQ(checkFolder(project, rom, "moving.sfc"), FolderCheck::ThisGame);
   EXPECT_EQ(checkFolder(project, other, "other.sfc"), FolderCheck::AnotherGame);
   const Alert another = alertFor(FolderCheck::AnotherGame, project);

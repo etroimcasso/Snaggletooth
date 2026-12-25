@@ -5,6 +5,7 @@
 #include <utility>
 
 #include "player/pad_config.h"
+#include "player/user_files.h"
 
 namespace snaggletooth::snaggles {
 namespace {
@@ -161,11 +162,36 @@ std::vector<Menu> menuBar(const MenuState& state, Platform platform) {
 
   // Emulation.
   Menu emulation{.title = titled("&Emulation", platform), .items = {}};
-  emulation.items.push_back(made("&Resume", Command::Resume, state.hasGame && state.resumable, state.pauseChord));
-  emulation.items.push_back(made("&Pause", Command::Pause, state.hasGame && state.running, state.pauseChord));
+  const auto chordOf = [&state](player::Hotkey hotkey) { return state.chords[static_cast<std::size_t>(hotkey)]; };
+  emulation.items.push_back(
+      made("&Resume", Command::Resume, state.hasGame && state.resumable, chordOf(player::Hotkey::Pause)));
+  emulation.items.push_back(
+      made("&Pause", Command::Pause, state.hasGame && state.running, chordOf(player::Hotkey::Pause)));
   emulation.items.push_back(made("&Stop", Command::Stop, state.hasGame && !state.closing));
   emulation.items.push_back(separator());
-  emulation.items.push_back(made("R&eset", Command::Reset, state.hasGame && !state.closing, state.resetChord));
+  emulation.items.push_back(
+      made("R&eset", Command::Reset, state.hasGame && !state.closing, chordOf(player::Hotkey::Reset)));
+  emulation.items.push_back(separator());
+  emulation.items.push_back(
+      made("Sa&ve State", Command::SaveState, state.hasGame && !state.closing, chordOf(player::Hotkey::SaveState)));
+  emulation.items.push_back(made("&Load State", Command::LoadState,
+                                 state.hasGame && !state.closing && state.loadsStates,
+                                 chordOf(player::Hotkey::LoadState)));
+  MenuItem slots = made("Sl&ot", Command::None, state.hasGame);
+  for (unsigned slot = 1; slot <= player::kStateSlots; ++slot) {
+    const std::string number = slot < 10u ? "&" + std::to_string(slot) : "1&0";
+    const std::string title = number + (state.slotsKept[slot - 1u] ? " — Saved" : " — Empty");
+    MenuItem choice = made(title, Command::StateSlot, state.hasGame,
+                           chordOf(static_cast<player::Hotkey>(static_cast<unsigned>(player::Hotkey::Slot1) + slot - 1u)));
+    choice.value = static_cast<int>(slot);
+    choice.checked = state.stateSlot == slot;
+    slots.submenu.push_back(std::move(choice));
+  }
+  emulation.items.push_back(std::move(slots));
+  emulation.items.push_back(separator());
+  emulation.items.push_back(made("&Next Slot", Command::NextSlot, state.hasGame, chordOf(player::Hotkey::NextSlot)));
+  emulation.items.push_back(
+      made("Previo&us Slot", Command::PreviousSlot, state.hasGame, chordOf(player::Hotkey::PreviousSlot)));
   emulation.items.push_back(separator());
   MenuItem speed = made("Spee&d", Command::None, state.hasGame);
   for (const unsigned percent : kSpeedPercents) {

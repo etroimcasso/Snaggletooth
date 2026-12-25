@@ -3,7 +3,8 @@
 // on the calling thread records; the newest picture is the one the window
 // takes; a show waits for its present and stops waiting once none comes; the
 // pads are read at each sample point on the game's thread, and nothing is
-// waited for; the window's requests reach the run in the order made; a stop is
+// waited for; the window's requests reach the run in the order made, saves and
+// loads among them, and what became of each crosses back; a stop is
 // published and the panel's actions reach it; stopping ends the thread from a
 // run, a stop and a wait; many posts wake the window once; and the bound ends
 // the thread.
@@ -12,6 +13,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -169,6 +171,14 @@ struct Still final : FramePort {
   [[nodiscard]] bool takeReset() override { return false; }
   [[nodiscard]] std::optional<Speed> takeSpeedAsked() override { return std::nullopt; }
   [[nodiscard]] std::optional<PanelActions> takePanel() override { return std::nullopt; }
+  // The saves and loads a case asks before a step, taken one a step.
+  [[nodiscard]] std::optional<StateRequest> takeStateRequest() override {
+    if (stateAsked.empty()) return std::nullopt;
+    StateRequest request = stateAsked.front();
+    stateAsked.pop_front();
+    return request;
+  }
+  void stateDone(StateOutcome outcome) override { stateOutcomes.push_back(std::move(outcome)); }
   void idle() override {}
   void attention() override {}
   void stopped(const std::string&) override {}
@@ -178,6 +188,8 @@ struct Still final : FramePort {
   unsigned width = 0;
   unsigned height = 0;
   std::vector<std::uint8_t> last;
+  std::deque<StateRequest> stateAsked;
+  std::vector<StateOutcome> stateOutcomes;
 };
 
 // A thread a case starts, joined when the case leaves, whichever way it leaves:
@@ -893,6 +905,97 @@ TEST_F(PlayerEmulationThread, RequestsAreTakenBetweenTwoRunsInTheOrderMade) {
     thread.stop();
     thread.join();
     bench.machine.setFrameObserver(nullptr);
+  }
+}
+
+// The saves and loads cross the threads one a step, in the order asked, and what
+// became of each crosses back the same way, waking the window; a run on the
+// thread ends where the same run stepped on the calling thread ends.
+TEST_F(PlayerEmulationThread, SavesAndLoadsCrossTheThreadsInTheOrderAsked) {
+  {
+    unsigned wakes = 0;
+    PostedSetup setup = quiet(notHeld());
+    setup.wake = [&wakes] { ++wakes; };
+    PostedPort port(setup);
+    EXPECT_FALSE(port.takeStateRequest().has_value());
+    EXPECT_FALSE(port.takeStateOutcome().has_value());
+    port.askState(StateRequest{.action = StateAction::Save, .slot = 1, .state = nullptr});
+    port.askState(StateRequest{.action = StateAction::Load, .slot = 2, .state = std::make_shared<const SnesState>()});
+    port.askState(StateRequest{.action = StateAction::Save, .slot = 3, .state = nullptr});
+    for (const unsigned slot : {1u, 2u, 3u}) {
+      const std::optional<StateRequest> request = port.takeStateRequest();
+      ASSERT_TRUE(request.has_value());
+      EXPECT_EQ(request->slot, slot);
+      EXPECT_EQ(request->action, slot == 2u ? StateAction::Load : StateAction::Save);
+      EXPECT_EQ(request->state != nullptr, slot == 2u);
+    }
+    EXPECT_FALSE(port.takeStateRequest().has_value());
+    port.stateDone(StateOutcome{
+        .action = StateAction::Save, .slot = 1, .done = true, .bytes = std::vector<std::uint8_t>(2u, 1u), .why = {}});
+    EXPECT_EQ(wakes, 1u);
+    port.stateDone(StateOutcome{.action = StateAction::Load, .slot = 2, .done = false, .bytes = {}, .why = "no"});
+    EXPECT_EQ(wakes, 1u) << "one wake until the window begins a pass";
+    port.beginPass();
+    port.stateDone(StateOutcome{
+        .action = StateAction::Save, .slot = 3, .done = true, .bytes = std::vector<std::uint8_t>(1u, 3u), .why = {}});
+    EXPECT_EQ(wakes, 2u);
+    for (const unsigned slot : {1u, 2u, 3u}) {
+      const std::optional<StateOutcome> outcome = port.takeStateOutcome();
+      ASSERT_TRUE(outcome.has_value());
+      EXPECT_EQ(outcome->slot, slot);
+    }
+    EXPECT_FALSE(port.takeStateOutcome().has_value());
+  }
+  {
+    // A save, a load of another machine's state and a save again, asked before
+    // the thread starts: the same outcomes and the same machine as the run on the
+    // calling thread.
+    const disasm::InputScript script = disasm::exampleScript();
+    Bench elsewhere(examples::movingImage());
+    static_cast<void>(elsewhere.machine.run(consoleClock(Region::Ntsc).masterCyclesPerFrame * 30u));
+    const auto loaded = std::make_shared<const SnesState>(elsewhere.machine.state());
+    const std::vector<StateRequest> asked = {
+        StateRequest{.action = StateAction::Save, .slot = 1, .state = nullptr},
+        StateRequest{.action = StateAction::Load, .slot = 2, .state = loaded},
+        StateRequest{.action = StateAction::Save, .slot = 3, .state = nullptr}};
+    GameSetup setup = unthrottled();
+    setup.script = &script;
+    setup.seconds = 1u;
+
+    Bench inline_(examples::movingImage());
+    Still still;
+    still.stateAsked.assign(asked.begin(), asked.end());
+    GameLoop plain(inline_.machine, still, inline_.clock(), setup);
+    inline_.machine.setFrameObserver(&plain);
+    plain.beginRun();
+    while (plain.step()) {
+    }
+    inline_.machine.setFrameObserver(nullptr);
+
+    Bench threaded(examples::movingImage());
+    PostedPort port(quiet(notHeld()));
+    for (const StateRequest& request : asked) port.askState(request);
+    GameLoop game(threaded.machine, port, threaded.clock(), setup);
+    threaded.machine.setFrameObserver(&game);
+    game.beginRun();
+    EmulationThread thread(game, port);
+    thread.start();
+    thread.join();
+    threaded.machine.setFrameObserver(nullptr);
+
+    ASSERT_EQ(still.stateOutcomes.size(), 3u);
+    for (const StateOutcome& expected : still.stateOutcomes) {
+      const std::optional<StateOutcome> outcome = port.takeStateOutcome();
+      ASSERT_TRUE(outcome.has_value());
+      EXPECT_EQ(outcome->action, expected.action);
+      EXPECT_EQ(outcome->slot, expected.slot);
+      EXPECT_EQ(outcome->done, expected.done);
+      EXPECT_EQ(outcome->bytes, expected.bytes);
+    }
+    EXPECT_FALSE(port.takeStateOutcome().has_value());
+    EXPECT_TRUE(still.stateOutcomes[1].done);
+    EXPECT_FALSE(still.stateOutcomes[2].bytes.empty());
+    EXPECT_TRUE(threaded.machine.state() == inline_.machine.state());
   }
 }
 

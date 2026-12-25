@@ -1,10 +1,10 @@
-#include "snaggles/sha1.h"
+#include "player/sha1.h"
 
 #include <bit>
 
 #include "snaggletooth/snes/cartridge.h"
 
-namespace snaggletooth::snaggles {
+namespace snaggletooth::player {
 namespace {
 
 // FIPS 180-4 §5.3.1: the initial hash value.
@@ -114,4 +114,4 @@ std::optional<Sha1> sha1FromHex(std::string_view text) {
   return digest;
 }
 
-}  // namespace snaggletooth::snaggles
+}  // namespace snaggletooth::player

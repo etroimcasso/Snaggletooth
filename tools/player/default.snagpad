@@ -55,6 +55,25 @@ r = right trigger
 # console's front; `pause` stops the game and resumes it, for a run that
 # disassembles as it plays. `cmdorctrl` is Command on a Mac and Control
 # everywhere else, never both.
+#
+# `save state` keeps the whole machine in the slot standing, and `load state` puts
+# it back; a game has ten slots. `slot 1` to `slot 10` choose one, and `next slot`
+# and `previous slot` step through them, from 10 to 1 and from 1 to 10. The `+` key
+# beside Backspace is the key named `=`, and the keypad's is `keypad +`.
 [hotkeys]
 reset = cmdorctrl+r
 pause = cmdorctrl+p
+save state = cmdorctrl+s
+load state = cmdorctrl+l
+next slot = cmdorctrl+=, cmdorctrl+keypad +
+previous slot = cmdorctrl+-, cmdorctrl+keypad -
+slot 1 = cmdorctrl+1
+slot 2 = cmdorctrl+2
+slot 3 = cmdorctrl+3
+slot 4 = cmdorctrl+4
+slot 5 = cmdorctrl+5
+slot 6 = cmdorctrl+6
+slot 7 = cmdorctrl+7
+slot 8 = cmdorctrl+8
+slot 9 = cmdorctrl+9
+slot 10 = cmdorctrl+0

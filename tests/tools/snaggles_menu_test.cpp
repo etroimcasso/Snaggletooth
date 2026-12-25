@@ -64,11 +64,23 @@ const MenuItem& submenuOf(const std::vector<Menu>& bar, std::string_view title) 
   return none;
 }
 
+// The shipped mapping's first chord of each hotkey, as the menus carry them.
 MenuState withChords(Platform platform) {
   const std::uint8_t command = platform == Platform::Mac ? kModifierCmd : kModifierCtrl;
   MenuState state;
-  state.pauseChord = MenuChord{.modifiers = command, .key = "P"};
-  state.resetChord = MenuChord{.modifiers = command, .key = "R"};
+  const auto give = [&](player::Hotkey hotkey, const std::string& key) {
+    state.chords[static_cast<std::size_t>(hotkey)] = MenuChord{.modifiers = command, .key = key};
+  };
+  give(player::Hotkey::Reset, "R");
+  give(player::Hotkey::Pause, "P");
+  give(player::Hotkey::SaveState, "S");
+  give(player::Hotkey::LoadState, "L");
+  give(player::Hotkey::NextSlot, "=");
+  give(player::Hotkey::PreviousSlot, "-");
+  for (unsigned slot = 1; slot <= 10u; ++slot) {
+    give(static_cast<player::Hotkey>(static_cast<unsigned>(player::Hotkey::Slot1) + slot - 1u),
+         slot == 10u ? std::string("0") : std::to_string(slot));
+  }
   return state;
 }
 
@@ -89,6 +101,9 @@ TEST(SnagglesMenu, TheMacsMenusItemForItem) {
                                       "Close Window\t⌘W"}));
   EXPECT_EQ(bar[2].title, "Emulation");
   EXPECT_EQ(lines(bar[2]), (std::vector<std::string>{"Resume\t⌘P", "Pause\t⌘P", "Stop", "─", "Reset\t⌘R", "─",
+                                                      "Save State\t⌘S", "Load State\t⌘L",
+                                                      "Slot ▸ 1 — Empty 2 — Empty 3 — Empty 4 — Empty 5 — Empty 6 — Empty 7 — Empty 8 — Empty 9 — Empty 10 — Empty", "─", "Next Slot\t⌘=",
+                                                      "Previous Slot\t⌘-", "─",
                                                       "Speed ▸ 50% 75% 100% 150% 200% 300% ─ Unlimited"}));
   EXPECT_EQ(bar[3].title, "Input");
   EXPECT_EQ(lines(bar[3]), (std::vector<std::string>{"Port 1 ▸ Automatic Controller Multitap None",
@@ -112,6 +127,9 @@ TEST(SnagglesMenu, WindowsAndLinuxMenusItemForItem) {
   EXPECT_EQ(windows[1].title, "&Emulation");
   EXPECT_EQ(lines(windows[1]),
             (std::vector<std::string>{"&Resume\tCtrl+P", "&Pause\tCtrl+P", "&Stop", "─", "R&eset\tCtrl+R", "─",
+                                      "Sa&ve State\tCtrl+S", "&Load State\tCtrl+L",
+                                      "Sl&ot ▸ &1 — Empty &2 — Empty &3 — Empty &4 — Empty &5 — Empty &6 — Empty &7 — Empty &8 — Empty &9 — Empty 1&0 — Empty", "─", "&Next Slot\tCtrl+=",
+                                      "Previo&us Slot\tCtrl+-", "─",
                                       "Spee&d ▸ 50% 75% 100% 150% 200% 300% ─ Unlimited"}));
   EXPECT_EQ(windows[2].title, "&Input");
   EXPECT_EQ(lines(windows[2]), (std::vector<std::string>{"Port &1 ▸ &Automatic &Controller &Multitap &None",
@@ -130,6 +148,11 @@ TEST(SnagglesMenu, WindowsAndLinuxMenusItemForItem) {
                                                         "Close Game\tCtrl+W", "─", "Settings…\tCtrl+,", "─",
                                                         "Quit\tCtrl+Q"}));
   EXPECT_EQ(drawn[1].title, "Emulation");
+  EXPECT_EQ(lines(drawn[1]),
+            (std::vector<std::string>{"Resume\tCtrl+P", "Pause\tCtrl+P", "Stop", "─", "Reset\tCtrl+R", "─",
+                                      "Save State\tCtrl+S", "Load State\tCtrl+L", "Slot ▸ 1 — Empty 2 — Empty 3 — Empty 4 — Empty 5 — Empty 6 — Empty 7 — Empty 8 — Empty 9 — Empty 10 — Empty", "─",
+                                      "Next Slot\tCtrl+=", "Previous Slot\tCtrl+-", "─",
+                                      "Speed ▸ 50% 75% 100% 150% 200% 300% ─ Unlimited"}));
   EXPECT_EQ(drawn[2].title, "Input");
   EXPECT_EQ(lines(drawn[2]), (std::vector<std::string>{"Port 1 ▸ Automatic Controller Multitap None",
                                                         "Port 2 ▸ Automatic Controller Multitap None"}));
@@ -183,6 +206,69 @@ TEST(SnagglesMenu, EnabledAndCheckedInEachState) {
   EXPECT_TRUE(find(menuBar(settings, Platform::Mac), Command::CloseWindow).enabled);
   EXPECT_FALSE(find(menuBar(settings, Platform::Windows), Command::CloseGame).enabled);
   EXPECT_FALSE(find(menuBar(settings, Platform::Mac), Command::Stop).enabled);
+}
+
+// Save State, Load State and the slots: dimmed with no game, the two states while
+// the game closes, Load State where the run takes no load; the slot standing
+// checked; each item carrying its hotkey's chord.
+TEST(SnagglesMenu, TheStateItemsAreEnabledInEachStateAndTheSlotStandingChecked) {
+  struct Expect {
+    bool save, load, slots;
+  };
+  const auto check = [](const MenuState& state, Expect expect, const char* what) {
+    for (const Platform platform : {Platform::Mac, Platform::Windows, Platform::Linux}) {
+      const std::vector<Menu> bar = menuBar(state, platform);
+      EXPECT_EQ(find(bar, Command::SaveState).enabled, expect.save) << what;
+      EXPECT_EQ(find(bar, Command::LoadState).enabled, expect.load) << what;
+      EXPECT_EQ(find(bar, Command::NextSlot).enabled, expect.slots) << what;
+      EXPECT_EQ(find(bar, Command::PreviousSlot).enabled, expect.slots) << what;
+      for (int slot = 1; slot <= 10; ++slot) {
+        EXPECT_EQ(find(bar, Command::StateSlot, slot).enabled, expect.slots) << what << " " << slot;
+        EXPECT_EQ(find(bar, Command::StateSlot, slot).checked, static_cast<unsigned>(slot) == state.stateSlot)
+            << what << " " << slot;
+      }
+    }
+  };
+  MenuState state = withChords(Platform::Mac);
+  state.loadsStates = true;
+  check(state, {false, false, false}, "no game");
+  state.hasGame = true;
+  state.running = true;
+  state.stateSlot = 7;
+  check(state, {true, true, true}, "running");
+  state.loadsStates = false;
+  check(state, {true, false, true}, "disassembling, or reading or writing a script");
+  state.loadsStates = true;
+  state.closing = true;
+  state.stateSlot = 10;
+  check(state, {false, false, true}, "closing");
+
+  // Each slot says whether a state is kept in it.
+  MenuState kept = withChords(Platform::Mac);
+  kept.hasGame = true;
+  kept.slotsKept[2] = true;
+  kept.slotsKept[9] = true;
+  const std::vector<Menu> saved = menuBar(kept, Platform::Mac);
+  EXPECT_EQ(find(saved, Command::StateSlot, 3).title, "3 — Saved");
+  EXPECT_EQ(find(saved, Command::StateSlot, 10).title, "10 — Saved");
+  EXPECT_EQ(find(saved, Command::StateSlot, 4).title, "4 — Empty");
+  EXPECT_EQ(find(menuBar(kept, Platform::Windows), Command::StateSlot, 3).title, "&3 — Saved");
+  EXPECT_EQ(find(menuBar(kept, Platform::Windows), Command::StateSlot, 10).title, "1&0 — Saved");
+
+  const std::vector<Menu> mac = menuBar(withChords(Platform::Mac), Platform::Mac);
+  EXPECT_EQ(find(mac, Command::StateSlot, 1).chord, "⌘1");
+  EXPECT_EQ(find(mac, Command::StateSlot, 10).chord, "⌘0");
+  EXPECT_EQ(find(mac, Command::NextSlot).chord, "⌘=");
+  EXPECT_EQ(find(mac, Command::PreviousSlot).chord, "⌘-");
+  EXPECT_EQ(find(mac, Command::SaveState).chord, "⌘S");
+  const std::vector<Menu> windows = menuBar(withChords(Platform::Windows), Platform::Windows);
+  EXPECT_EQ(find(windows, Command::StateSlot, 10).chord, "Ctrl+0");
+  EXPECT_EQ(find(windows, Command::NextSlot).chord, "Ctrl+=");
+  EXPECT_EQ(find(windows, Command::LoadState).chord, "Ctrl+L");
+  // The Mac's menu carries each of them as a key equivalent: a digit, a letter, `=` and `-`.
+  for (const char* key : {"0", "9", "S", "L", "=", "-"}) {
+    EXPECT_TRUE(menuCarries(MenuChord{.modifiers = kModifierCmd, .key = key}, Platform::Mac)) << key;
+  }
 }
 
 TEST(SnagglesMenu, TheSpeedAndTheSizeInUseAreChecked) {

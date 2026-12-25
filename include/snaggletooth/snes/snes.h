@@ -589,17 +589,19 @@ inline constexpr std::size_t kMaxSaveRamBytes = 128u * 1024u;
 // value or into one the host holds, and refuses any bytes asBytes() could not have
 // written: another kBytesVersion, a save longer than kMaxSaveRamBytes, a length that
 // disagrees with the save's length in the header, a `bool` byte other than 0 or 1,
-// an enum byte past its type's last value, or an empty port with a button byte
-// set. A refusal leaves the host's value as it was, and bytes fromBytes() accepts
-// are the ones asBytes() gives back for the value it built.
+// an enum byte past its type's last value, an empty port with a pad in any socket,
+// or a pad's port without its pad in socket 0 or with one in another. A refusal
+// leaves the host's value as it was, and bytes fromBytes() accepts are the ones
+// asBytes() gives back for the value it built.
 //
 // The bytes begin with kBytesVersion and the save's length, then this struct's own
 // fields in the order they are declared, then cpu, apu, the two ports, ppu and the
 // eight DMA channels, each laid out by its own byte form, and end with the save. A
-// port is one byte, 1 with a pad in it and 0 without, then the pad's twelve bytes,
-// or twelve zeros. Every value is at its fixed little-endian width — a `bool` one
-// byte, an enum one byte, nothing taken from the host's representation — so a state
-// gives the same bytes on every platform. byteSize() is 268858 plus the save's size.
+// port is its PortKind as one byte, then its four sockets, each one byte, 1 with a
+// pad in it and 0 without, then the pad's twelve bytes, or twelve zeros. Every value
+// is at its fixed little-endian width — a `bool` one byte, an enum one byte, nothing
+// taken from the host's representation — so a state gives the same bytes on every
+// platform. byteSize() is 268956 plus the save's size.
 struct SnesState {
   Cpu65816State cpu{};
   std::array<std::uint8_t, 131072> wram{};  // 128 KB work RAM (banks $7E-$7F)

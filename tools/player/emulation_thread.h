@@ -62,7 +62,11 @@
 // The window's requests are taken by the game between two runs of the machine.
 // A close stays. A chord, a toggle or a reset asked twice before it is taken is
 // taken once. The newest speed posted is the one taken. What the person did in
-// the panel is taken one drawing a pass of the stop, in the order posted.
+// the panel is taken one drawing a pass of the stop, in the order posted. A save
+// or a load of the state is taken one a step, in the order asked, and what became
+// of each crosses back the same way, waking the window as a picture does; the
+// files are read and written on the window's thread, and the game's thread only
+// copies the state out or puts one in.
 
 #include <condition_variable>
 #include <cstdint>
@@ -161,6 +165,8 @@ class PostedPort final : public FramePort {
   [[nodiscard]] std::optional<std::string> stopStatus() const;
   // The nanoseconds the stop that last ended was held, once.
   [[nodiscard]] std::optional<std::uint64_t> takeResumed();
+  // The oldest outcome of a request to save or load the state not yet taken, once.
+  [[nodiscard]] std::optional<StateOutcome> takeStateOutcome();
   // Whether the game's loop has ended: `GameLoop::step` answered false.
   [[nodiscard]] bool ended() const;
   // The shows whose wait ended with no present reported.
@@ -174,6 +180,9 @@ class PostedPort final : public FramePort {
   void askPause();   // the pause chord
   void askToggle();  // the host's stop or resume of a disassembly
   void askReset();   // the reset button
+  // A save or a load of the machine's state; each is taken by one step, in the
+  // order asked, and its outcome waits for `takeStateOutcome`.
+  void askState(StateRequest request);
   // What the person did in the panel in one drawing of it; each is taken by one
   // pass of the stop, in the order posted.
   void postPanel(const PanelActions& did);
@@ -211,6 +220,9 @@ class PostedPort final : public FramePort {
   [[nodiscard]] bool takeReset() override;
   [[nodiscard]] std::optional<Speed> takeSpeedAsked() override;
   [[nodiscard]] std::optional<PanelActions> takePanel() override;
+  [[nodiscard]] std::optional<StateRequest> takeStateRequest() override;
+  // Keeps the outcome for `takeStateOutcome` and wakes the window.
+  void stateDone(StateOutcome outcome) override;
   // Nothing: the window's thread makes its own passes.
   void idle() override;
   void attention() override;
@@ -257,6 +269,8 @@ class PostedPort final : public FramePort {
   bool resetAsked_ = false;
   bool handPaused_ = false;
   std::deque<PanelActions> panel_;
+  std::deque<StateRequest> stateAsked_;   // the saves and loads asked, oldest first
+  std::deque<StateOutcome> stateDone_;    // and what became of each, until the window takes it
   std::optional<Speed> speedAsked_;
   SpeedPlan speedPlan_;  // the plan posted with `speedAsked_`, then with the speed last taken
   SpeedPlan plan_;       // what the run paces by now

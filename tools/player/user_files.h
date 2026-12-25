@@ -28,10 +28,17 @@ namespace snaggletooth::player {
 //                   the player runs with when it is handed no configuration
 //   sram/           <rom name>.srm, a cartridge's battery-backed save, in the
 //                   form other emulators read and write
+//   states/         <rom name>/<slot>.snagstate, the saved states of a game, one
+//                   a slot, 1 to 10 (`state_file.h`)
 //
-// Both are made by the first write into them, not by starting the player.
+// Each is made by the first write into it, not by starting the player.
 inline constexpr const char* kConfigInputDir = "config/input";
 inline constexpr const char* kSramDir = "sram";
+inline constexpr const char* kStatesDir = "states";
+
+// The extension a saved state takes, and the slots a game has, numbered 1 to this.
+inline constexpr const char* kStateExtension = ".snagstate";
+inline constexpr unsigned kStateSlots = 10;
 
 // The file a person's own mapping goes in for the player to find with no flag.
 inline constexpr const char* kDefaultPadConfigName = "config/input/default.snagpad";
@@ -68,15 +75,24 @@ class UserFiles {
   // Removes `name`, answering whether there was a file to remove.
   bool remove(const std::string& name) const;
 
-  // The two directories of the layout, named without being made.
+  // The three directories of the layout, named without being made.
   [[nodiscard]] std::filesystem::path configInput() const { return pathFor(kConfigInputDir); }
   [[nodiscard]] std::filesystem::path sram() const { return pathFor(kSramDir); }
+  [[nodiscard]] std::filesystem::path states() const { return pathFor(kStatesDir); }
 
   // The name a cartridge's save takes: the image's own file name with its
   // extension replaced, under the save directory — `game.sfc` becomes
   // `sram/game.srm`. The name passes the same containment check as any other, so
   // an image called `../x.sfc` is refused rather than writing above the root.
   [[nodiscard]] static std::string saveNameFor(const std::filesystem::path& image);
+
+  // The name a game's state in `slot` takes: the image's own file name with its
+  // extension dropped, as a directory under the states directory, and the slot's
+  // number in it — `game.sfc` in slot 3 is `states/game/3.snagstate`, wherever the
+  // image was opened from. The name passes the containment check, so an image path
+  // whose last part is `..` throws std::invalid_argument, as a slot outside 1 to
+  // kStateSlots does.
+  [[nodiscard]] static std::string stateNameFor(const std::filesystem::path& image, unsigned slot);
 
  private:
   std::filesystem::path root_;

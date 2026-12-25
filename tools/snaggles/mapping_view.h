@@ -21,7 +21,9 @@
 // read as the controller's until the family gives a button a mapping of its own.
 // Under it each of the machine's twelve buttons, in the order Up, Down, Left,
 // Right, Start, Select, A, B, X, Y, L, R, has a field saying what holds it,
-// then the device's port, then the reset and pause hotkeys. Clicking a field starts
+// then the device's port, then a row for each of the sixteen hotkeys in the
+// mapping's order: Reset, Pause, Save State, Load State, Next Slot, Previous Slot
+// and Slot 1 to Slot 10 (`player::allHotkeys`). Clicking a field starts
 // a capture: the next key, or the next controller button, stick or trigger pressed,
 // replaces what holds the row; Add keeps what is there and adds the press; Escape
 // stops the capture. A hotkey takes the key with the modifier keys held as it is
@@ -113,7 +115,8 @@ enum class MappingDevice : std::uint8_t { Keyboard, Controller, Nintendo, Sony, 
 // The pad family a device is, or nothing for the keyboard and the plain controller.
 [[nodiscard]] std::optional<player::PadFamily> familyOf(MappingDevice device) noexcept;
 
-enum class Hotkey : std::uint8_t { Reset, Pause };
+// A hotkey's row: one for each of `player::allHotkeys`.
+using Hotkey = player::Hotkey;
 
 // A field waiting for a press: which row, whether the press is added to what is
 // there, and the keys and pad sources already held when the capture began, which
