@@ -36,7 +36,7 @@
 #include <string_view>
 #include <vector>
 
-#include "snaggles/sha1.h"
+#include "player/sha1.h"
 
 namespace snaggletooth::snaggles {
 
@@ -48,7 +48,7 @@ inline constexpr const char* kManifestName = "project.snagifest";
 struct Project {
   std::filesystem::path folder;  // the disassembly's folder; `parseProject` leaves it empty
   std::string game;              // the game's file name, in the folder
-  Sha1 sha1{};                   // the game's hash, `gameHash`
+  player::Sha1 sha1{};          // the game's hash, `gameHash`
   friend bool operator==(const Project&, const Project&) = default;
 };
 

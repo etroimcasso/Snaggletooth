@@ -1,4 +1,4 @@
-// SHA-1 as Snaggles hashes a disassembly's game: FIPS 180's example messages and
+// SHA-1 as the player hashes a game: FIPS 180's example messages and
 // the empty one, a generated image hashed here and by the system's own tool, and
 // a game hashed without the copier header it carries.
 
@@ -11,10 +11,10 @@
 #include <vector>
 
 #include "gtest/gtest.h"
-#include "snaggles/sha1.h"
+#include "player/sha1.h"
 #include "snaggletooth/snes/cartridge.h"
 
-namespace snaggletooth::snaggles {
+namespace snaggletooth::player {
 namespace {
 
 std::vector<std::uint8_t> bytesOf(const std::string& text) { return {text.begin(), text.end()}; }
@@ -61,20 +61,20 @@ std::string systemHash(const std::filesystem::path& file) {
   return {};
 }
 
-TEST(SnagglesSha1, FipsExampleOneBlockMessage) {
+TEST(PlayerSha1, FipsExampleOneBlockMessage) {
   EXPECT_EQ(hashOf("abc"), "a9993e364706816aba3e25717850c26c9cd0d89d");
 }
 
-TEST(SnagglesSha1, FipsExampleTwoBlockMessage) {
+TEST(PlayerSha1, FipsExampleTwoBlockMessage) {
   EXPECT_EQ(hashOf("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
             "84983e441c3bd26ebaae4aa1f95129e5e54670f1");
 }
 
-TEST(SnagglesSha1, FipsExampleMillionAs) {
+TEST(PlayerSha1, FipsExampleMillionAs) {
   EXPECT_EQ(hashOf(std::string(1'000'000, 'a')), "34aa973cd4c4daa4f61eeb2bdbad27316534016f");
 }
 
-TEST(SnagglesSha1, TheEmptyMessageAndTheDigitsReadBack) {
+TEST(PlayerSha1, TheEmptyMessageAndTheDigitsReadBack) {
   EXPECT_EQ(hashOf(""), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
   const Sha1 digest = sha1(bytesOf("abc"));
   EXPECT_EQ(sha1FromHex(hexOf(digest)), digest);
@@ -84,7 +84,7 @@ TEST(SnagglesSha1, TheEmptyMessageAndTheDigitsReadBack) {
   EXPECT_FALSE(sha1FromHex("g9993e364706816aba3e25717850c26c9cd0d89d").has_value()) << "not a digit";
 }
 
-TEST(SnagglesSha1, AnImageHashesAsTheSystemsToolHashesItAndItsCopierHeaderIsDropped) {
+TEST(PlayerSha1, AnImageHashesAsTheSystemsToolHashesItAndItsCopierHeaderIsDropped) {
   const std::vector<std::uint8_t> image = generatedImage();
   const std::filesystem::path file = std::filesystem::temp_directory_path() / "snaggletooth-sha1-image.sfc";
   {
@@ -107,4 +107,4 @@ TEST(SnagglesSha1, AnImageHashesAsTheSystemsToolHashesItAndItsCopierHeaderIsDrop
 }
 
 }  // namespace
-}  // namespace snaggletooth::snaggles
+}  // namespace snaggletooth::player

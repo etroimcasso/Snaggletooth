@@ -75,6 +75,14 @@ std::optional<std::uint64_t> PostedPort::takeResumed() {
   return std::exchange(resumed_, std::nullopt);
 }
 
+std::optional<StateOutcome> PostedPort::takeStateOutcome() {
+  const std::lock_guard lock(mutex_);
+  if (stateDone_.empty()) return std::nullopt;
+  StateOutcome outcome = std::move(stateDone_.front());
+  stateDone_.pop_front();
+  return outcome;
+}
+
 bool PostedPort::ended() const {
   const std::lock_guard lock(mutex_);
   return ended_;
@@ -108,6 +116,11 @@ void PostedPort::askToggle() {
 void PostedPort::askReset() {
   const std::lock_guard lock(mutex_);
   resetAsked_ = true;
+}
+
+void PostedPort::askState(StateRequest request) {
+  const std::lock_guard lock(mutex_);
+  stateAsked_.push_back(std::move(request));
 }
 
 void PostedPort::postPanel(const PanelActions& did) {
@@ -261,6 +274,20 @@ std::optional<PanelActions> PostedPort::takePanel() {
   const PanelActions did = panel_.front();
   panel_.pop_front();
   return did;
+}
+
+std::optional<StateRequest> PostedPort::takeStateRequest() {
+  const std::lock_guard lock(mutex_);
+  if (stateAsked_.empty()) return std::nullopt;
+  StateRequest request = std::move(stateAsked_.front());
+  stateAsked_.pop_front();
+  return request;
+}
+
+void PostedPort::stateDone(StateOutcome outcome) {
+  std::unique_lock lock(mutex_);
+  stateDone_.push_back(std::move(outcome));
+  wake(lock);
 }
 
 void PostedPort::idle() {}

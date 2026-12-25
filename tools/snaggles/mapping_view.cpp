@@ -57,10 +57,9 @@ const char* buttonTitle(Button button) {
   return "";
 }
 
-const char* hotkeyTitle(Hotkey hotkey) { return hotkey == Hotkey::Reset ? "Reset:" : "Pause:"; }
-
 std::string rowLabel(const std::variant<Button, Hotkey>& row) {
-  return std::holds_alternative<Button>(row) ? buttonTitle(std::get<Button>(row)) : hotkeyTitle(std::get<Hotkey>(row));
+  return std::holds_alternative<Button>(row) ? buttonTitle(std::get<Button>(row))
+                                             : std::string(player::hotkeyTitle(std::get<Hotkey>(row)));
 }
 
 // Each word's first letter in capitals: `left stick up` reads `Left Stick Up`.
@@ -162,8 +161,7 @@ class Screen {
     gap();
     ImGui::SeparatorText("Hotkeys");
     said("Hotkeys");
-    hotkey(Hotkey::Reset);
-    hotkey(Hotkey::Pause);
+    for (const Hotkey which : player::allHotkeys()) hotkey(which);
     hint("Hold the modifier keys and press a key.");
     return did_;
   }
@@ -309,12 +307,12 @@ class Screen {
     PadConfig after = config();
     const std::string name = view_.keyName ? view_.keyName(key) : std::string();
     if (std::holds_alternative<Hotkey>(capture.row)) {
-      const bool reset = std::get<Hotkey>(capture.row) == Hotkey::Reset;
-      std::vector<player::ChordName>& chords = reset ? after.hotkeys.reset : after.hotkeys.pause;
+      const Hotkey which = std::get<Hotkey>(capture.row);
+      std::vector<player::ChordName>& chords = after.hotkeys.of(which);
       const player::ChordName chord{.modifiers = static_cast<std::uint8_t>(input_.modifiers & 0x0F), .key = name};
       if (!capture.add) chords.clear();
       if (!contains(chords, chord)) chords.push_back(chord);
-      (reset ? after.hotkeys.resetGiven : after.hotkeys.pauseGiven) = true;
+      after.hotkeys.setGiven(which, true);
     } else {
       const std::size_t at = static_cast<std::size_t>(std::get<Button>(capture.row));
       std::vector<std::string>& keys = after.keyboard.keys[at];
@@ -485,13 +483,9 @@ class Screen {
     PadConfig after = config();
     const PadConfig& shipped = view_.builtIn;
     if (std::holds_alternative<Hotkey>(row)) {
-      if (std::get<Hotkey>(row) == Hotkey::Reset) {
-        after.hotkeys.reset = shipped.hotkeys.reset;
-        after.hotkeys.resetGiven = shipped.hotkeys.resetGiven;
-      } else {
-        after.hotkeys.pause = shipped.hotkeys.pause;
-        after.hotkeys.pauseGiven = shipped.hotkeys.pauseGiven;
-      }
+      const Hotkey which = std::get<Hotkey>(row);
+      after.hotkeys.of(which) = shipped.hotkeys.of(which);
+      after.hotkeys.setGiven(which, shipped.hotkeys.isGiven(which));
       answer(std::move(after), rowLabel(row), "");
       return;
     }
@@ -580,9 +574,8 @@ class Screen {
   }
 
   void hotkey(Hotkey which) {
-    const bool reset = which == Hotkey::Reset;
-    const std::vector<player::ChordName>& chords = reset ? config().hotkeys.reset : config().hotkeys.pause;
-    const std::vector<player::ChordName>& shipped = reset ? view_.builtIn.hotkeys.reset : view_.builtIn.hotkeys.pause;
+    const std::vector<player::ChordName>& chords = config().hotkeys.of(which);
+    const std::vector<player::ChordName>& shipped = view_.builtIn.hotkeys.of(which);
     field(which, joined(chords, [&](const player::ChordName& chord) { return chordText(chord); }), false,
           sameChords(chords, shipped));
   }

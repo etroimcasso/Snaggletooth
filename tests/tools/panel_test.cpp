@@ -1,6 +1,6 @@
 // The panel over a stopped game: every line `panelOf` writes for each kind of
 // stop and for the close, the resume it grants, and the drawing read and
-// clicked in a Dear ImGui context with no backend.
+// clicked in a Dear ImGui context with no backend; and the notice drawn over it.
 
 #include <cstdint>
 #include <optional>
@@ -548,6 +548,49 @@ TEST(PlayerPanel, TheDrawingHoldsThePanelAndEveryControl) {
   EXPECT_EQ(edits.memory, "1");
   EXPECT_EQ(edits.disk, "10");
   EXPECT_EQ(edits.snapshots, "10");
+}
+
+// The notice is one line at the bottom left, 8 points in from the display's
+// edges, as wide as its text and its padding; drawn after the panel, it is the
+// frame's last window.
+TEST(PlayerPanel, TheNoticeIsOneLineAtTheBottomLeft) {
+  Context context;
+  // The notice drawn over three frames, so it has taken its size, and the text's
+  // own size and the font's as the frame measures them.
+  struct Drawn {
+    PanelRect notice;
+    float textWidth = 0.0f;
+    float fontSize = 0.0f;
+  };
+  const auto drawn = [&](const std::string& text, bool withPanel) {
+    Drawn out;
+    PanelLayout layout;
+    PanelEdits edits;
+    const PanelModel model = panelOf(atTheCeilingsWithRates(), "Cmd+P");
+    for (int i = 0; i < 3; ++i) {
+      ImGui::NewFrame();
+      if (withPanel) static_cast<void>(drawPanel(model, edits));
+      drawNotice(text, &layout);
+      out.textWidth = ImGui::CalcTextSize(text.c_str()).x;
+      out.fontSize = ImGui::GetFontSize();
+      ImGui::Render();
+    }
+    out.notice = layout.notice;
+    return out;
+  };
+  const Drawn saved = drawn("State Saved in Slot 3", false);
+  ASSERT_TRUE(saved.notice.drawn());
+  const float point = saved.fontSize / 15.0f;
+  EXPECT_FLOAT_EQ(saved.notice.left, 8.0f * point);
+  EXPECT_FLOAT_EQ(saved.notice.bottom, 600.0f - 8.0f * point);
+  EXPECT_NEAR(saved.notice.right - saved.notice.left, saved.textWidth + 16.0f * point, 2.0f)
+      << "the text and 8 points either side";
+  EXPECT_NEAR(saved.notice.bottom - saved.notice.top, saved.fontSize + 12.0f * point, 2.0f) << "one line";
+
+  const Drawn empty = drawn("Slot 10 — Empty", true);
+  EXPECT_FLOAT_EQ(empty.notice.left, saved.notice.left);
+  EXPECT_FLOAT_EQ(empty.notice.bottom, saved.notice.bottom);
+  EXPECT_LT(empty.notice.right, saved.notice.right) << "a shorter line is a narrower notice";
 }
 
 // The opening's sheet is drawn with its meter and Resume alone: neither of the

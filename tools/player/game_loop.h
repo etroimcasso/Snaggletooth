@@ -3,8 +3,8 @@
 // The game's side of a run: the machine stepped a quarter of a frame at a time,
 // its sound handed on, each finished frame woven, recorded and held to its
 // deadline, the pads presented at each frame's sample point, a disassembly's
-// stops and a pause by hand played out, the reset button taken, and `--seconds`
-// counted. It calls into no windowing library: the window and the devices are a
+// stops and a pause by hand played out, the reset button taken, the machine's
+// state saved and loaded, and `--seconds` counted. It calls into no windowing library: the window and the devices are a
 // `FramePort` (`frame_port.h`), the clock and the wait are two functions handed
 // in, and the sound goes to a function handed in.
 //
@@ -123,10 +123,12 @@ class GameLoop final : public FrameObserver, public PpuTimelineObserver {
   // follows it: the sound handed on;
   // under a disassembly a stop played out, a pass every 20 ms, until it ends or
   // the port says the game is closing; with none, a pause by hand played out
-  // the same way; the reset button taken. A stop runs no cycle, and the
-  // deadlines, the table's times and the mean rate are moved past it. False,
-  // with nothing run, once the port says the game is closing or the machine has
-  // run its `seconds`.
+  // the same way; the reset button taken; then one request to save or load the
+  // machine's state (`FramePort::takeStateRequest`), answered through
+  // `FramePort::stateDone`. A stop runs no cycle, and the deadlines, the table's
+  // times and the mean rate are moved past it. False, with nothing run, once the
+  // port says the game is closing or the machine has run its `seconds`: the
+  // cycles it ran in this run, counted on across a reset and across a load.
   [[nodiscard]] bool step();
 
   // What the person did in the panel, applied to the disassembly: the toggle,
@@ -237,7 +239,9 @@ class GameLoop final : public FrameObserver, public PpuTimelineObserver {
 
   std::uint64_t chunk_ = 0;         // the master cycles run between drains of the sound
   std::uint64_t bound_ = 0;         // the master cycles `seconds` allows; 0 is no bound
-  std::uint64_t beforeResets_ = 0;  // the master cycles run before the last reset
+  // What the bound adds to the machine's master count: the cycles run before the
+  // last reset, and the count a load moved the machine off.
+  std::int64_t masterOffset_ = 0;
   bool keepSound_ = false;          // the sound is kept for `sound()`
   std::vector<StereoFrame> kept_;
   bool pauseRefused_ = false;       // a run that disassembles nothing has said what the pause chord does

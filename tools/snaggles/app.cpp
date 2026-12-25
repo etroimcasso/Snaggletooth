@@ -23,7 +23,7 @@
 #include "snaggles/menu_platform.h"
 #include "snaggles/new_disassembly_view.h"
 #include "snaggles/project.h"
-#include "snaggles/sha1.h"
+#include "player/sha1.h"
 #include "snaggles/stats_view.h"
 
 namespace snaggletooth::snaggles {
@@ -314,6 +314,8 @@ player::SessionHooks App::hooks(const std::optional<player::WindowFollow>& carri
   // disassembled while they are attached to its window.
   if (thisPlatform() == Platform::Linux || disassembly_) hooks.overlay = [this] { return drawOver(); };
   hooks.closingNote = kClosingNote;
+  // A state that can't be saved or loaded for a reason the person has to act on.
+  hooks.alert = [this](const std::string& title, const std::string& text) { alert(title, text, window_); };
   const Settings s = shown();
   hooks.fit = player::Fit{.shape = s.pixelShape,
                           .interfaceScale = interfaceFactor(s.interfaceSize),
@@ -467,6 +469,8 @@ void App::open(player::RunOptions options, const Recent& entry) {
     requests_.reset();
     return refuse(refused->text);
   }
+  // The slot the person last chose, in this game as in every other.
+  session_->setStateSlot(saved_.stateSlot, false);
   running_ = entry.path;
   if ((mac && s.fullScreen) || wasFullScreen) SDL_SetWindowFullscreen(window_, true);
   if (disassembly_) {
@@ -717,6 +721,23 @@ void App::command(Command command, int value) {
     case Command::Reset:
       if (session_) session_->reset();
       break;
+    case Command::SaveState:
+      if (session_) session_->saveState();
+      break;
+    case Command::LoadState:
+      if (session_) session_->loadState();
+      break;
+    case Command::StateSlot:
+      if (session_ && value >= 1 && static_cast<unsigned>(value) <= player::kStateSlots) {
+        session_->setStateSlot(static_cast<unsigned>(value));
+      }
+      break;
+    case Command::NextSlot:
+      if (session_) session_->stepStateSlot(1);
+      break;
+    case Command::PreviousSlot:
+      if (session_) session_->stepStateSlot(-1);
+      break;
     case Command::Speed:
       if (session_) {
         session_->setSpeed(value == 0 ? player::Speed{.percent = 100u, .unlimited = true}
@@ -852,6 +873,12 @@ void App::save() {
 }
 
 void App::idle() {
+  // A slot chosen from the keys is kept as one chosen from the menu is.
+  if (session_ && session_->stateSlot() != saved_.stateSlot) {
+    saved_.stateSlot = session_->stateSlot();
+    save();
+    shownMenus_.reset();
+  }
   const std::uint64_t now = SDL_GetTicksNS();
   if (!shownMenus_ || now - menusAt_ >= kMenusNanos) {
     menusAt_ = now;
@@ -881,7 +908,12 @@ MenuState App::menuState() const {
     state.resumable = status.resumable;
     state.closing = status.closing;
     state.disassembling = status.disassembling;
+    state.loadsStates = status.loadsStates;
     state.speed = session_->speed();
+  }
+  state.stateSlot = session_ ? session_->stateSlot() : saved_.stateSlot;
+  if (session_) {
+    for (unsigned slot = 1; slot <= player::kStateSlots; ++slot) state.slotsKept[slot - 1u] = session_->stateKept(slot);
   }
   state.statsShown = state.disassembling && statsShown_;
   state.statsAttached = saved_.statsAttached;
@@ -890,8 +922,10 @@ MenuState App::menuState() const {
   state.scale = currentPreset();
   state.ports = shown().ports;
   state.recent = recentEntries(saved_.recent);
-  if (!hotkeys_.pause.empty()) state.pauseChord = menuChordOf(hotkeys_.pause.front());
-  if (!hotkeys_.reset.empty()) state.resetChord = menuChordOf(hotkeys_.reset.front());
+  for (const player::Hotkey hotkey : player::allHotkeys()) {
+    const std::vector<player::Chord>& chords = hotkeys_.of(hotkey);
+    if (!chords.empty()) state.chords[static_cast<std::size_t>(hotkey)] = menuChordOf(chords.front());
+  }
   const SDL_Window* const focused = SDL_GetKeyboardFocus();
   state.ownWindowFocused = (settings_.isOpen() && focused == settings_.window) ||
                            (newDisassembly_.isOpen() && focused == newDisassembly_.window) ||
@@ -911,10 +945,11 @@ void App::refreshHotkeys() {
 }
 
 bool App::menuTakes(const player::Chord& chord) const {
-  const auto carried = [&](const std::vector<player::Chord>& chords) {
+  const std::vector<player::Hotkey>& hotkeys = player::allHotkeys();
+  return std::any_of(hotkeys.begin(), hotkeys.end(), [&](player::Hotkey hotkey) {
+    const std::vector<player::Chord>& chords = hotkeys_.of(hotkey);
     return !chords.empty() && chords.front() == chord && menuCarries(menuChordOf(chord), thisPlatform());
-  };
-  return carried(hotkeys_.pause) || carried(hotkeys_.reset);
+  });
 }
 
 // ---- the Settings and New Disassembly windows ------------------------------------
@@ -1288,7 +1323,7 @@ bool App::makeDisassembly(const std::filesystem::path& game, const std::filesyst
       alert(quoted(copy) + " Can't Be Read", "Snaggles couldn't read the game's copy.", parent);
       return false;
     }
-    const Project project{.folder = folder, .game = name, .sha1 = gameHash(*copied)};
+    const Project project{.folder = folder, .game = name, .sha1 = player::gameHash(*copied)};
     try {
       player::UserFiles(folder).write(projectFileFor(folder).filename().string(), bytesOf(writeProject(project)));
     } catch (const std::exception& e) {

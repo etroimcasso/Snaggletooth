@@ -5,8 +5,8 @@
 // its pictures, holds its frames to their deadlines and reads its script, and
 // calls into no windowing library. Each thing it needs from one is a call here:
 // a picture to present, the pads at a frame's sample point, a speed taken, the
-// rate for the title, what the person asked for since it last looked, and the
-// passes of a stop.
+// rate for the title, what the person asked for since it last looked, a state
+// to save or to load and what became of it, and the passes of a stop.
 //
 //   class Window final : public player::FramePort {
 //     void show(const player::Shown& picture) override { present(picture); }
@@ -38,8 +38,10 @@
 // takes it and hands the game what the window last answered.
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "player/display.h"
 #include "player/interlace.h"
@@ -71,6 +73,26 @@ struct SpeedPlan {
 struct Present {
   std::uint64_t sequence = 0;
   std::uint64_t nanos = 0;
+};
+
+enum class StateAction : std::uint8_t { Save, Load };
+
+// What the window asks the game's side to do with the machine's state, taken
+// between two runs of the machine. The window reads and writes the file; the game's
+// side copies the state out or puts one in.
+struct StateRequest {
+  StateAction action = StateAction::Save;
+  unsigned slot = 1;
+  std::shared_ptr<const SnesState> state;  // Load: the state the window read and decoded
+};
+
+// What the game's side did with a request.
+struct StateOutcome {
+  StateAction action = StateAction::Save;
+  unsigned slot = 1;
+  bool done = false;
+  std::vector<std::uint8_t> bytes;  // Save: the machine's state as bytes (`SnesState::asBytes`)
+  std::string why;                  // Load, not done: why `Snes::restore` refused the state
 };
 
 class FramePort {
@@ -134,6 +156,12 @@ class FramePort {
   // What the person did in the panel at the last `stopped`, once; nothing where
   // no panel was drawn.
   [[nodiscard]] virtual std::optional<PanelActions> takePanel() = 0;
+  // The oldest request to save or load the machine's state not yet taken, or
+  // nothing; one is taken each step, in the order the window made them.
+  [[nodiscard]] virtual std::optional<StateRequest> takeStateRequest() = 0;
+  // What the game's side did with the request it took, for the window to write or
+  // to say.
+  virtual void stateDone(StateOutcome outcome) = 0;
   // Once each pass of `GameLoop::step` and of a stop, for whatever else the
   // window's side does between runs.
   virtual void idle() = 0;

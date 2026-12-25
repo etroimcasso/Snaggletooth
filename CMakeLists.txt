@@ -735,7 +735,9 @@ if((SNAGGLETOOTH_BUILD_PLAYER AND SNAGGLETOOTH_BUILD_TOOLS) OR SNAGGLETOOTH_BUIL
 
   # The store the player keeps a person's files in is the player's own code rather
   # than a library of its own: one tool uses it, and the suite compiles the same
-  # source directly so it is tested without a window or a device anywhere near it.
+  # source directly so it is tested without a window or a device anywhere near it. So
+  # are a saved state's file and the hash that names its game, which a Snaggles
+  # disassembly records too: neither calls into SDL.
   # The GPU PPU's device over SDL's GPU API is the player's own code, as the store is: the
   # player hands it to the machine, and the verify tool and the GPU suite compile the same
   # source. So are the disassembly the player runs as you play, its pause control and the
@@ -748,8 +750,8 @@ if((SNAGGLETOOTH_BUILD_PLAYER AND SNAGGLETOOTH_BUILD_TOOLS) OR SNAGGLETOOTH_BUIL
   # last three call into neither SDL nor Dear ImGui, and the suite compiles them too.
   set(SNAGGLETOOTH_PLAYER_RUN_SOURCES tools/player/run.cpp tools/player/run_options.cpp tools/player/game_loop.cpp
     tools/player/emulation_thread.cpp tools/player/thread_schedule.cpp tools/player/user_files.cpp
-    tools/player/sdl_gpu_device.cpp tools/player/pause.cpp tools/player/close_requests.cpp tools/player/live_disasm.cpp
-    tools/player/panel.cpp tools/player/panel_sdl.cpp)
+    tools/player/state_file.cpp tools/player/sha1.cpp tools/player/sdl_gpu_device.cpp tools/player/pause.cpp
+    tools/player/close_requests.cpp tools/player/live_disasm.cpp tools/player/panel.cpp tools/player/panel_sdl.cpp)
   if(SNAGGLETOOTH_BUILD_PLAYER AND SNAGGLETOOTH_BUILD_TOOLS)
     add_executable(snes_player tools/player/snes_player_main.cpp ${SNAGGLETOOTH_PLAYER_RUN_SOURCES})
     # The pad library reaches the cartridge tools publicly, which reach the .spc tooling
@@ -792,7 +794,7 @@ if((SNAGGLETOOTH_BUILD_PLAYER AND SNAGGLETOOTH_BUILD_TOOLS) OR SNAGGLETOOTH_BUIL
   if(SNAGGLETOOTH_BUILD_SNAGGLES)
     set(SNAGGLES_SOURCES tools/snaggles/snaggles_main.cpp tools/snaggles/app.cpp tools/snaggles/settings.cpp
       tools/snaggles/settings_view.cpp tools/snaggles/mapping_view.cpp tools/snaggles/menu.cpp tools/snaggles/dialogs.cpp
-      tools/snaggles/sha1.cpp tools/snaggles/project.cpp tools/snaggles/history.cpp tools/snaggles/stats_view.cpp
+      tools/snaggles/project.cpp tools/snaggles/history.cpp tools/snaggles/stats_view.cpp
       tools/snaggles/new_disassembly_view.cpp tools/snaggles/menu_drawn.cpp tools/snaggles/alert_view.cpp
       tools/snaggles/alert_drawn.cpp)
     # The menu bar is the platform's own: AppKit's on the Mac, a Win32 menu on Windows, and
@@ -1046,6 +1048,7 @@ if(SNAGGLETOOTH_BUILD_TESTS)
     tests/tools/player_interlace_test.cpp
     tests/tools/player_fit_test.cpp
     tests/tools/user_files_test.cpp
+    tests/tools/state_file_test.cpp
     tests/tools/pause_test.cpp
     tests/tools/close_requests_test.cpp
     tests/tools/live_disasm_test.cpp
@@ -1054,10 +1057,12 @@ if(SNAGGLETOOTH_BUILD_TESTS)
     tests/tools/emulation_thread_test.cpp
     tests/tools/snaggles_settings_test.cpp
     tests/tools/snaggles_menu_test.cpp
-    tests/tools/snaggles_sha1_test.cpp
+    tests/tools/player_sha1_test.cpp
     tests/tools/snaggles_project_test.cpp
     tests/tools/snaggles_history_test.cpp
     tools/player/user_files.cpp
+    tools/player/state_file.cpp
+    tools/player/sha1.cpp
     tools/player/pause.cpp
     tools/player/close_requests.cpp
     tools/player/live_disasm.cpp
@@ -1067,7 +1072,6 @@ if(SNAGGLETOOTH_BUILD_TESTS)
     tools/player/thread_schedule.cpp
     tools/snaggles/settings.cpp
     tools/snaggles/menu.cpp
-    tools/snaggles/sha1.cpp
     tools/snaggles/project.cpp
     tools/snaggles/history.cpp
   )

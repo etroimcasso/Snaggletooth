@@ -91,10 +91,12 @@
 #include "SDL3/SDL_video.h"
 #include "player/close_requests.h"
 #include "player/fit.h"
+#include "player/frame_port.h"
 #include "player/live_disasm.h"
 #include "player/pad_config.h"
 #include "player/run_options.h"
 #include "player/sdl_gpu_device.h"
+#include "player/state_file.h"
 #include "player/user_files.h"
 #include "rom/input_script.h"
 #include "snaggletooth/apu/dsp.h"
@@ -109,7 +111,6 @@ class GameLoop;
 class PostedPort;
 class EmulationThread;
 struct PostedPicture;
-class FramePort;
 
 // The picture fitted to the window (`SessionHooks::fit`): what the session opens
 // with.
@@ -144,9 +145,9 @@ struct SessionHooks {
   // focus, as the window's focus events say. Off, the keyboard drives them
   // whichever of the application's windows has it.
   bool keyboardNeedsFocus = false;
-  // Asked of a reset or pause chord of the mapping's `[hotkeys]` as it is
-  // pressed: true where the host's menu carries the chord and acts on it, and the
-  // session then acts on it not at all. Empty, the session acts on every chord.
+  // Asked of any chord of the mapping's `[hotkeys]` as it is pressed: true where
+  // the host's menu carries the chord and acts on it, and the session then acts on
+  // it not at all. Empty, the session acts on every chord.
   std::function<bool(const Chord&)> menuTakes;
   // The pause chord pauses a game that disassembles nothing as `pause` does.
   // Off, such a game goes on and says once that it does.
@@ -172,6 +173,12 @@ struct SessionHooks {
   // held to a preset until the person sizes it. Empty, the window is each frame's
   // own texels times the scale and the picture fills it.
   std::optional<Fit> fit;
+  // Shown where a saved state can't be saved or loaded and the person has to act:
+  // the disk refused, or the file is not a state of this game on this console.
+  // `title` is the notice's own text, `The State Can't Be Saved` or `The State
+  // Can't Be Loaded`, and `text` the sentence that says why. Empty, the session
+  // says it on standard error alone.
+  std::function<void(const std::string& title, const std::string& text)> alert;
 };
 
 // Where a session's game stands, for a host's menu.
@@ -183,9 +190,12 @@ struct SessionStatus {
   // disassembly's opening, which Resume plays on through.
   bool resumable = false;
   bool closing = false;  // `close` is running
+  // Load State answers: the run neither disassembles as it plays nor reads a
+  // script or writes one.
+  bool loadsStates = false;
 };
 
-// The mapping's reset and pause chords as a run would take them: `configPath`,
+// The mapping's hotkeys as a run would take them: `configPath`,
 // else the user files' own mapping, else the built-in one, each filled from the
 // built-in one as a run fills it, with every key resolved through SDL's names.
 // Nothing, with `error` set, where the mapping does not read. Needs no SDL
@@ -354,8 +364,42 @@ class GameSession {
   // window past the session and hands it to the next (`Fit::follow`). Nothing
   // without a fit or before `open`.
   [[nodiscard]] std::optional<WindowFollow> windowFollow() const;
+  // The machine's state saved to the slot standing, in
+  // `states/<cartridge>/<slot>.snagstate` among the user files
+  // (`UserFiles::stateNameFor`), the file written whole once the game's side has
+  // copied the state out between two runs of the machine. The notice says `State
+  // Saved in Slot 3`; a disk that refuses, or no user files, is `The State Can't
+  // Be Saved`, the reason on standard error and through `SessionHooks::alert`.
+  // Taken in every run, a disassembly's and a recorded one's too.
+  void saveState();
+  // The machine put in the state kept in the slot standing, between two runs of
+  // the machine; the notice says `State Loaded from Slot 3`. The machine is left
+  // alone, and the notice says why, for a slot with nothing kept (`Slot 3 Is
+  // Empty`), a file that is not a state of this game on this console (`The State
+  // Can't Be Loaded`, the reason through `SessionHooks::alert`), a run that
+  // disassembles as it plays (`Load State Is Off While Disassembling`), and a run
+  // read from a script or written to one (`Load State Is Off in a Recorded Run`);
+  // the last two say so on standard error the first time. `--seconds` counts on
+  // across a load.
+  //
+  //   session.setStateSlot(3);   // `Slot 3 — Empty`
+  //   session.saveState();       // `State Saved in Slot 3`
+  //   session.loadState();       // `State Loaded from Slot 3`
+  void loadState();
+  // The slot standing, 1 to kStateSlots; the notice says the slot and whether a
+  // state is kept in it, `Slot 3 — Saved` or `Slot 3 — Empty`, unless `said` is
+  // false. A slot outside 1 to kStateSlots is taken as it is given; the menus and
+  // the hotkeys give 1 to 10.
+  void setStateSlot(unsigned slot, bool said = true);
+  // The slot `by` from the one standing, +1 or -1, from 10 to 1 and from 1 to 10,
+  // said as `setStateSlot` says it.
+  void stepStateSlot(int by);
+  [[nodiscard]] unsigned stateSlot() const noexcept { return stateSlot_; }
+  // Whether a state is kept in `slot`: its file is there.
+  [[nodiscard]] bool stateKept(unsigned slot) const;
+
   [[nodiscard]] SessionStatus status() const;
-  // The resolved reset and pause chords of the run's mapping; empty before `build`.
+  // The resolved hotkeys of the run's mapping; empty before `build`.
   [[nodiscard]] HotkeyMap hotkeys() const;
   // One look at the disassembly beside the game, and its status as one phrase
   // (`LiveDisassembly::status`, `statusText`); nothing without `--disasm`.
@@ -375,6 +419,19 @@ class GameSession {
   bool showPosted();
   // The port the game's side was made over: the window, or the port that posts.
   [[nodiscard]] FramePort& port() const;
+  // Between two runs of the machine, on the window's thread: the state's hotkeys
+  // pressed since the last look acted on in order, then what the game's side did
+  // with each save and load written or said.
+  void serviceStates();
+  // A save's bytes written to its slot's file, or a load's outcome said.
+  void finishState(const StateOutcome& outcome);
+  // A save or a load that can't go on: `title` as the notice, `why` on standard
+  // error and with `title` through `SessionHooks::alert`.
+  void stateRefused(const std::string& title, const std::string& why);
+  // A request handed to the game's side, through the port it was made over.
+  void askState(StateRequest request);
+  // The run reads a script or writes one.
+  [[nodiscard]] bool recorded() const noexcept { return scripted_ || !options_.outDir.empty(); }
 
   RunOptions options_;
   SessionHooks hooks_;
@@ -408,6 +465,11 @@ class GameSession {
   bool closeRequested_ = false;     // a request to close from outside the window was taken
   bool closing_ = false;            // `close` has begun
   Speed speed_;                     // the speed asked for
+
+  std::string filesError_;          // why the platform would not say where a person's files go
+  StateIdentity identity_;          // the game and the region a state of this run belongs to
+  unsigned stateSlot_ = 1;          // the slot standing
+  bool loadRefusalSaid_ = false;    // a disassembly or a recorded run has said it leaves Load State alone
 };
 
 }  // namespace snaggletooth::player

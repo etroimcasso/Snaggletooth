@@ -226,6 +226,7 @@ struct PanelLayout {
   PanelRect snapshots;
   PanelRect apply;
   PanelRect resume;
+  PanelRect notice;  // the notice's window (`drawNotice`), where one is drawn
 };
 
 // Dear ImGui's style for the panel — rounded corners, the spacing, the colors of
@@ -250,6 +251,20 @@ bool usePlatformFont();
 // unless `canResume`. `layout`, where given, is filled with each control's
 // rectangle.
 [[nodiscard]] PanelActions drawPanel(const PanelModel& model, PanelEdits& edits, PanelLayout* layout = nullptr);
+
+// Draws a notice of one line inside the Dear ImGui frame the caller began: `text`
+// in white on a band of black at 72 percent, its corners rounded, at the bottom
+// left of the display, 8 points in from each edge, sized to the text — `State
+// Saved in Slot 3`, `Slot 3 — Empty`. It takes no input and keeps no settings; the
+// points are the font's, so the notice follows the interface's size. Drawn after
+// the panel, it lies over it. `layout`, where given, takes the notice's rectangle
+// in `notice` and nothing else.
+//
+//   panelHost.begin();
+//   static_cast<void>(player::drawPanel(model, edits));  // where a panel is up
+//   player::drawNotice("State Saved in Slot 3");
+//   panelHost.end(renderer);
+void drawNotice(const std::string& text, PanelLayout* layout = nullptr);
 
 // How many times Dear ImGui's own size the panel's text and spacing are drawn
 // in a window `windowScale` times the console's picture: a third of the scale,

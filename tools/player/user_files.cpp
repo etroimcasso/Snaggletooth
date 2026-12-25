@@ -95,6 +95,17 @@ std::string UserFiles::saveNameFor(const std::filesystem::path& image) {
   return std::string(kSramDir) + "/" + name.string();
 }
 
+std::string UserFiles::stateNameFor(const std::filesystem::path& image, unsigned slot) {
+  if (slot < 1u || slot > kStateSlots) {
+    throw std::invalid_argument("a state is kept in a slot from 1 to " + std::to_string(kStateSlots) + ", not " +
+                                std::to_string(slot));
+  }
+  const std::string name = std::string(kStatesDir) + "/" + image.filename().stem().string() + "/" +
+                           std::to_string(slot) + kStateExtension;
+  checkName(name);
+  return name;
+}
+
 std::string chooseConfigPath(const std::string& flag, const UserFiles* files) {
   if (!flag.empty()) return flag;
   if (files == nullptr) return {};

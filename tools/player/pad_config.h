@@ -14,6 +14,7 @@
 // source is resolved here, into this tool's own vocabulary.
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -84,13 +85,55 @@ struct ChordName {
   [[nodiscard]] bool operator==(const ChordName&) const = default;
 };
 
+// The chords that work the console and the run, each a line of `[hotkeys]`: the
+// console's reset button; the pause, which stops the game and resumes it; the
+// machine's state saved to the slot standing and loaded from it; the next slot and
+// the previous one; and each of the ten slots chosen.
+enum class Hotkey : std::uint8_t {
+  Reset,
+  Pause,
+  SaveState,
+  LoadState,
+  NextSlot,
+  PreviousSlot,
+  Slot1,
+  Slot2,
+  Slot3,
+  Slot4,
+  Slot5,
+  Slot6,
+  Slot7,
+  Slot8,
+  Slot9,
+  Slot10,
+};
+inline constexpr std::size_t kHotkeyCount = 16;
+
+// Every hotkey, in the order above, which is the order the file writes them in.
+[[nodiscard]] const std::vector<Hotkey>& allHotkeys();
+// The hotkey's word in the file: `reset`, `pause`, `save state`, `load state`,
+// `next slot`, `previous slot`, `slot 1` to `slot 10`.
+[[nodiscard]] std::string_view hotkeyName(Hotkey hotkey) noexcept;
+// The hotkey's label in a row of the mapping: `Reset:`, `Save State:`, `Next Slot:`, `Slot 10:`.
+[[nodiscard]] std::string_view hotkeyTitle(Hotkey hotkey) noexcept;
+// The hotkey a word of the file names, in any case; nothing for a word that is none.
+[[nodiscard]] std::optional<Hotkey> hotkeyOfName(std::string_view word);
+// The slot Slot1 to Slot10 choose, 1 to 10; nothing for any other hotkey.
+[[nodiscard]] std::optional<unsigned> slotOf(Hotkey hotkey) noexcept;
+
 // The `[hotkeys]` section: the chords that work the console and the run, where the
-// other sections work a pad in one of the ports.
+// other sections work a pad in one of the ports. Each hotkey's chords and whether
+// the file gave its line, by `Hotkey`.
 struct HotkeySection {
-  std::vector<ChordName> reset;  // the console's reset button
-  bool resetGiven = false;
-  std::vector<ChordName> pause;  // stops the game and resumes it
-  bool pauseGiven = false;
+  std::array<std::vector<ChordName>, kHotkeyCount> chords{};
+  std::array<bool, kHotkeyCount> given{};
+
+  [[nodiscard]] std::vector<ChordName>& of(Hotkey hotkey) { return chords[static_cast<std::size_t>(hotkey)]; }
+  [[nodiscard]] const std::vector<ChordName>& of(Hotkey hotkey) const {
+    return chords[static_cast<std::size_t>(hotkey)];
+  }
+  [[nodiscard]] bool isGiven(Hotkey hotkey) const { return given[static_cast<std::size_t>(hotkey)]; }
+  void setGiven(Hotkey hotkey, bool line) { given[static_cast<std::size_t>(hotkey)] = line; }
 
   [[nodiscard]] bool operator==(const HotkeySection&) const = default;
 };
@@ -111,9 +154,10 @@ struct PadConfig {
 // with it, when a line does not read: an unknown section or key, a key given twice,
 // a button with no source, a phrase that names no place on a pad, a port that is
 // not `auto`, `1`, `2` or a socket `1a` to `2d` (`auto` under `[keyboard]`), two
-// sections pinning one port or socket, or a key under `[hotkeys]` that is neither
-// `reset` nor `pause`. A file that does not read refuses the run
-// before the window opens, the way a script that does not read does.
+// sections pinning one port or socket, or a key under `[hotkeys]` that is not one
+// of the sixteen `hotkeyName` words, which the refusal lists. A file that does not
+// read refuses the run before the window opens, the way a script that does not
+// read does.
 [[nodiscard]] std::optional<PadConfig> parsePadConfig(std::string_view text, std::string& error);
 
 // The file for a configuration, in the form the shipped default has: a header
@@ -139,7 +183,7 @@ struct PadConfig {
 // `defaults`, and any hotkey it does not name. These are the places the shipped
 // default reaches into a person's own file, so a one-section file is worth writing:
 // a file that says only what its author wanted changed still has a keyboard, still
-// has a pad, and still has its reset and pause chords.
+// has a pad, and still has a chord for every hotkey it does not name.
 void fillFrom(PadConfig& config, const PadConfig& defaults);
 
 // The mapping a pad gets: the plain `[gamepad]` section with this family's own
@@ -165,10 +209,12 @@ struct Chord {
   [[nodiscard]] bool operator==(const Chord&) const = default;
 };
 
-// The hotkeys as the application's own key ids.
+// The hotkeys as the application's own key ids, each hotkey's chords by `Hotkey`.
 struct HotkeyMap {
-  std::vector<Chord> reset;
-  std::vector<Chord> pause;
+  std::array<std::vector<Chord>, kHotkeyCount> chords{};
+
+  [[nodiscard]] std::vector<Chord>& of(Hotkey hotkey) { return chords[static_cast<std::size_t>(hotkey)]; }
+  [[nodiscard]] const std::vector<Chord>& of(Hotkey hotkey) const { return chords[static_cast<std::size_t>(hotkey)]; }
 };
 
 // Whether pressing `key` with exactly `modifiers` held is one of `chords`. The
@@ -179,7 +225,8 @@ struct HotkeyMap {
 // into Command for a Mac's keyboard and Control for any other. Nothing, with
 // `error` naming the key, for a name the application does not know, for a key
 // with no modifier that `keyboard` already gives to a button — one press would do
-// both — or for one chord given to both hotkeys.
+// both — or for one chord given to two hotkeys, which the refusal names:
+// `` `cmdorctrl+s` is both pause and save state ``.
 [[nodiscard]] std::optional<HotkeyMap> resolveHotkeys(
     const PadConfig& config, const KeyboardMap& keyboard, KeyboardKind kind,
     const std::function<std::optional<KeyId>(std::string_view)>& idFor, std::string& error);
