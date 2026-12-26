@@ -56,8 +56,8 @@ option(SNAGGLETOOTH_GPU_PPU "Compile the GPU PPU's shader into the library (need
 # -DSNAGGLETOOTH_C_API=ON. Switching it off leaves the static library exactly as it was.
 option(SNAGGLETOOTH_C_API "Build the C API, a shared library over the core" ${PROJECT_IS_TOP_LEVEL})
 
-# The core's sources: the static library below, and the C API's shared library, which compiles
-# them a second time.
+# The core's sources: the core's objects below, which the static library archives, and the C
+# API's shared library, which compiles them a second time.
 set(SNAGGLETOOTH_CORE_SOURCES
   src/version.cpp
   src/cpu65816.cpp
@@ -73,11 +73,22 @@ set(SNAGGLETOOTH_CORE_SOURCES
   src/gpu_ppu.cpp
   src/upd77c25.cpp
 )
-add_library(snaggletooth STATIC ${SNAGGLETOOTH_CORE_SOURCES})
+# The core's objects, compiled once: the static library below archives them, and the
+# player and Snaggles link them directly, ahead of their own objects, so the core's code
+# keeps its place in each program whatever the program's own code does.
+add_library(snaggletooth_core_objects OBJECT ${SNAGGLETOOTH_CORE_SOURCES})
+# The library a program of your own links: the core's objects as one archive. Its
+# requirements — the headers, C++20, the thread library — are what a consumer binds to.
+add_library(snaggletooth STATIC $<TARGET_OBJECTS:snaggletooth_core_objects>)
+set_target_properties(snaggletooth PROPERTIES LINKER_LANGUAGE CXX)
 add_library(snaggletooth::snaggletooth ALIAS snaggletooth)
 
+target_compile_features(snaggletooth_core_objects PUBLIC cxx_std_20)
+set_target_properties(snaggletooth_core_objects PROPERTIES CXX_EXTENSIONS OFF)
+target_include_directories(snaggletooth_core_objects PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+)
 target_compile_features(snaggletooth PUBLIC cxx_std_20)
-set_target_properties(snaggletooth PROPERTIES CXX_EXTENSIONS OFF)
 target_include_directories(snaggletooth PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
 )
@@ -85,16 +96,16 @@ if(SNAGGLETOOTH_GPU_PPU)
   include(shaders/SnaggletoothShaders.cmake)
   snaggletooth_find_shader_tools()
   # The three passes, each with the bindings its file declares.
-  snaggletooth_compile_shader(snaggletooth STEM ppu_sprites.comp
+  snaggletooth_compile_shader(snaggletooth_core_objects STEM ppu_sprites.comp
     SRC "${CMAKE_CURRENT_SOURCE_DIR}/shaders/ppu_sprites.comp.hlsl" STAGE comp
     INCLUDE "${CMAKE_CURRENT_SOURCE_DIR}/shaders" READONLY_BUFFERS 1)
-  snaggletooth_compile_shader(snaggletooth STEM ppu_tiles.comp
+  snaggletooth_compile_shader(snaggletooth_core_objects STEM ppu_tiles.comp
     SRC "${CMAKE_CURRENT_SOURCE_DIR}/shaders/ppu_tiles.comp.hlsl" STAGE comp
     INCLUDE "${CMAKE_CURRENT_SOURCE_DIR}/shaders" READONLY_BUFFERS 1)
-  snaggletooth_compile_shader(snaggletooth STEM ppu_pixels.comp
+  snaggletooth_compile_shader(snaggletooth_core_objects STEM ppu_pixels.comp
     SRC "${CMAKE_CURRENT_SOURCE_DIR}/shaders/ppu_pixels.comp.hlsl" STAGE comp
     INCLUDE "${CMAKE_CURRENT_SOURCE_DIR}/shaders" UNIFORMS 1 READONLY_BUFFERS 1 READWRITE_TEXTURES 1)
-  target_compile_definitions(snaggletooth PRIVATE SNAGGLETOOTH_GPU_PPU=1)
+  target_compile_definitions(snaggletooth_core_objects PRIVATE SNAGGLETOOTH_GPU_PPU=1)
 endif()
 # A machine built with SnesConfig::apuThread on runs the audio unit's cycles on a thread it
 # owns, so the library links the platform's thread library, and so does everything that links it.
@@ -104,9 +115,9 @@ target_link_libraries(snaggletooth PUBLIC Threads::Threads)
 # Warnings are errors on Snaggletooth's own targets only — never imposed on a parent build or
 # on fetched dependencies.
 if(MSVC)
-  target_compile_options(snaggletooth PRIVATE /W4 /WX)
+  target_compile_options(snaggletooth_core_objects PRIVATE /W4 /WX)
 else()
-  target_compile_options(snaggletooth PRIVATE -Wall -Wextra -Werror)
+  target_compile_options(snaggletooth_core_objects PRIVATE -Wall -Wextra -Werror)
 endif()
 
 # The C API: the core's sources compiled again, position-independent, with the C surface over
@@ -744,35 +755,65 @@ if((SNAGGLETOOTH_BUILD_PLAYER AND SNAGGLETOOTH_BUILD_TOOLS) OR SNAGGLETOOTH_BUIL
   # requests to close it counts: none of the three calls into SDL, and the suite compiles
   # them too. The panel over a stopped game is two files: its model and drawing over Dear
   # ImGui's core, which the panel's suite compiles, and the context over SDL's backends.
-  # The run itself is five more, which Snaggles compiles as well: its options, the game's
-  # session over the window, the game's side of the session, the thread that side runs
-  # on with the port that posts between the two, and how that thread is scheduled; the
-  # last three call into neither SDL nor Dear ImGui, and the suite compiles them too.
+  # The run itself is five more: its options, the game's session over the window, the
+  # game's side of the session, the thread that side runs on with the port that posts
+  # between the two, and how that thread is scheduled; the last three call into neither
+  # SDL nor Dear ImGui, and the suite compiles them too. The run's objects are compiled
+  # once and linked into both the player and Snaggles.
   set(SNAGGLETOOTH_PLAYER_RUN_SOURCES tools/player/run.cpp tools/player/run_options.cpp tools/player/game_loop.cpp
     tools/player/emulation_thread.cpp tools/player/thread_schedule.cpp tools/player/user_files.cpp
     tools/player/state_file.cpp tools/player/sha1.cpp tools/player/sdl_gpu_device.cpp tools/player/pause.cpp
     tools/player/close_requests.cpp tools/player/live_disasm.cpp tools/player/panel.cpp tools/player/panel_sdl.cpp)
+
+  # The compile settings of every object the player and Snaggles are linked from: the
+  # libraries whose headers the sources include, SDL's own main left out (the programs call
+  # SDL_SetMainReady before SDL_Init and keep a plain main() of their own), the warning bar,
+  # and outside a debug build on Linux each function and datum in a section of its own so
+  # the link drops what nothing reaches.
+  function(snaggletooth_player_object_settings target)
+    target_link_libraries(${target} PRIVATE
+      snaggletooth_player_fit snaggletooth_player_pads snaggletooth_video snaggletooth_imgui_sdl SDL3::SDL3)
+    target_compile_definitions(${target} PRIVATE SDL_MAIN_HANDLED)
+    if(MSVC)
+      target_compile_options(${target} PRIVATE /W4 /WX)
+    else()
+      target_compile_options(${target} PRIVATE -Wall -Wextra -Werror)
+    endif()
+    if(NOT APPLE AND NOT MSVC)
+      target_compile_options(${target} PRIVATE $<$<NOT:$<CONFIG:Debug>>:-ffunction-sections -fdata-sections>)
+    endif()
+  endfunction()
+
+  # The run's objects, compiled once and linked into both programs.
+  add_library(snaggletooth_player_run_objects OBJECT ${SNAGGLETOOTH_PLAYER_RUN_SOURCES})
+  snaggletooth_player_object_settings(snaggletooth_player_run_objects)
+
   if(SNAGGLETOOTH_BUILD_PLAYER AND SNAGGLETOOTH_BUILD_TOOLS)
-    add_executable(snes_player tools/player/snes_player_main.cpp ${SNAGGLETOOTH_PLAYER_RUN_SOURCES})
+    # The player's own object, and the player linked from objects alone, the core's first: a
+    # linker lays a program's code out in the order its objects are given and puts an archive's
+    # members after every object, so a program built from its own objects and the core's archive
+    # moves the core's code whenever its own code grows or shrinks. With the core's objects
+    # named first the core's code sits at the front of the program and the player's follows it.
+    # The order holds under the Makefile, Ninja and Visual Studio generators alike only when the
+    # executable compiles nothing itself: the Makefile generator puts a target's own objects
+    # ahead of every object library it names.
+    add_library(snes_player_objects OBJECT tools/player/snes_player_main.cpp)
+    snaggletooth_player_object_settings(snes_player_objects)
+    add_executable(snes_player
+      $<TARGET_OBJECTS:snaggletooth_core_objects>
+      $<TARGET_OBJECTS:snaggletooth_player_run_objects>
+      $<TARGET_OBJECTS:snes_player_objects>)
+    set_target_properties(snes_player PROPERTIES LINKER_LANGUAGE CXX)
     # The pad library reaches the cartridge tools publicly, which reach the .spc tooling
     # and so the WAV writer; the player takes all of it through that one link. Naming any
     # of them again is a duplicate the Apple linker reports.
     target_link_libraries(snes_player PRIVATE
       snaggletooth_player_fit snaggletooth_player_pads snaggletooth_video snaggletooth_imgui_sdl SDL3::SDL3)
-    # SDL_MAIN_HANDLED stops SDL's headers redefining main; the tool calls SDL_SetMainReady
-    # before SDL_Init, so it keeps a plain main() of its own.
-    target_compile_definitions(snes_player PRIVATE SDL_MAIN_HANDLED)
-    if(MSVC)
-      target_compile_options(snes_player PRIVATE /W4 /WX)
-    else()
-      target_compile_options(snes_player PRIVATE -Wall -Wextra -Werror)
-    endif()
     # Outside a debug build the player drops the code nothing reaches and carries no local
     # symbols, as Snaggles does.
     if(APPLE)
       target_link_options(snes_player PRIVATE $<$<NOT:$<CONFIG:Debug>>:-Wl,-dead_strip -Wl,-x>)
     elseif(NOT MSVC)
-      target_compile_options(snes_player PRIVATE $<$<NOT:$<CONFIG:Debug>>:-ffunction-sections -fdata-sections>)
       target_link_options(snes_player PRIVATE $<$<NOT:$<CONFIG:Debug>>:-Wl,--gc-sections -s>)
     endif()
 
@@ -788,9 +829,9 @@ if((SNAGGLETOOTH_BUILD_PLAYER AND SNAGGLETOOTH_BUILD_TOOLS) OR SNAGGLETOOTH_BUIL
     endif()
   endif()
 
-  # Snaggles, the emulator: the player's run under menus, settings and recent games. It
-  # compiles the player's run sources directly, as the player does, beside its own; the Mac's
-  # menu bar is AppKit's, in Objective-C++.
+  # Snaggles, the emulator: the player's run under menus, settings and recent games. It is
+  # linked from the core's objects, the run's and its own; the Mac's menu bar is AppKit's, in
+  # Objective-C++.
   if(SNAGGLETOOTH_BUILD_SNAGGLES)
     set(SNAGGLES_SOURCES tools/snaggles/snaggles_main.cpp tools/snaggles/app.cpp tools/snaggles/settings.cpp
       tools/snaggles/settings_view.cpp tools/snaggles/mapping_view.cpp tools/snaggles/menu.cpp tools/snaggles/dialogs.cpp
@@ -811,22 +852,26 @@ if((SNAGGLETOOTH_BUILD_PLAYER AND SNAGGLETOOTH_BUILD_TOOLS) OR SNAGGLETOOTH_BUIL
     else()
       list(APPEND SNAGGLES_SOURCES tools/snaggles/menu_linux.cpp tools/snaggles/held_linux.cpp)
     endif()
-    add_executable(snaggles ${SNAGGLES_SOURCES} ${SNAGGLETOOTH_PLAYER_RUN_SOURCES})
-    target_link_libraries(snaggles PRIVATE
-      snaggletooth_player_fit snaggletooth_player_pads snaggletooth_video snaggletooth_imgui_sdl SDL3::SDL3)
-    target_compile_definitions(snaggles PRIVATE SDL_MAIN_HANDLED)
     if(APPLE)
       set_source_files_properties(tools/snaggles/menu_mac.mm tools/snaggles/dialogs_mac.mm
         tools/snaggles/held_mac.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+    endif()
+    # Snaggles's own objects, and Snaggles linked from objects alone, the core's first, as the
+    # player is.
+    add_library(snaggles_objects OBJECT ${SNAGGLES_SOURCES})
+    snaggletooth_player_object_settings(snaggles_objects)
+    add_executable(snaggles
+      $<TARGET_OBJECTS:snaggletooth_core_objects>
+      $<TARGET_OBJECTS:snaggletooth_player_run_objects>
+      $<TARGET_OBJECTS:snaggles_objects>)
+    set_target_properties(snaggles PROPERTIES LINKER_LANGUAGE CXX)
+    target_link_libraries(snaggles PRIVATE
+      snaggletooth_player_fit snaggletooth_player_pads snaggletooth_video snaggletooth_imgui_sdl SDL3::SDL3)
+    if(APPLE)
       target_link_libraries(snaggles PRIVATE "-framework AppKit")
     elseif(WIN32)
       # The window is subclassed to catch its menu's commands.
       target_link_libraries(snaggles PRIVATE comctl32)
-    endif()
-    if(MSVC)
-      target_compile_options(snaggles PRIVATE /W4 /WX)
-    else()
-      target_compile_options(snaggles PRIVATE -Wall -Wextra -Werror)
     endif()
     # Outside a debug build Snaggles drops the code nothing reaches and carries no local
     # symbols. MSVC's release link already drops unreferenced code and keeps its symbols in a
@@ -834,7 +879,6 @@ if((SNAGGLETOOTH_BUILD_PLAYER AND SNAGGLETOOTH_BUILD_TOOLS) OR SNAGGLETOOTH_BUIL
     if(APPLE)
       target_link_options(snaggles PRIVATE $<$<NOT:$<CONFIG:Debug>>:-Wl,-dead_strip -Wl,-x>)
     elseif(NOT MSVC)
-      target_compile_options(snaggles PRIVATE $<$<NOT:$<CONFIG:Debug>>:-ffunction-sections -fdata-sections>)
       target_link_options(snaggles PRIVATE $<$<NOT:$<CONFIG:Debug>>:-Wl,--gc-sections -s>)
     endif()
 
