@@ -278,6 +278,7 @@ void Snes::enableHdma(std::uint8_t channels) {
                                 ~state_.hdmaEnded);
   const bool running = state_.hdmaen != 0u;
   state_.hdmaen = channels;
+  dropSchedule();  // the line's HDMA triggers are dated from the channels enabled
   // The vertical blank has no lines left to join: every channel is already out for the
   // frame, and the frame beginning after it hands each one its table afresh.
   if (joining == 0u || state_.inVblank) return;
@@ -290,6 +291,9 @@ void Snes::enableHdma(std::uint8_t channels) {
 }
 
 void Snes::hdmaCycle() {
+  // The event changes the channels still delivering, so the tick that closes it
+  // works the schedule out again.
+  dropSchedule();
   std::uint32_t cost = kHdmaOverhead;
 
   if (state_.hdmaIniting) {
