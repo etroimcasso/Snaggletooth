@@ -110,12 +110,14 @@ constexpr std::uint64_t kNoLineEvent = ~std::uint64_t{0};
 // is raised at H = 274 and lowered again at H = 1 of the line that follows, on every
 // line of the frame; the frame's parity toggles at H = 1 of its first line; vertical
 // blank's own line raises the NMI flag at H = 0.5 and hands the sprite table back at
-// H = 10; and each visible line delivers its HDMA at dot 278.
+// H = 10; and each visible line delivers its HDMA at dot 278, the frame's first line
+// having initialized it at dot 6.
 constexpr std::uint16_t kHblankClear = 4u;
 constexpr std::uint16_t kHblankSet = 1096u;
 constexpr std::uint16_t kFieldToggle = 4u;
 constexpr std::uint16_t kNmiFlagOffset = 2u;
 constexpr std::uint16_t kOamReloadOffset = 40u;
+constexpr std::uint16_t kHdmaInitialize = 24u;
 constexpr std::uint16_t kHdmaDeliver = 1112u;
 
 // The picture the chip draws, kFirstPictureDot to kLastPictureDot of every line the
@@ -331,6 +333,9 @@ Snes::Snes(Snes&& moved) noexcept
       raster_(std::move(moved.raster_)),
       derived_(std::move(moved.derived_)),
       lineEventsFrom_(moved.lineEventsFrom_),
+      quietUntil_(moved.quietUntil_),
+      linesDirty_(moved.linesDirty_),
+      reportsOwed_(moved.reportsOwed_),
       frameFinished_(moved.frameFinished_),
       timelineFinished_(moved.timelineFinished_),
       timelineObserver_(moved.timelineObserver_),
@@ -426,6 +431,8 @@ void Snes::load() {
   dropLines();
   if (timeline_) dropTimeline();
   lineEventsFrom_ = 0u;
+  dropSchedule();
+  linesDirty_ = true;  // the interrupt lines are driven below; the first cycle drives them again
   // No host's call is on the stack of the machine that begins here, whatever a
   // throw from one left behind.
   insideCycle_ = false;
@@ -554,9 +561,16 @@ void Snes::closeCycle() {
   // to that thread, which runs it beside the console. The share is counted by
   // subtraction: a cycle owes at most one audio cycle, and an HDMA event, one cycle
   // costing the whole event, a handful.
-  settleTimer();
-  cpu_.setNmiLine((state_.nmitimen & 0x80u) != 0u && state_.vblankNmi);
-  cpu_.setIrqLine(state_.timeup);
+  //
+  // The timer and the lines are settled only in a cycle where an input to them
+  // moved: a timer crossing, NMITIMEN, the NMI flag or TIMEUP. In any other cycle
+  // the lines already hold the levels the same inputs give.
+  if (linesDirty_) {
+    settleTimer();
+    cpu_.setNmiLine((state_.nmitimen & 0x80u) != 0u && state_.vblankNmi);
+    cpu_.setIrqLine(state_.timeup);
+    linesDirty_ = false;
+  }
   state_.master += lastCost_;
   state_.apuPhase += lastCost_ * apuNum_;
   std::uint64_t apuCycles = 0;
@@ -704,18 +718,25 @@ void Snes::deliverReports() {
   // register file is written back first, so state() inside a report — or after
   // one that threw — is the machine at this cycle's end. Each flag clears before
   // its report, so a report that throws is not made again, and the one after it
-  // is made at the end of the next cycle.
+  // is made at the end of the next cycle. reportsOwed_ follows the flags each time
+  // one clears.
   sync();
+  const auto owed = [this]() noexcept {
+    reportsOwed_ = frameFinished_ || timelineFinished_ || saveFinished_;
+  };
   if (frameFinished_) {
     frameFinished_ = false;
+    owed();
     deliverFrame();
   }
   if (timelineFinished_) {
     timelineFinished_ = false;
+    owed();
     deliverTimeline();
   }
   if (saveFinished_) {
     saveFinished_ = false;
+    owed();
     deliverSave();
   }
 }
@@ -1094,7 +1115,10 @@ void Snes::routeWriteRaw(std::uint32_t address, std::uint8_t value, std::uint8_t
         // $2133's interlace bit sets the line's length and the frame's, which the
         // timer's dot 153 is dated from. The picture thread is handed the write at
         // the position the beam holds here, every dot up to it drawn.
-        if (offset == 0x2133u) lineEventsFrom_ = 0u;
+        if (offset == 0x2133u) {
+          lineEventsFrom_ = 0u;
+          dropSchedule();
+        }
         const PpuInputs pins = ppuInputs();
         // A write inside the line's picture dots to something they read is what the
         // line being drawn here depends on; the picture thread marks its own as it
@@ -1902,6 +1926,7 @@ void Snes::crossLine(std::uint64_t lineStart, std::uint64_t from, std::uint64_t 
       // enabled: a read of $4210 in this same cycle sees the flag and clears it,
       // and the NMI is taken all the same, at the end of the instruction.
       state_.vblankNmi = true;
+      linesDirty_ = true;
       if ((state_.nmitimen & 0x80u) != 0u) cpu_.setNmiLine(true);
     }
     if (passed(lineStart + kOamReloadOffset)) Ppu{state_.ppu, derived_}.beginVblank();
@@ -1919,8 +1944,12 @@ void Snes::crossLine(std::uint64_t lineStart, std::uint64_t from, std::uint64_t 
   if (!timer.quietDot && passed(timer.h)) {
     timerHPoint_ = true;
     if (timer.onTimerLine) timerHPointOnVLine_ = true;
+    linesDirty_ = true;
   }
-  if (timer.onTimerLine && passed(timer.zero)) timerZeroOnVLine_ = true;
+  if (timer.onTimerLine && passed(timer.zero)) {
+    timerZeroOnVLine_ = true;
+    linesDirty_ = true;
+  }
 
   // The refresh: the cycle whose tick reaches the point finishes on its own time, and
   // the pause runs before the next one. The pause holds the core whatever it is doing,
@@ -2220,6 +2249,7 @@ void Snes::advanceLine(std::uint64_t lineStart) noexcept {
   if (state_.vpos == 0u) {
     state_.inVblank = false;     // the frame begins in the picture
     state_.vblankNmi = false;    // and the NMI flag clears with it
+    linesDirty_ = true;
     // The new frame re-initializes HDMA at line 0, and everything the last frame's
     // channels stood on is the last frame's. The clearing happens here rather than in
     // the initialization itself because a frame that begins with $420C empty holds no
@@ -2253,6 +2283,7 @@ void Snes::advanceLine(std::uint64_t lineStart) noexcept {
     }
     if (frameObserver_ != nullptr) {
       frameFinished_ = true;
+      reportsOwed_ = true;
       frameField_ = state_.field;
       if (!ppuThreaded_) finishPicture();
       framePictureLines_ = static_cast<std::uint16_t>(state_.vpos - 1u);
@@ -2260,6 +2291,7 @@ void Snes::advanceLine(std::uint64_t lineStart) noexcept {
     // The frame's timeline is finished here by the side that draws, as its width is.
     if (recordsTimeline_) [[unlikely]] {
       timelineFinished_ = true;
+      reportsOwed_ = true;
       if (!ppuThreaded_) finishTimeline(state_.ppu, state_.vpos, state_.field);
     }
     // A frame that changed the save window is owed a report. The reports are made
@@ -2273,6 +2305,7 @@ void Snes::advanceLine(std::uint64_t lineStart) noexcept {
     if (saveObserver_ != nullptr && saveChanged_) {
       saveChanged_ = false;
       saveFinished_ = true;
+      reportsOwed_ = true;
     }
   }
 
@@ -2288,13 +2321,28 @@ void Snes::tickVideo(std::uint32_t cost) {
     --state_.mathClocks;
     if (state_.mathClocks == 0u) commitMath();
   }
-  // Advance the beam by the cycle's master cost, one line's share at a time, so every
-  // event the span passes is placed at its own master offset. The line's events come
-  // first, then the line's end hands the beam to the next one.
+
+  // The timer's points this cycle crosses, none yet.
   timerHPoint_ = false;
   timerHPointOnVLine_ = false;
   timerZeroOnVLine_ = false;
 
+  // A span that ends before the first point at which the line's events, its end, an
+  // HDMA trigger or an auto-read clock can act passes none of them: the beam moves
+  // inside the line, and the sprite pass and the drawing cover its dots as below.
+  // quietUntil_ is 0 while it is not known, which no span ends before.
+  if (state_.master + cost < quietUntil_) {
+    const std::uint64_t lineStart = state_.master - state_.hpos;
+    const std::uint64_t end = state_.master + cost;
+    rangeSpan(lineStart, end);
+    if (!ppuThreaded_ && !cache_->pending) drawSpan(lineStart, state_.master, end);
+    state_.hpos = static_cast<std::uint16_t>(end - lineStart);
+    return;
+  }
+
+  // Advance the beam by the cycle's master cost, one line's share at a time, so every
+  // event the span passes is placed at its own master offset. The line's events come
+  // first, then the line's end hands the beam to the next one.
   std::uint64_t at = state_.master;
   const std::uint64_t end = at + cost;
   std::uint64_t lineStart = at - state_.hpos;
@@ -2332,7 +2380,7 @@ void Snes::tickVideo(std::uint32_t cost) {
   // beam passes dot 6 of line 0, and a delivery as it passes dot 278 of every line the
   // picture still owns. Triggering only marks the event pending; it runs on the next
   // machine cycle, so it preempts a general-purpose DMA at a whole byte.
-  if (!state_.hdmaInited && state_.vpos == 0u && state_.hpos >= 24u &&
+  if (!state_.hdmaInited && state_.vpos == 0u && state_.hpos >= kHdmaInitialize &&
       state_.hdmaen != 0u) {
     state_.hdmaInited = true;
     state_.hdmaRunPending = true;
@@ -2344,6 +2392,33 @@ void Snes::tickVideo(std::uint32_t cost) {
     state_.hdmaRunPending = true;
     state_.hdmaIniting = false;
   }
+
+  quietUntil_ = quietPoint(end);
+}
+
+std::uint64_t Snes::quietPoint(std::uint64_t end) const noexcept {
+  // The first of every point the full tick tests, under the condition that lets
+  // each act, from the state the tick leaves. A trigger whose point the beam has
+  // already passed is owed at the next tick, and its point, behind the beam, keeps
+  // every span from being quiet until it fires. Where the line's earliest event
+  // is not known, lineEventsFrom_ is 0 and so is the first of them.
+  const std::uint64_t lineStart = end - state_.hpos;
+  std::uint64_t next = lineEventsFrom_;
+  const auto consider = [&next](std::uint64_t point) noexcept {
+    if (point < next) next = point;
+  };
+  consider(lineStart + lineLength());
+  if (state_.vpos == 0u && !state_.hdmaInited && state_.hdmaen != 0u) {
+    consider(lineStart + kHdmaInitialize);
+  }
+  if (!state_.hdmaLineFired && !state_.inVblank && (state_.hdmaActive & state_.hdmaen) != 0u) {
+    consider(lineStart + kHdmaDeliver);
+  }
+  if (autoJoypadBusy()) {
+    consider(state_.autoJoyStart + kAutoJoyStrobe +
+             (static_cast<std::uint64_t>(state_.autoJoyClocked) + 1u) * kAutoJoyBit);
+  }
+  return next;
 }
 
 void Snes::commitMath() noexcept {
@@ -2431,21 +2506,30 @@ std::uint8_t Snes::cpuRegValue(std::uint16_t offset) const noexcept {
 std::uint8_t Snes::readCpuReg(std::uint16_t offset) {
   const std::uint8_t v = cpuRegValue(offset);
   // Reading RDNMI or TIMEUP acknowledges its flag.
-  if (offset == 0x4210) state_.vblankNmi = false;
-  if (offset == 0x4211) state_.timeup = false;
+  if (offset == 0x4210) {
+    state_.vblankNmi = false;
+    linesDirty_ = true;
+  }
+  if (offset == 0x4211) {
+    state_.timeup = false;
+    linesDirty_ = true;
+  }
   return latch(v);
 }
 
 void Snes::writeCpuReg(std::uint16_t offset, std::uint8_t value) {
   // The H/V timer's points, the auto-read's start and an owed counter latch are dated
-  // from these registers, so the line's earliest event is worked out again.
+  // from these registers, so the line's earliest event and the schedule are worked
+  // out again.
   if (offset == 0x4200u || offset == 0x4201u || (offset >= 0x4207u && offset <= 0x420Au)) {
     lineEventsFrom_ = 0u;
+    dropSchedule();
   }
   switch (offset) {
     case 0x4200:  // NMITIMEN: NMI enable, H/V IRQ mode, auto-joypad enable
       if (((value >> 4) & 3u) == 0u) state_.timeup = false;  // disabling the IRQ acknowledges it
       state_.nmitimen = value;
+      linesDirty_ = true;
       return;
     case 0x4201: {  // WRIO: the I/O port; its top bit falling latches the PPU's counters
       const bool fell = (state_.wrio & 0x80u) != 0u && (value & 0x80u) == 0u;
@@ -2486,7 +2570,10 @@ void Snes::writeCpuReg(std::uint16_t offset, std::uint8_t value) {
     case 0x420B: triggerDma(value); return;             // start a general-purpose DMA on each selected channel
     case 0x420C: enableHdma(value); return;             // enable HDMA on the selected channels
     case 0x420D: state_.memsel = static_cast<std::uint8_t>(value & 1u); return;
-    case 0x4211: state_.timeup = false; return;  // TIMEUP: a write acknowledges the flag as a read does
+    case 0x4211:  // TIMEUP: a write acknowledges the flag as a read does
+      state_.timeup = false;
+      linesDirty_ = true;
+      return;
     default: return;  // the other read-only ports ignore writes
   }
 }

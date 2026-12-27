@@ -1444,8 +1444,9 @@ class Snes {
   void observedCycle();
 
   // The master cycles the refresh holds the CPU off the bus, spent a fast cycle at a
-  // time, and what every cycle ends with: the timer's crossing settled, the interrupt
-  // lines driven, the master counter advanced and the audio machine paced.
+  // time, and what every cycle ends with: the timer's crossing settled and the
+  // interrupt lines driven, in a cycle where their inputs moved (linesDirty_), the
+  // master counter advanced and the audio machine paced.
   void refreshCycle();
   void closeCycle();
 
@@ -1453,8 +1454,16 @@ class Snes {
   // event its line carries, the H/V timer's trigger points, the arithmetic unit, and
   // the auto-joypad window. It runs before the cycle's memory access resolves, so a
   // register read sees the event it shares the cycle with. Called exactly once per
-  // cycle.
+  // cycle. A span that ends before quietUntil_ passes none of the line's events,
+  // its end, an HDMA trigger or an auto-read clock, and takes the beam, the
+  // arithmetic unit, the sprite pass and the drawing alone; every other span tests
+  // them all and works quietUntil_ out again.
   void tickVideo(std::uint32_t cost);
+  // quietUntil_ from the state as it stands at the end of a tick whose span ended at
+  // `end`: 0 where the line's earliest event is not known.
+  [[nodiscard]] std::uint64_t quietPoint(std::uint64_t end) const noexcept;
+  // Drops quietUntil_, so the next tick tests the line and works it out again.
+  void dropSchedule() noexcept { quietUntil_ = 0u; }
 
   // Resolves the picture's pixels for the visible dots the master-cycle span
   // (`fromHpos`, `toHpos`] of the line `in` names passed, over the chip `ppu`: the
@@ -1510,10 +1519,11 @@ class Snes {
   // Makes the frame, timeline and save reports the cycle just closed owes, after writing
   // the register file back. Called at the end of machineCycle, outside the
   // cycle, and from nowhere else: the line that finishes a frame cannot be left
-  // half done, and a host's report may throw. The test is made here, in every
-  // cycle; the reports, owed once a frame, are made out of line by deliverReports.
+  // half done, and a host's report may throw. The test, one byte, is made here, in
+  // every cycle; the reports, owed once a frame, are made out of line by
+  // deliverReports.
   void deliverFinished() {
-    if (frameFinished_ || timelineFinished_ || saveFinished_) [[unlikely]] deliverReports();
+    if (reportsOwed_) [[unlikely]] deliverReports();
   }
   void deliverReports();
   // Hands the finished picture to the frame observer: the rows the frame's own
@@ -1878,7 +1888,7 @@ class Snes {
   bool videoAdvanced_ = false;       // whether this cycle's access already ticked the machine's events
   // The H/V timer's points the cycle in progress crossed, which the mode as the cycle
   // ends decides between. They belong to the cycle, not to the machine, so a snapshot
-  // does not carry them.
+  // does not carry them. Every tick clears them as it begins.
   bool timerHPoint_ = false;         // the H point, on whatever line
   bool timerHPointOnVLine_ = false;  // the H point, on the line VTIME names
   bool timerZeroOnVLine_ = false;    // the H = 0 point, on that line
@@ -1911,8 +1921,28 @@ class Snes {
   // passed: 0 while it is not known, the largest value when the line holds no more.
   // Worked out from the state and no part of it, like the picture's derived view: a
   // restore drops it, and so do the line's end and a write to $4200, $4201,
-  // $4207-$420A or $2133, the registers the line's events are dated from.
+  // $4207-$420A or $2133, the registers the line's events are dated from. It is one
+  // of the points quietUntil_ is the first of.
   std::uint64_t lineEventsFrom_ = 0;
+  // The first master cycle at which anything but time passing can happen on the
+  // beam's side: the first of lineEventsFrom_, the line's end, the HDMA
+  // initialization point while line 0 still owes it, the HDMA delivery point while
+  // the line still owes one, and the auto-read's next clock while it is busy. A
+  // tick whose span ends before it moves the beam, steps the arithmetic unit, and
+  // runs the sprite pass and the drawing for the dots it covers, and tests nothing
+  // else. 0 while it is not known; every tick that tests the line works it out
+  // again. Worked out from the state and no part of it: a restore and a reset drop
+  // it, as do the writes that drop lineEventsFrom_, a write to $420C and every HDMA
+  // event.
+  std::uint64_t quietUntil_ = 0;
+  // The interrupt lines' inputs — NMITIMEN, the NMI flag, TIMEUP and the timer's
+  // crossings — moved since the lines were last driven from them, so the cycle's end
+  // drives them again. Set where each input moves; with it clear the lines already
+  // hold what those inputs give. A restore and a reset set it.
+  bool linesDirty_ = true;
+  // A frame, timeline or save report is owed: whether any of the three flags below
+  // is set, kept equal to them wherever one moves, so a cycle's end tests one byte.
+  bool reportsOwed_ = false;
   bool frameFinished_ = false;     // the frame's vertical blank began this cycle
   bool timelineFinished_ = false;  // and the frame's timeline is owed its report
   PpuTimelineObserver* timelineObserver_ = nullptr;  // handed every finished frame's timeline; none by default
