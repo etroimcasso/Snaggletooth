@@ -1407,35 +1407,78 @@ TEST_F(PlayerLiveDisassembly, ANewTreeBeginsOnlyWhenTheRunHasFoundMore) {
   LiveOptions options = quiet();
   options.treeIntervalNanos = 20'000'000;  // a look every 20 ms
   Plan plan;
-  plan.cycles = 30u * kFrame;
-  std::size_t treesWhileIdle = 0;
-  plan.afterEachRun = [&](LiveDisassembly& live, std::uint64_t master) {
-    if (master >= 20u * kFrame && treesWhileIdle == 0u) {
-      // Let the thread look several times with nothing new found.
-      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
-      while (live.status().trees == 0u && std::chrono::steady_clock::now() < deadline) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  plan.cycles = 20u * kFrame;
+  std::optional<std::size_t> treesBegunWhileIdle;
+  // The run plays the records of every run of the game but the newest, which it
+  // takes up with the run after it: `handed` is where the game stood one run back.
+  std::uint64_t handed = 0;
+  std::uint64_t newest = 0;
+  plan.afterEachRun = [&](LiveDisassembly& live, std::uint64_t) {
+    handed = newest;
+    newest = live.status().buffer.hostMaster;
+  };
+  plan.playOn = [&](LiveDisassembly& live) {
+    // The game holds at its twentieth frame, and the run's threads play all
+    // they were handed. A look of all of it either finds nothing the newest
+    // tree lacks or makes a tree of it, and the look after that one finds
+    // nothing new; the wait is for a look of all of it that made no tree. A
+    // look under way as the run catches up may have taken a part of it, so the
+    // look that counts is the second one after.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    std::optional<std::uint64_t> from;
+    std::size_t treesAt = 0;
+    for (;;) {
+      const LiveStatus s = live.status();
+      if (s.work == Work::Watching) {
+        if (!from && s.buffer.playedMaster == handed) {
+          from = s.looks;
+          treesAt = s.trees;
+        } else if (from && s.looks >= *from + 2u) {
+          if (s.trees == treesAt) break;
+          from = s.looks;
+          treesAt = s.trees;
+        }
       }
-      // A look every 20 ms for a second, and none begins a tree.
-      const auto idleUntil = std::chrono::steady_clock::now() + std::chrono::seconds(1);
-      while (std::chrono::steady_clock::now() < idleUntil) {
-        EXPECT_EQ(live.status().work, Work::Watching) << "a look with nothing new found began a tree";
-        if (live.status().work != Work::Watching) break;
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      if (std::chrono::steady_clock::now() >= deadline) {
+        ADD_FAILURE() << "no look of the whole run within a minute: played " << s.buffer.playedMaster << " of "
+                      << handed << ", " << s.looks << " looks";
+        return false;
       }
-      treesWhileIdle = live.status().trees;
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
+    // A look every 20 ms for a second, and none begins a tree.
+    const LiveStatus before = live.status();
+    const auto idleUntil = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    while (std::chrono::steady_clock::now() < idleUntil) {
+      EXPECT_EQ(live.status().work, Work::Watching) << "a look with nothing new found began a tree";
+      if (live.status().work != Work::Watching) break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    const LiveStatus after = live.status();
+    EXPECT_GT(after.looks, before.looks) << "the thread went on looking";
+    treesBegunWhileIdle = after.trees - before.trees;
+    return false;
   };
   Lines lines;
   const Played played = play(idle, root_ / "live", options, hooksInto(lines), plan);
   ASSERT_TRUE(played.closing.has_value()) << played.error;
-  EXPECT_EQ(treesWhileIdle, 1u) << "the looks after the first found nothing new";
+  ASSERT_TRUE(treesBegunWhileIdle.has_value());
+  EXPECT_EQ(*treesBegunWhileIdle, 0u) << "the looks after a tree of the whole run found nothing new";
 
-  // The moving cartridge finds more frame after frame: a tree in the middle,
-  // then another once more is found.
+  // The moving cartridge finds its transfers at reset and its handler's at the
+  // first vertical blank. The game holds after its first quarter frame until the
+  // thread has begun a tree, which is then of a run short of that blank: a tree
+  // in the middle, then another once the run finds the handler's.
   std::filesystem::remove_all(root_ / "live");
   Plan moving;
   moving.cycles = 2u * kFrame;
+  moving.afterEachRun = [](LiveDisassembly& live, std::uint64_t) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    while (live.status().trees == 0u && live.status().work != Work::Tree &&
+           std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+  };
   moving.playOn = [](LiveDisassembly& live) { return live.status().trees < 2u; };
   LiveOptions often = quiet();
   often.treeIntervalNanos = 0;

@@ -166,6 +166,7 @@ struct LiveStatus {
   std::size_t stepNumber = 0;
   std::size_t stepsTotal = 0;
   std::size_t trees = 0;                          // trees written so far
+  std::uint64_t looks = 0;                        // the looks at the run the thread has finished, each one a tree made or nothing new found
   std::optional<TreeSummary> lastTree;            // the last of them, as its `tree:` line counts it
   std::uint64_t ceiling = 0;                      // the two ceilings together
   std::uint64_t resumeLevel = 0;

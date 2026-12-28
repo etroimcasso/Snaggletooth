@@ -237,6 +237,7 @@ struct LiveDisassembly::Impl {
   std::string step;  // what a tree being made is at, empty otherwise
   TreeSteps treeSteps;  // that tree's steps beside the last written tree's
   std::size_t trees = 0;
+  std::uint64_t looks = 0;      // the looks at the run the thread has finished
   std::size_t records = 0;      // the run records under `runs/` when the session began
   std::size_t recordsRead = 0;  // of those, the ones decompressed so far
   // The close's steps in order, made at the first look at the close, and how
@@ -803,11 +804,14 @@ struct LiveDisassembly::Impl {
         const std::uint64_t playedMaster = run->progress().playedMaster;
         noteFull();
         const Found found = foundIn(observation);
-        if (last && *last == found) continue;
-        if (makeTree(std::move(observation), notes, playedMaster, false)) last = found;
+        if (!last || !(*last == found)) {
+          if (makeTree(std::move(observation), notes, playedMaster, false)) last = found;
+        }
       } catch (const std::exception& e) {
         always(e.what());
       }
+      std::lock_guard counted(mutex);
+      ++looks;
     }
     close();
   }
@@ -1189,6 +1193,7 @@ LiveStatus LiveDisassembly::status() const {
     s.step = i.step;
     s.treeSecondsLeft = i.treeSteps.secondsLeft(steadyNanos());
     s.trees = i.trees;
+    s.looks = i.looks;
     s.lastTree = i.lastSummary;
     s.records = i.records;
     s.recordsRead = i.recordsRead;
