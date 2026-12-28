@@ -1953,13 +1953,18 @@ TEST_F(PlayerLiveDisassembly, ASecondSessionsFirstTreeHoldsWhatOnlyTheFirstSessi
     while (!looked && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
   };
   Work seenWork = Work::Watching;
-  again.afterEachRun = [&](LiveDisassembly& live, std::uint64_t) {
+  // The game's thread looks after each run of the game and on each pass of a
+  // stop: the session opens with the game stopped, and the reading may begin
+  // before the first run's look or after it, inside that stop.
+  const auto lookWhileReading = [&](LiveDisassembly& live) {
     if (!reading || looked) return;
     const LiveStatus status = live.status();
     seenWork = status.work;
     readingStep = status.step;
     looked = true;
   };
+  again.afterEachRun = [&](LiveDisassembly& live, std::uint64_t) { lookWhileReading(live); };
+  again.eachStopPass = [&](LiveDisassembly& live, Stopped, unsigned) { lookWhileReading(live); };
   const Played third = play(rom, root_ / "live", quiet(), hooksInto(lines, {}, step), again);
   EXPECT_TRUE(seenWork == Work::Records) << "the status says the records are being read";
   EXPECT_EQ(readingStep.rfind("decompressing runs/0001.snagrun.zst (", 0), 0u) << readingStep;
