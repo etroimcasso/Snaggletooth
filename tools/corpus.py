@@ -149,6 +149,7 @@ ENUMERATION_NOTES = [
     ("no bounded input", "no input every path bounds; not run"),
     ("an input no path reads", "read on none before it is written; not an input"),
     ("not entered by the second run", "the run did not enter it; nothing run"),
+    ("an input written before it is read", "written before it is read; not run"),
     ("did not return", "cycles; not lifted"),
     ("wrote outside the footprint", "outside what the run saw the routine write; not lifted"),
     ("wrote a new register", "a register the run never saw the routine write; not lifted"),

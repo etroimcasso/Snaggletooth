@@ -754,7 +754,7 @@ TEST_F(RomValues, ARoutineNotEnteredIsNotedAndOneNeverHandedIsNot) {
   const Toolkit toolkit = toolkitOf(rom, kCycles, script);
   const PlannedRoutine never{.address = 0x00FFF0u,
                              .label = "sub_00FFF0",
-                             .inputs = {EnumerationInput{.reg = InputRegister::X, .bits = 8, .values = {0u, 1u}}}};
+                             .inputs = {EnumerationInput{.reg = InputRegister::X, .bits = 8, .values = {0u, 1u}, .memory = std::nullopt}}};
   EnumerationPlan handed = toolkit.plan;
   handed.routines.push_back(never);
   const Values reference = secondRun(rom, kCycles, script, handed, toolkit.first);
@@ -819,7 +819,7 @@ TEST_F(RomValues, AValuesRunReadsTheSessionsPads) {
   EnumerationPlan plan{.routines = {PlannedRoutine{
                            .address = 0x008100u,
                            .label = "sub_008100",
-                           .inputs = {EnumerationInput{.reg = InputRegister::X, .bits = 8, .values = {0u, 1u}}}}},
+                           .inputs = {EnumerationInput{.reg = InputRegister::X, .bits = 8, .values = {0u, 1u}, .memory = std::nullopt}}}},
                        .recordedClasses = std::vector<std::uint16_t>(0x20000u, 0u)};
   plan.recordedClasses[0x20u] = 1u;
   plan.recordedClasses[0x21u] = 1u;
@@ -914,12 +914,12 @@ TEST(RomValuesPads, AValuesPadsAreToldBeforeItsFirstStepAndAfterEach) {
                                   .entryS = machine.state().cpu.s,
                                   .frame = 3,
                                   .spent = spent};
-  const detail::VariantSetting setting{.reg = InputRegister::X, .bits = 16, .value = 0};
+  const detail::VariantSetting setting{.reg = InputRegister::X, .bits = 16, .memory = std::nullopt, .value = 0};
   SnesState state = snapshot.state;
-  detail::setInput(state, setting);
+  ir::Provenance copy = snapshot.shadow;
+  detail::setInput(state, setting, copy);
   Snes sandbox{SnesConfig{.rom = rom}};
   ASSERT_TRUE(sandbox.restore(state));
-  ir::Provenance copy = snapshot.shadow;
   detail::Recorder rec{detail::MachineView{sandbox}, copy};
   copy.carries = &rec;
   sandbox.setObserver(&rec);
@@ -930,10 +930,11 @@ TEST(RomValuesPads, AValuesPadsAreToldBeforeItsFirstStepAndAfterEach) {
   std::uint64_t cycles = 0;
   std::vector<bool> scratch(0x20000u, false);
   bool wroteScratch = false;
+  bool inputWritten = false;
   HeardPads heard;
   const std::optional<EnumeratedRun> run =
-      detail::runVariant(snapshot, planned, {}, scratch, wroteScratch, setting, sandbox, step, rec, copy, rom, board,
-                         heard, "sub_008100", notes, cycles);
+      detail::runVariant(snapshot, planned, {}, scratch, wroteScratch, inputWritten, setting, sandbox, step, rec, copy,
+                         rom, board, heard, "sub_008100", notes, cycles);
   sandbox.setObserver(nullptr);
   ASSERT_TRUE(run.has_value()) << (notes.empty() ? std::string() : notes.back());
   ASSERT_GE(heard.calls.size(), 2u);
@@ -964,8 +965,8 @@ TEST(RomValuesPads, AValuesPadsAreToldBeforeItsFirstStepAndAfterEach) {
   std::vector<std::string> refused;
   planned.longest = 0;
   const std::optional<EnumeratedRun> none =
-      detail::runVariant(endless, planned, {}, scratch, wroteScratch, setting, sandbox, step2, rec2, again, rom, board,
-                         long_, "sub_008100", refused, cycles);
+      detail::runVariant(endless, planned, {}, scratch, wroteScratch, inputWritten, setting, sandbox, step2, rec2, again,
+                         rom, board, long_, "sub_008100", refused, cycles);
   sandbox.setObserver(nullptr);
   EXPECT_FALSE(none.has_value());
   const auto wraps = std::count_if(long_.calls.begin(), long_.calls.end(), [](const HeardPads::Call& c) { return c.wrapped; });
@@ -985,7 +986,7 @@ TEST_F(RomValues, TheAskedPlanNamesTheInputs) {
   handed.routines.push_back(PlannedRoutine{
       .address = 0x00FFF0u,
       .label = "sub_00FFF0",
-      .inputs = {EnumerationInput{.reg = InputRegister::X, .bits = 8, .values = {0u, 1u}}}});
+      .inputs = {EnumerationInput{.reg = InputRegister::X, .bits = 8, .values = {0u, 1u}, .memory = std::nullopt}}});
   const Played lacking = steppedPlay(rom, kCycles, script, dir_ / "lacking", handed, &toolkit.plan);
   const Values reference = secondRun(rom, kCycles, script, toolkit.plan, toolkit.first);
   expectSameValues(reference, lacking, "the asked plan lacks a routine");

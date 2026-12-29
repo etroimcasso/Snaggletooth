@@ -575,10 +575,10 @@ std::string enumeratedLabel(const CartridgeDisassembly& out, Address routine) {
   return address24(routine);
 }
 
-// The register and the values of an outcome, as a manifest line and a note
-// write them: `X=$0000-$000E/2` (`inputValuesText`).
+// The input and the values of an outcome, as a manifest line and a note write
+// them: `X=$0000-$000E/2` or `$7F:0012=$0000-$0002/2` (`inputValuesText`).
 std::string enumeratedValue(const EnumeratedRun& run) {
-  return std::string(inputRegisterName(run.reg)) + "=" + inputValuesText(run.bits, run.values);
+  return inputName(run.reg, run.memory) + "=" + inputValuesText(run.bits, run.values);
 }
 
 std::string enumeratedText(const CartridgeDisassembly& out, const EnumeratedRun& run, const EnumeratedExtent& extent) {

@@ -275,14 +275,15 @@ void runValues(RunObservation& observation, std::span<const Planned> planned, co
     std::vector<bool> scratch(0x20000u, false);
     std::uint64_t wroteScratch = 0;
     for (const EnumerationInput& in : routine->inputs) {
-      for (const std::uint32_t value : in.values) {
+      for (std::size_t at = 0; at < in.values.size(); ++at) {
+        const std::uint32_t value = in.values[at];
         ++observation.variantsPlanned;
-        const VariantSetting setting{.reg = in.reg, .bits = in.bits, .value = value};
+        const VariantSetting setting{.reg = in.reg, .bits = in.bits, .memory = in.memory, .value = value};
         SnesState state = snapshot.state;
-        setInput(state, setting);
+        ir::Provenance copy = snapshot.shadow;
+        setInput(state, setting, copy);
         if (!sandbox.restore(state)) throw std::logic_error("a snapshot's save is not the cartridge's size");
         sandbox.setApuObserver(nullptr);
-        ir::Provenance copy = snapshot.shadow;
         Recorder rec{MachineView{sandbox}, copy};
         copy.carries = &rec;
         sandbox.setObserver(&rec);
@@ -291,11 +292,21 @@ void runValues(RunObservation& observation, std::span<const Planned> planned, co
         step.expectedNext = (static_cast<Address>(state.cpu.pbr) << 16) | state.cpu.pc;
         ++observation.variantsRun;
         bool wrote = false;
+        bool inputWritten = false;
         std::optional<EnumeratedRun> run =
-            runVariant(snapshot, entry, recordedClasses, scratch, wrote, setting, sandbox, step, rec, copy, rom, board,
-                       pads, routine->label, notes, observation.enumerationCycles);
+            runVariant(snapshot, entry, recordedClasses, scratch, wrote, inputWritten, setting, sandbox, step, rec, copy,
+                       rom, board, pads, routine->label, notes, observation.enumerationCycles);
         sandbox.setObserver(nullptr);
         if (progress) progress(Progress{.stage = "enumerating", .spent = 0, .budget = 0});
+        if (inputWritten) {
+          // The load was of the routine's own store: every value would say the
+          // same, so the input is refused once and its other values are planned
+          // and not run.
+          notes.push_back("enumerate " + routine->label + " " + inputName(in.reg, in.memory) +
+                          ": written before it is read; not run");
+          observation.variantsPlanned += in.values.size() - at - 1u;
+          break;
+        }
         if (!run) continue;
         ++observation.variantsReturned;
         ++observation.variantsConfined;
@@ -304,7 +315,8 @@ void runValues(RunObservation& observation, std::span<const Planned> planned, co
         const auto same = std::find_if(observation.enumerated.begin(), observation.enumerated.end(),
                                        [&](const EnumeratedRun& outcome) {
                                          return outcome.routine == run->routine && outcome.reg == run->reg &&
-                                                outcome.bits == run->bits && outcome.enteredFrom == run->enteredFrom &&
+                                                outcome.bits == run->bits && outcome.memory == run->memory &&
+                                                outcome.enteredFrom == run->enteredFrom &&
                                                 outcome.extents == run->extents;
                                        });
         if (same != observation.enumerated.end()) {
@@ -403,6 +415,11 @@ std::string_view inputRegisterName(InputRegister reg) {
     case InputRegister::Y: return "Y";
   }
   return "A";
+}
+
+std::string inputName(InputRegister reg, std::optional<Address> memory) {
+  if (memory) return text::address24(*memory);
+  return std::string(inputRegisterName(reg));
 }
 
 std::string inputValuesText(unsigned bits, std::span<const std::uint32_t> values) {

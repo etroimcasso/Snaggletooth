@@ -37,7 +37,16 @@ namespace snaggletooth::disasm {
 // `enumerate <label>: no path the analysis follows reaches its entry; not run`.
 // Each of A, X and Y is read at the width the entry's mode gives it — the low
 // byte alone at 8 bits, nothing where the mode does not settle the width — and
-// is bounded when every path proves two values or more for it. None is
+// is bounded when every path proves two values or more for it. A work-RAM
+// address the routine loads a value from, on every path that proves the
+// address, and then bounds — with a mask or a compare against an immediate and
+// a branch on the carry, through copies alone — is an input over every value
+// the bounds admit; the bytes are set in place of a register. A value computed
+// before it is bounded, and a load through a pointer, name nothing. The address
+// is read at every node of the routine, A, X and Y each at the width the
+// node's mode gives it, and an input's values are every value any node admits;
+// the eight- and sixteen-bit loads of one address are two inputs. With neither
+// a bounded register nor such an address, the note is
 // `enumerate <label>: no input every path bounds; not run`. A bounded register
 // is an input when some path from the entry reads a byte of it at that width
 // before writing it: an operand, a push, or a call whose callee reads it at
@@ -49,7 +58,8 @@ namespace snaggletooth::disasm {
 // at a width the node does not settle kills its low byte alone; a write to an
 // index register kills both of its bytes. A bounded register no path reads is
 // `enumerate <label>: <R> is bounded on every path and read on none before it
-// is written; not an input`, in the order A, X, Y. The direct register, the
+// is written; not an input`, in the order A, X, Y. The memory inputs follow the
+// register inputs, in address order and then width. The direct register, the
 // data bank, the stack pointer, the program bank and the flags are never
 // inputs. Notes are written for the sites first, in address order, then for
 // the routines, in address order.

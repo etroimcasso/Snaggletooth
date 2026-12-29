@@ -250,6 +250,11 @@ class Provenance final : public Shadow {
   // `writer`. Anywhere but work RAM, nothing changes.
   void written(Address address, Origin origin, Writer writer);
 
+  // The bytes from `address` are the toolkit's: a value it set in work RAM,
+  // with no image origin and no instruction's write behind it. Anywhere but
+  // work RAM, nothing changes.
+  void supplied(Address address, unsigned bytes);
+
   // The shadow of a work-RAM byte, through any mirror: nothing for an address
   // outside work RAM, and no writer for a byte nothing has written.
   [[nodiscard]] std::optional<Origin> originOf(Address address) const noexcept;

@@ -24,7 +24,8 @@
 > register, the data bank and the stack pointer at every label where something
 > is proven, and the destinations of every jump through a table the bytes
 > bound, and traces from those too. A second run runs every routine that built
-> what the run carried once for each value every path bounds its index to, and
+> what the run carried once for each value every path bounds its index to —
+> in a register at its entry, or loaded from work RAM and bounded inside — and
 > records what each value built and the files it was built from.
 
 ---
@@ -608,13 +609,13 @@ The line is the runs' and no disassembly reads it back; the WAV is a listening c
 ### 2.21 What the toolkit ran
 
 ```
-enumerated <path> at <address> bytes <n> to <class> by <label> <A|X|Y>=<values> entered from <address>
+enumerated <path> at <address> bytes <n> to <class> by <label> <A|X|Y|$BB:XXXX>=<values> entered from <address>
            exact | approximate
 ```
 
-What a routine builds for an entry of its table that the run did not select. A loader takes an index, reads a pointer and builds the entry it points at in work RAM, and a run sees only the entries the game selected. The disassembler plans every routine the shadow named as the writer of a staged extent (§2.15), and every routine whose calls reach one, and reads, at the entry of each one a call enters, the registers every path bounds there (§2.9): A, X and Y, each at the width the entry's mode gives it — the low byte alone at eight bits — and each only where every path proves two values or more for it. A bounded register is an input when some path of the routine reads it before writing it: an operand, a push, or a call to a routine that reads it at its entry. Where the paths cannot be followed — a jump or a call to a target the tree does not know, `BRK`, `COP` — every byte counts as read. A register the routine overwrites before reading it is noted and not set. The direct register, the data bank and the flags are never set.
+What a routine builds for an entry of its table that the run did not select. A loader takes an index, reads a pointer and builds the entry it points at in work RAM, and a run sees only the entries the game selected. The disassembler plans every routine the shadow named as the writer of a staged extent (§2.15), and every routine whose calls reach one, and reads, at the entry of each one a call enters, the registers every path bounds there (§2.9): A, X and Y, each at the width the entry's mode gives it — the low byte alone at eight bits — and each only where every path proves two values or more for it. A bounded register is an input when some path of the routine reads it before writing it: an operand, a push, or a call to a routine that reads it at its entry. Where the paths cannot be followed — a jump or a call to a target the tree does not know, `BRK`, `COP` — every byte counts as read. A register the routine overwrites before reading it is noted and not set. The direct register, the data bank and the flags are never set. A work-RAM address a routine loads a value from and then bounds — a mask, or a compare against an immediate and a branch on the carry, with nothing but copies between the load and the bound, on every path that proves the address — is an input too: the bytes are set in the copy of the machine where a register would be, over every value the bounds admit. The address is read at every instruction of the routine, A, X and Y each at the width that instruction's mode gives it, and the input's values are every value any of them admits; the address is named in bank `$7E` or `$7F`, and the eight- and sixteen-bit loads of one address are two inputs, after the routine's registers in address order. A value the routine computes before bounding, and one loaded through a pointer, bound nothing.
 
-A second run of the same image, cycles and recorded input keeps a copy of the machine and of the shadow at the first instruction of each planned routine's first invocation. Over the whole run it keeps every byte of work RAM and every register `$2100`-`$43FF` the routine's frames wrote — an engine's writes while they were live included, a handler that interrupted them excluded — and the cycles of its longest invocation. When the run is over, each value runs on a second machine restored from that copy with the register set to it, the rest of the machine as the run left it there. A value is kept when the routine returns — the program counter at the address after the call, the stack pointer above the entry's — within 64 times its longest invocation, and no less than one second of the master clock, having written only bytes and registers the run saw it write.
+A second run of the same image, cycles and recorded input keeps a copy of the machine and of the shadow at the first instruction of each planned routine's first invocation. Over the whole run it keeps every byte of work RAM and every register `$2100`-`$43FF` the routine's frames wrote — an engine's writes while they were live included, a handler that interrupted them excluded — and the cycles of its longest invocation. When the run is over, each value runs on a second machine restored from that copy with the input set to it — the register, or the work-RAM bytes, low byte first, which the copy of the shadow holds with no origin and no writer — the rest of the machine as the run left it there. A value is kept when the routine returns — the program counter at the address after the call, the stack pointer above the entry's — within 64 times its longest invocation, and no less than one second of the master clock, having written only bytes and registers the run saw it write.
 
 A tree made while the cartridge is played (`snes_player --disasm`) runs the values from the play itself: the plan is made from the tree's records when the session opens, the run keeps a copy of the machine and of the shadow at each planned routine's first entry after that — the machine rebuilt from the whole machine the player put into its buffer the frame before, and the pads the player presented since — and every tree the session writes runs each value from it. A routine the tree plans for the first time during a session is run from the next session on.
 
@@ -622,7 +623,7 @@ A byte a kept value wrote takes a class from what covers its address and from no
 
 The run's own files are grouped first, exactly as a disassembly without the toolkit's runs groups them, and the toolkit's pieces never change one but by widening it. A piece that overlaps one recorded file joins it when its landings leave the file's directory and the facts its form is chosen by as they are; the file widens to hold it, and its path is named for its new first byte. A class of the piece the run's own transfers never carried is written after `also` on the file's `asset` line (§2.12); the file keeps its directory, its kind and its class. A piece that would move the file to another directory or change its form, or that lies across two recorded files, is refused with a note naming the file by the path the tree writes it under, said once every file has its path, so two refusals a later piece's widening makes alike are one note. Pieces that overlap no recorded file are grouped among themselves as files of the kind `enumerated` (§2.12).
 
-An `enumerated` line says what one outcome built from one file: the file its source was lifted into; after `at` and `bytes`, the extent; after `to`, a class of the extent; after `by`, the routine, then the register and the values; after `entered from`, the call the run entered the routine from, whose state every value started from; and the mark, as a `staged` line's. The values are written as runs — `$lo-$hi` for consecutive values, `$lo-$hi/d` for three or more `d` apart, a value alone otherwise, joined by `,` — at `$XX` for eight bits and `$XXXX` for sixteen: `X=$0000-$000E/2`, `A=$00,$03`. One line per outcome: values that build the same bytes from the same sources share it. One line per file, extent and class, the lines into the run's own files first, then those into the toolkit's, each in the order of their sources' image offsets. The value the run itself selected runs as every other does and has its line, so the lines read as the whole table.
+An `enumerated` line says what one outcome built from one file: the file its source was lifted into; after `at` and `bytes`, the extent; after `to`, a class of the extent; after `by`, the routine, then the input — the register, or the work-RAM address — and the values; after `entered from`, the call the run entered the routine from, whose state every value started from; and the mark, as a `staged` line's. The values are written as runs — `$lo-$hi` for consecutive values, `$lo-$hi/d` for three or more `d` apart, a value alone otherwise, joined by `,` — at `$XX` for eight bits and `$XXXX` for sixteen: `X=$0000-$000E/2`, `A=$00,$03`, `$7F:0012=$0000`. One line per outcome: values that build the same bytes from the same sources share it. One line per file, extent and class, the lines into the run's own files first, then those into the toolkit's, each in the order of their sources' image offsets. The value the run itself selected runs as every other does and has its line, so the lines read as the whole table.
 
 A routine or a value that is not run or not kept, a register that is not an input, and a piece that is not lifted is a `note`, one of these:
 
@@ -632,21 +633,22 @@ enumerate <label>: <R> is bounded on every path and read on none before it is wr
 enumerate <label>: no path the analysis follows reaches its entry; not run
 enumerate <label>: entered by a jump, no return to end at; not run
 enumerate $BB:XXXX: no routine holds the site; not run
-enumerate <label> <R>=$v: did not return within <n> cycles; not lifted
-enumerate <label> <R>=$v: wrote $BB:XXXX, outside what the run saw the routine write; not lifted
-enumerate <label> <R>=$v: wrote <register or $BB:XXXX>, a register the run never saw the routine write; not lifted
-enumerate <label> <R>=$v: the lift disagreed with the machine at $BB:XXXX; not lifted
-enumerate <label> <R>=$v: wrote no byte of work RAM; nothing to lift
+enumerate <label> <input>=$v: did not return within <n> cycles; not lifted
+enumerate <label> <input>=$v: wrote $BB:XXXX, outside what the run saw the routine write; not lifted
+enumerate <label> <input>=$v: wrote <register or $BB:XXXX>, a register the run never saw the routine write; not lifted
+enumerate <label> <input>=$v: the lift disagreed with the machine at $BB:XXXX; not lifted
+enumerate <label> <input>=$v: wrote no byte of work RAM; nothing to lift
+enumerate <label> $BB:XXXX: written before it is read; not run
 enumerate <label>: <k> value(s) wrote <ranges>, extents the run never carried; not lifted
 enumerate <label>: the run did not enter it; nothing run
 run: the second run executed <n> instructions and <m> divergences where the first executed <n'> and <m'>; nothing enumerated
-enumerate <label> <R>=<values>: its source at $BB:XXXX would move <file> to <directory>/; not lifted
-enumerate <label> <R>=<values>: its source at $BB:XXXX would change the form of <file>; not lifted
-enumerate <label> <R>=<values>: its source at $BB:XXXX lies across <file> and <file>; not lifted
-enumerate <label> <R>=<values>: wrote $BB:XXXX bytes <n>, carried to <register or $BB:XXXX>, which no file is named for; not lifted
+enumerate <label> <input>=<values>: its source at $BB:XXXX would move <file> to <directory>/; not lifted
+enumerate <label> <input>=<values>: its source at $BB:XXXX would change the form of <file>; not lifted
+enumerate <label> <input>=<values>: its source at $BB:XXXX lies across <file> and <file>; not lifted
+enumerate <label> <input>=<values>: wrote $BB:XXXX bytes <n>, carried to <register or $BB:XXXX>, which no file is named for; not lifted
 ```
 
-A routine only a jump enters, or a site no routine holds, has no return the copy names to end a value at. A source's `$BB:XXXX` is its first byte where the tree places it; `<ranges>` are `$BB:XXXX` for one byte and `$BB:XXXX-$BB:XXXX` for more, in address order. An extent only the value's own transfer to a register no file is named for carried — a buffer sent to `WMDATA` — is noted and lifts nothing, while the value's other extents lift. The second run executes what the first did, instruction for instruction; one that did not runs nothing and says so in its note.
+`<R>` is the register; `<input>` is the register or the work-RAM address. A routine only a jump enters, or a site no routine holds, has no return the copy names to end a value at. An input the routine's own frames write before they read it was its own store, and the bytes set at its entry reach nothing; the input is refused once, at its first value, and its other values are not run. A source's `$BB:XXXX` is its first byte where the tree places it; `<ranges>` are `$BB:XXXX` for one byte and `$BB:XXXX-$BB:XXXX` for more, in address order. An extent only the value's own transfer to a register no file is named for carried — a buffer sent to `WMDATA` — is noted and lifts nothing, while the value's other extents lift. The second run executes what the first did, instruction for instruction; one that did not runs nothing and says so in its note.
 
 A transfer the code proves whole from work RAM (§2.6) that the run never started has no copy of the machine to run it from, and a `note` says whether the run wrote its extent. The run started it only when it moved exactly that range: from the same start, on the same channel, with the same lowest address, count and step.
 
@@ -655,21 +657,25 @@ dma $BB:XXXX channel <n>: the code proves $BB:XXXX <step> bytes <n>; the run wro
 dma $BB:XXXX channel <n>: the code proves $BB:XXXX <step> bytes <n>; nothing wrote the extent in the run; nothing to run from
 ```
 
-The `enumerating` cartridge's five loaders, run for one second; its notes, the `asset` lines of the two recorded files the toolkit's pieces joined, then its lines:
+The `enumerating` cartridge's six routines, run for one second; its notes, the `asset` lines of the two recorded files the toolkit's pieces joined, then its lines:
 
 ```
 note     enumerate reset: entered by a jump, no return to end at; not run
-note     enumerate sub_008500: no input every path bounds; not run
 note     enumerate loc_008700: entered by a jump, no return to end at; not run
 note     enumerate sub_008D00: X is bounded on every path and read on none before it is written; not an input
 note     enumerate nmi_native: entered by a jump, no return to end at; not run
+note     enumerate sub_009200: X is bounded on every path and read on none before it is written; not an input
 note     enumerate sub_008100 X=$0006: wrote INIDISP, a register the run never saw the routine write; not lifted
 note     enumerate sub_008100 X=$000C: did not return within 21477272 cycles; not lifted
 note     enumerate sub_008100 X=$000E: wrote $7F:0020, outside what the run saw the routine write; not lifted
 note     enumerate sub_008100: 5 values wrote $7E:0000-$7E:0001, $7E:0004-$7E:0006, extents the run never carried; not lifted
+note     enumerate sub_008500 $7F:0012=$0002: wrote $7E:0006, outside what the run saw the routine write; not lifted
+note     enumerate sub_008500 $7F:0012=$0006: wrote INIDISP, a register the run never saw the routine write; not lifted
+note     enumerate sub_008500: 2 values wrote $7E:0000-$7E:0001, $7E:0004-$7E:0005, extents the run never carried; not lifted
 note     enumerate sub_008800: 4 values wrote $7E:0000-$7E:0001, extents the run never carried; not lifted
 note     enumerate sub_008B00: 4 values wrote $7E:0000-$7E:0001, extents the run never carried; not lifted
 note     enumerate sub_008D00: 5 values wrote $7E:0000-$7E:0001, $7E:0004-$7E:0007, $7F:0420-$7F:042F, extents the run never carried; not lifted
+note     enumerate sub_009200 $7F:0018: written before it is read; not run
 note     enumerate sub_008D00 A=$0003: its source at $00:8A10 would change the form of cgram/00_8A10.bin; not lifted
 note     enumerate sub_008D00 A=$0004: its source at $00:8A30 lies across cgram/00_8A10.bin and oam/00_8A40.bin; not lifted
 
@@ -677,6 +683,7 @@ asset    cgram/00_8A10.bin Cgram as staged from $00:8A10 bytes 34 also Vram+Oam
 asset    oam/00_8A40.bin Oam as staged from $00:8A40 bytes 16 also Cgram
 
 enumerated vram/00_8380.bin at $7F:0000 bytes 32 to Vram by sub_008100 X=$0004 entered from $00:804A exact
+enumerated vram/00_8380.bin at $7F:0000 bytes 32 to Vram by sub_008500 $7F:0012=$0004 entered from $00:8076 exact
 enumerated vram/00_8440.bin at $7F:0000 bytes 32 to Vram by sub_008100 X=$000A entered from $00:804A exact
 enumerated cgram/00_8A10.bin at $7F:0400 bytes 32 to Vram by sub_008D00 A=$0003 entered from $00:8E29 exact
 enumerated cgram/00_8A10.bin at $7F:0300 bytes 16 to Oam by sub_008B00 A=$01 entered from $00:80DD exact
@@ -685,6 +692,7 @@ enumerated oam/00_8A40.bin at $7F:0300 bytes 16 to Oam by sub_008B00 A=$02 enter
 enumerated oam/00_8A40.bin at $7F:0200 bytes 16 to Cgram by sub_008800 A=$0002 entered from $00:8096 exact
 enumerated vram/00_9100.bin at $7F:0400 bytes 32 to Vram by sub_008D00 A=$0000 entered from $00:8E29 exact
 enumerated vram/00_8300.bin at $7F:0000 bytes 32 to Vram by sub_008100 X=$0000 entered from $00:804A exact
+enumerated vram/00_8300.bin at $7F:0000 bytes 32 to Vram by sub_008500 $7F:0012=$0000 entered from $00:8076 exact
 enumerated vram/00_8340.bin at $7F:0000 bytes 32 to Vram by sub_008100 X=$0002 entered from $00:804A exact
 enumerated vram/00_8400.bin at $7F:0000 bytes 32 to Vram by sub_008100 X=$0008 entered from $00:804A exact
 enumerated staged/00_8A00.bin at $7F:0300 bytes 16 to Oam by sub_008B00 A=$00 entered from $00:80DD exact
@@ -695,7 +703,7 @@ enumerated vram/00_9140.bin at $7F:0400 bytes 48 to Vram by sub_008D00 A=$0001 e
 enumerated vram/00_9180.bin at $7F:0400 bytes 32 to Vram by sub_008D00 A=$0002 entered from $00:8E29 exact
 ```
 
-The first loader's index is X, masked to three bits and doubled by its caller: eight values at sixteen bits. Entries 2 and 5, `X=$0004` and `X=$000A`, are the two the run selected, and their lines name the run's own files; entries 0, 1 and 4 are files of their own; entry 3 writes `INIDISP`, which the run never saw the loader write; entry 6 never returns; entry 7 builds 255 bytes, past the thirty-two the run saw it write. Every value writes the pointer and the length in the direct page, and the run-length entries a counter beside them, which nothing carried: the routine's scratch. The third and fourth loaders' index is A, bounded by a compare and a branch at sixteen bits and by a mask at eight, and both read the same four blobs. The run sent the second blob to the palette and the third to the sprite table, each a file of its one class; the palette loader's third blob joins the sprite file and the sprite loader's second joins the palette file, and each file's line says `also` for the class the other loader built from it; the first and fourth blobs, which no recorded file holds, are each one file under `staged/` with a line for each class. The fifth loader is called from the vertical-blank handler with an index in A below five, and writes X, which the handler bounds, before it reads it. Entry 0 is the run's: it builds forty-eight bytes and sends thirty-two, which are the run's file, and the sixteen past them are scratch. Entry 1 sends all forty-eight on its own channel, a file of its own; entry 2 sends sixteen, and the thirty-two the recorded extent holds are its file. Entry 3 reads its two header bytes and thirty-two from `$8A10`, over the palette file: the file widens to `$8A10` and adds VRAM after `also`. The same outcome's piece under the recorded extent carries that extent's VRAM landings into a file with none, and is refused for the form. Entry 4 reads from `$8A30`, which now lies across the widened palette file and the sprite file, and is refused. The second loader loads its own index from work RAM, and its caller bounds nothing.
+The first loader's index is X, masked to three bits and doubled by its caller: eight values at sixteen bits. Entries 2 and 5, `X=$0004` and `X=$000A`, are the two the run selected, and their lines name the run's own files; entries 0, 1 and 4 are files of their own; entry 3 writes `INIDISP`, which the run never saw the loader write; entry 6 never returns; entry 7 builds 255 bytes, past the thirty-two the run saw it write. Every value writes the pointer and the length in the direct page, and the run-length entries a counter beside them, which nothing carried: the routine's scratch. The third and fourth loaders' index is A, bounded by a compare and a branch at sixteen bits and by a mask at eight, and both read the same four blobs. The run sent the second blob to the palette and the third to the sprite table, each a file of its one class; the palette loader's third blob joins the sprite file and the sprite loader's second joins the palette file, and each file's line says `also` for the class the other loader built from it; the first and fourth blobs, which no recorded file holds, are each one file under `staged/` with a line for each class. The fifth loader is called from the vertical-blank handler with an index in A below five, and writes X, which the handler bounds, before it reads it. Entry 0 is the run's: it builds forty-eight bytes and sends thirty-two, which are the run's file, and the sixteen past them are scratch. Entry 1 sends all forty-eight on its own channel, a file of its own; entry 2 sends sixteen, and the thirty-two the recorded extent holds are its file. Entry 3 reads its two header bytes and thirty-two from `$8A10`, over the palette file: the file widens to `$8A10` and adds VRAM after `also`. The same outcome's piece under the recorded extent carries that extent's VRAM landings into a file with none, and is refused for the form. Entry 4 reads from `$8A30`, which now lies across the widened palette file and the sprite file, and is refused. The second loader loads its index from `$7F:0012` and masks it with `$0006`: four values, set at that address, `$7F:0012=$0004` the run's. Entry 0 builds what the first loader's entry 0 builds, into the same file under a line of its own; entry 1's run-length copy writes its counter at `$06`, which the one call the run recorded never wrote, and entry 3 writes `INIDISP`, so both are refused. The sixth routine stores `$0002` at `$7F:0018` and loads its index from there: its first value writes the input's bytes before reading them, so the input is refused once and its other three values are not run, and the file the run saw it build, `vram/00_9410.bin`, has no `enumerated` line. Reset's last call leaves X bounded, and the sixth routine writes X before reading it.
 
 Every line here is the runs' — the values this disassembly ran, from its second run or from the play of a host that runs them, and every record's — and no disassembly reads it back: the records keep it, and an `enumerated` file's `asset` line is read back whole (§2.12). A disassembly made from the records alone runs no routine, and its `enumerated` lines are those the records hold.
 

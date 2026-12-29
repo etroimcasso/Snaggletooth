@@ -28,7 +28,7 @@ Values settle(std::vector<std::uint32_t> values) {
   std::sort(values.begin(), values.end());
   values.erase(std::unique(values.begin(), values.end()), values.end());
   if (values.size() > kMostValues) return Values::none();
-  return Values{true, std::move(values), std::nullopt, 0};
+  return Values{true, std::move(values), std::nullopt, 0, std::nullopt};
 }
 
 // The bits every value of a set leaves zero, or the zero bits of a value that is
@@ -50,7 +50,16 @@ Values zeros(std::uint32_t zeroBits) {
 
 // What two paths prove together: the values either proves when both prove
 // some; the one name when neither does and both carry it; nothing otherwise.
+// The address a value was loaded from stays where both carry the same one.
+Values unionOfValues(const Values& a, const Values& b);
+
 Values unionOf(const Values& a, const Values& b) {
+  Values out = unionOfValues(a, b);
+  out.from = a.from == b.from ? a.from : std::nullopt;
+  return out;
+}
+
+Values unionOfValues(const Values& a, const Values& b) {
   if (!a.known || !b.known) {
     if (!a.known && !b.known && a.symbol && a.symbol == b.symbol) return a;
     return zeros(zeroBitsOf(a, 32) & zeroBitsOf(b, 32));
@@ -65,7 +74,7 @@ Values unionOf(const Values& a, const Values& b) {
     out.reserve(a.values.size() + b.values.size());
     std::set_union(a.values.begin(), a.values.end(), b.values.begin(), b.values.end(), std::back_inserter(out));
     if (out.size() > kMostValues) return Values::none();
-    return Values{true, std::move(out), std::nullopt, 0};
+    return Values{true, std::move(out), std::nullopt, 0, std::nullopt};
   }
   std::vector<std::uint32_t> out(a.values);
   out.insert(out.end(), b.values.begin(), b.values.end());
@@ -101,7 +110,7 @@ Values filter(const Values& a, F keep) {
   for (const std::uint32_t v : a.values) {
     if (keep(v)) out.push_back(v);
   }
-  return Values{true, std::move(out), std::nullopt, 0};
+  return Values{true, std::move(out), std::nullopt, 0, a.from};
 }
 
 // Every value a mask admits: the subsets of its bits, when there are few enough.
@@ -121,41 +130,93 @@ Values below(std::uint32_t bound) {
   if (bound > kMostValues) return Values::none();
   std::vector<std::uint32_t> out;
   for (std::uint32_t v = 0; v < bound; ++v) out.push_back(v);
-  return Values{true, std::move(out), std::nullopt, 0};
+  return Values{true, std::move(out), std::nullopt, 0, std::nullopt};
 }
 
 // A name's width in bits: a byte of a register, or a whole sixteen-bit one.
 unsigned symbolBits(const Symbol& symbol) { return symbol.part == 2 ? 16 : 8; }
 
 // The bytes of a value. A whole name splits into its two byte names; a byte name
-// is its own low byte; a stack pointer that has moved is neither.
-Values lowByte(const Values& v) {
+// is its own low byte; a stack pointer that has moved is neither. A value loaded
+// from work RAM splits into the bytes at its address and the one after.
+Values lowByteOf(const Values& v) {
   if (v.known) return mapValues(v, [](std::uint32_t x) { return x & 0xFFu; });
   if (v.symbol && v.symbol->offset == 0 && v.symbol->part != 1) {
-    return Values{false, {}, Symbol{v.symbol->place, 0, 0}, 0};
+    return Values{false, {}, Symbol{v.symbol->place, 0, 0}, 0, std::nullopt};
   }
   return zeros(v.zeroBits & 0xFFu);
 }
-Values highByte(const Values& v) {
+Values lowByte(const Values& v) {
+  Values out = lowByteOf(v);
+  if (v.from) out.from = Loaded{.address = v.from->address, .bits = 8};
+  return out;
+}
+Values highByteOf(const Values& v) {
   if (v.known) return mapValues(v, [](std::uint32_t x) { return (x >> 8) & 0xFFu; });
   if (v.symbol && v.symbol->offset == 0 && v.symbol->part == 2) {
-    return Values{false, {}, Symbol{v.symbol->place, 1, 0}, 0};
+    return Values{false, {}, Symbol{v.symbol->place, 1, 0}, 0, std::nullopt};
   }
   return zeros((v.zeroBits >> 8) & 0xFFu);
 }
-Values join16(const Values& low, const Values& high) {
+Values highByte(const Values& v) {
+  Values out = highByteOf(v);
+  if (v.from && v.from->bits == 16) out.from = Loaded{.address = v.from->address + 1u, .bits = 8};
+  return out;
+}
+Values join16Of(const Values& low, const Values& high) {
   if (low.known && high.known) {
     return product(low, high, [](std::uint32_t l, std::uint32_t h) { return (h << 8) | l; });
   }
   if (!low.known && !high.known && low.symbol && high.symbol && low.symbol->place == high.symbol->place &&
       low.symbol->part == 0 && high.symbol->part == 1 && low.symbol->offset == 0 &&
       high.symbol->offset == 0) {
-    return Values{false, {}, Symbol{low.symbol->place, 2, 0}, 0};
+    return Values{false, {}, Symbol{low.symbol->place, 2, 0}, 0, std::nullopt};
   }
   return zeros(zeroBitsOf(low, 8) | (zeroBitsOf(high, 8) << 8));
 }
+Values join16(const Values& low, const Values& high) {
+  Values out = join16Of(low, high);
+  if (low.from && high.from && low.from->bits == 8 && high.from->bits == 8 &&
+      high.from->address == low.from->address + 1u) {
+    out.from = Loaded{.address = low.from->address, .bits = 16};
+  }
+  return out;
+}
+
+// The address a value read at `width` was loaded from: the whole load where the
+// width holds it, the first byte where an eight-bit read takes a sixteen-bit
+// load's low byte, and nothing otherwise.
+std::optional<Loaded> readAt(const std::optional<Loaded>& from, unsigned width) {
+  if (!from) return std::nullopt;
+  if (width >= from->bits) return from;
+  if (width == 8 && from->bits == 16) return Loaded{.address = from->address, .bits = 8};
+  return std::nullopt;
+}
+
+// Whether a sixteen-bit set is the product of its two bytes' sets, which the
+// bytes alone then hold; a set that is not known is.
+bool isProduct(const Values& whole) {
+  if (!whole.known) return true;
+  return product(lowByte(whole), highByte(whole), [](std::uint32_t l, std::uint32_t h) { return (h << 8) | l; })
+             .values.size() == whole.values.size();
+}
+
+// The whole a register holds beside its bytes: the set where the bytes cannot
+// hold it, nothing where they can.
+std::optional<Values> wholeOf(const Values& v) {
+  if (v.known && !isProduct(v)) return v;
+  return std::nullopt;
+}
 
 // ---- the state's meet -------------------------------------------------------------
+
+// Where either side holds a register whole, the meet holds the union of the two
+// wholes where the bytes cannot hold it.
+std::optional<Values> meetWhole(const std::optional<Values>& aWhole, const Values& a,
+                                const std::optional<Values>& bWhole, const Values& b) {
+  if (!aWhole && !bWhole) return std::nullopt;
+  return wholeOf(unionOf(a, b));
+}
 
 RegisterState meet(const RegisterState& a, const RegisterState& b) {
   return RegisterState{.aLow = unionOf(a.aLow, b.aLow),
@@ -167,7 +228,10 @@ RegisterState meet(const RegisterState& a, const RegisterState& b) {
                        .d = unionOf(a.d, b.d),
                        .s = unionOf(a.s, b.s),
                        .dbr = unionOf(a.dbr, b.dbr),
-                       .pbr = unionOf(a.pbr, b.pbr)};
+                       .pbr = unionOf(a.pbr, b.pbr),
+                       .aWhole = meetWhole(a.aWhole, a.a(), b.aWhole, b.a()),
+                       .xWhole = meetWhole(a.xWhole, a.x(), b.xWhole, b.x()),
+                       .yWhole = meetWhole(a.yWhole, a.y(), b.yWhole, b.y())};
 }
 
 State meet(const State& a, const State& b) {
@@ -222,6 +286,9 @@ struct Abstract {
     if (emulation || (n.mode.indexKnown && n.mode.index8)) {
       state.registers.xHigh = Values::one(0);
       state.registers.yHigh = Values::one(0);
+      const auto narrow = [](std::uint32_t v) { return v < 256u; };
+      if (state.registers.xWhole) state.registers.xWhole = wholeOf(filter(*state.registers.xWhole, narrow));
+      if (state.registers.yWhole) state.registers.yWhole = wholeOf(filter(*state.registers.yWhole, narrow));
     }
     if (emulation) state.registers.s = mapValues(state.registers.s, pinned);
   }
@@ -282,11 +349,14 @@ struct Abstract {
     }
     const Values value = raw(operand);
     const std::uint32_t mask = maskOf(width);
+    Values out;
     if (!value.known) {
-      if (value.symbol && width >= symbolBits(*value.symbol)) return value;
-      return zeros((value.zeroBits & mask) | ~mask);
+      out = (value.symbol && width >= symbolBits(*value.symbol)) ? value : zeros((value.zeroBits & mask) | ~mask);
+    } else {
+      out = mapValues(value, [mask](std::uint32_t v) { return v & mask; });
     }
-    return mapValues(value, [mask](std::uint32_t v) { return v & mask; });
+    out.from = readAt(value.from, width);
+    return out;
   }
 
   // A register written at eight bits follows its own rule: the accumulator
@@ -303,6 +373,7 @@ struct Abstract {
     } else if (!v.symbol) {
       v = zeros(v.zeroBits & mask);
     }
+    v.from = readAt(value.from, width);
     auto word = [](const Values& x) {
       if (!x.known) return x;
       return mapValues(x, [](std::uint32_t y) { return y & 0xFFFFu; });
@@ -311,18 +382,22 @@ struct Abstract {
       case Place::A:
         if (width == 8) {
           r.aLow = v;
+          r.aWhole.reset();
         } else {
           r.aLow = lowByte(v);
           r.aHigh = highByte(v);
+          r.aWhole = wholeOf(v);
         }
         break;
       case Place::X:
         r.xLow = lowByte(v);
         r.xHigh = width == 8 ? Values::one(0) : highByte(v);
+        r.xWhole = width == 8 ? std::nullopt : wholeOf(v);
         break;
       case Place::Y:
         r.yLow = lowByte(v);
         r.yHigh = width == 8 ? Values::one(0) : highByte(v);
+        r.yWhole = width == 8 ? std::nullopt : wholeOf(v);
         break;
       case Place::S: r.s = word(v); break;
       case Place::D: r.d = word(v); break;
@@ -351,9 +426,9 @@ struct Abstract {
   void forget(Place place) {
     RegisterState& r = state.registers;
     switch (place) {
-      case Place::A: r.aLow = r.aHigh = Values::none(); break;
-      case Place::X: r.xLow = r.xHigh = Values::none(); break;
-      case Place::Y: r.yLow = r.yHigh = Values::none(); break;
+      case Place::A: r.aLow = r.aHigh = Values::none(); r.aWhole.reset(); break;
+      case Place::X: r.xLow = r.xHigh = Values::none(); r.xWhole.reset(); break;
+      case Place::Y: r.yLow = r.yHigh = Values::none(); r.yWhole.reset(); break;
       case Place::S: r.s = Values::none(); break;
       case Place::D: r.d = Values::none(); break;
       case Place::DBR: r.dbr = Values::none(); break;
@@ -430,18 +505,47 @@ struct Abstract {
     }
   }
 
+  // A narrowing clears the index high bytes and a widening leaves them: a whole
+  // index register holds its values and their low bytes together.
+  void narrowWholes() {
+    RegisterState& r = state.registers;
+    const auto low = [](std::uint32_t v) { return v & 0xFFu; };
+    if (r.xWhole) r.xWhole = wholeOf(unionOf(*r.xWhole, mapValues(*r.xWhole, low)));
+    if (r.yWhole) r.yWhole = wholeOf(unionOf(*r.yWhole, mapValues(*r.yWhole, low)));
+  }
+
   // ---- the image ----
+  // Whether the direct page wraps under `step`, which needs the direct register:
+  // nothing where the step depends on one that is not known.
+  [[nodiscard]] std::optional<std::optional<std::uint32_t>> wrapOf(Step step) const {
+    std::optional<std::uint32_t> wrapLow;
+    if (emulation && (step == Step::Direct || step == Step::DirectPointer)) {
+      const std::optional<std::uint32_t> d = state.registers.d.single();
+      if (!d) return std::nullopt;
+      wrapLow = step == Step::Direct ? ((*d & 0xFFu) == 0 ? 1u : 0u) : (*d == 0 ? 1u : 0u);
+    }
+    return wrapLow;
+  }
+  // The address of the byte after `at` as an access steps under `step`.
+  [[nodiscard]] static Address stepped(Address at, Step step, std::optional<std::uint32_t> wrapLow) {
+    switch (step) {
+      case Step::Flat: return (at + 1u) & 0xFFFFFFu;
+      case Step::Bank0: return (at + 1u) & 0xFFFFu;
+      case Step::Bank: return (at & 0xFF0000u) | ((at + 1u) & 0xFFFFu);
+      case Step::Direct:
+      case Step::DirectPointer:
+        return (wrapLow && *wrapLow) ? ((at & 0xFF00u) | ((at + 1u) & 0xFFu)) : ((at + 1u) & 0xFFFFu);
+      case Step::Page: return (at & 0xFFFF00u) | ((at + 1u) & 0xFFu);
+    }
+    return at;
+  }
   // The bytes at every address of `addresses`, stepping as `step` says, or not
   // known where any lies outside the image or the step depends on a direct
   // register that is not known.
   [[nodiscard]] Values load(const Values& addresses, unsigned width, Step step) const {
     if (!addresses.known) return Values::none();
-    std::optional<std::uint32_t> wrapLow;  // whether the direct page wraps: needs D
-    if (emulation && (step == Step::Direct || step == Step::DirectPointer)) {
-      const std::optional<std::uint32_t> d = state.registers.d.single();
-      if (!d) return Values::none();
-      wrapLow = step == Step::Direct ? ((*d & 0xFFu) == 0 ? 1u : 0u) : (*d == 0 ? 1u : 0u);
-    }
+    const std::optional<std::optional<std::uint32_t>> wrap = wrapOf(step);
+    if (!wrap) return Values::none();
     std::vector<std::uint32_t> out;
     for (const std::uint32_t start : addresses.values) {
       std::uint32_t value = 0;
@@ -450,21 +554,30 @@ struct Abstract {
         const std::optional<std::uint8_t> read = image(at);
         if (!read) return Values::none();
         value |= static_cast<std::uint32_t>(*read) << (8 * byte);
-        switch (step) {
-          case Step::Flat: at = (at + 1u) & 0xFFFFFFu; break;
-          case Step::Bank0: at = (at + 1u) & 0xFFFFu; break;
-          case Step::Bank: at = (at & 0xFF0000u) | ((at + 1u) & 0xFFFFu); break;
-          case Step::Direct:
-          case Step::DirectPointer:
-            at = (wrapLow && *wrapLow) ? ((at & 0xFF00u) | ((at + 1u) & 0xFFu))
-                                       : ((at + 1u) & 0xFFFFu);
-            break;
-          case Step::Page: at = (at & 0xFFFF00u) | ((at + 1u) & 0xFFu); break;
-        }
+        at = stepped(at, step, *wrap);
       }
       out.push_back(value);
     }
     return settle(std::move(out));
+  }
+  // The work-RAM address a load of `width` bits from `addresses` names: one
+  // address every path proves, in work RAM, whose byte after it under `step` is
+  // the next byte of work RAM in the same bank; nothing otherwise.
+  [[nodiscard]] std::optional<Loaded> loadedFrom(const Values& addresses, unsigned width, Step step) const {
+    const std::optional<std::uint32_t> single = addresses.single();
+    if (!single || (width != 8 && width != 16)) return std::nullopt;
+    const std::optional<std::size_t> index = workRamIndex(*single);
+    if (!index) return std::nullopt;
+    if (width == 16) {
+      const std::optional<std::optional<std::uint32_t>> wrap = wrapOf(step);
+      if (!wrap) return std::nullopt;
+      if ((*single & 0xFFFFu) == 0xFFFFu) return std::nullopt;
+      const Address next = stepped(*single, step, *wrap);
+      if (next != *single + 1u) return std::nullopt;
+      const std::optional<std::size_t> after = workRamIndex(next);
+      if (!after || *after != *index + 1u) return std::nullopt;
+    }
+    return Loaded{.address = workRamAddress(*index), .bits = width};
   }
 
   // ---- one effect ----
@@ -507,8 +620,10 @@ struct Abstract {
           case Op::And:
             // A mask over a value that is not known bounds it to the mask's
             // subsets: the one thing a mask says about any value.
+            // The set keeps the address the value was loaded from.
             if (!a.known && b.single()) {
               v = submasks(*b.single() & maskOf(*width) & ~a.zeroBits);
+              v.from = at(e.a, *width).from;
             } else {
               v = product(a, b, [](std::uint32_t x, std::uint32_t y) { return x & y; });
             }
@@ -573,8 +688,9 @@ struct Abstract {
 
       case Op::Load: {
         const Values addresses = mapValues(raw(e.a), [](std::uint32_t v) { return v & 0xFFFFFFu; });
-        const Values value = width ? load(addresses, *width, e.step) : Values::none();
+        Values value = width ? load(addresses, *width, e.step) : Values::none();
         accesses.push_back(ProvenAccess{.effect = index, .op = e.op, .width = e.width, .address = addresses, .value = value});
+        if (width && !value.known) value.from = loadedFrom(addresses, *width, e.step);
         if (width) put(e.dst.place, value, *width);
         else forget(e.dst.place);
         break;
@@ -598,6 +714,13 @@ struct Abstract {
           break;
         }
         const Values v = at(e.a, *width);
+        // The stack holds bytes: a set its two bytes cannot hold is pushed as
+        // two bytes not known, so a pull never answers more than was pushed.
+        if (*width == 16 && !isProduct(v)) {
+          pushByte(Values::none(), e.pinned);
+          pushByte(Values::none(), e.pinned);
+          break;
+        }
         if (*width == 16) pushByte(highByte(v), e.pinned);
         pushByte(lowByte(v), e.pinned);
         break;
@@ -678,13 +801,20 @@ struct Abstract {
         // the node after says which it was, and holds the zero if so.
         state.registers.xHigh = unionOf(state.registers.xHigh, Values::one(0));
         state.registers.yHigh = unionOf(state.registers.yHigh, Values::one(0));
+        narrowWholes();
         break;
       case Op::Xba:
         std::swap(state.registers.aLow, state.registers.aHigh);
+        if (state.registers.aWhole) {
+          state.registers.aWhole = wholeOf(mapValues(*state.registers.aWhole, [](std::uint32_t v) {
+            return ((v & 0xFFu) << 8) | (v >> 8);
+          }));
+        }
         break;
       case Op::Xce:
         state.registers.xHigh = unionOf(state.registers.xHigh, Values::one(0));
         state.registers.yHigh = unionOf(state.registers.yHigh, Values::one(0));
+        narrowWholes();
         state.registers.s = unionOf(state.registers.s, mapValues(state.registers.s, pinned));
         break;
       case Op::Halt:
@@ -753,9 +883,9 @@ BranchOn branchOn(const Node& node) {
 
 // ---- the public pieces -------------------------------------------------------------
 
-Values RegisterState::a() const { return join16(aLow, aHigh); }
-Values RegisterState::x() const { return join16(xLow, xHigh); }
-Values RegisterState::y() const { return join16(yLow, yHigh); }
+Values RegisterState::a() const { return aWhole ? *aWhole : join16(aLow, aHigh); }
+Values RegisterState::x() const { return xWhole ? *xWhole : join16(xLow, xHigh); }
+Values RegisterState::y() const { return yWhole ? *yWhole : join16(yLow, yHigh); }
 
 State resetState() {
   State state;
@@ -788,6 +918,7 @@ Evaluation evaluate(const Node& node, const State& before, const ImageReader& im
     // zero; the indexes have stepped by a count the analysis does not follow.
     run.state.registers.aLow = Values::one(0xFFu);
     run.state.registers.aHigh = Values::one(0xFFu);
+    run.state.registers.aWhole.reset();
     run.forget(Place::X);
     run.forget(Place::Y);
   }
@@ -938,6 +1069,20 @@ Summary walk(const Graph& graph, std::size_t root) {
 
 State unknownState() { return State{}; }
 
+// What a call carries into the routine: the caller's registers, with no compare
+// and nothing pushed, and no value tagged with where it was loaded from — the
+// load was the caller's.
+State enteringCall(State state) {
+  state.compare = std::nullopt;
+  state.pushed.clear();
+  RegisterState& r = state.registers;
+  for (Values* v : {&r.aLow, &r.aHigh, &r.xLow, &r.xHigh, &r.yLow, &r.yHigh, &r.d, &r.s, &r.dbr, &r.pbr}) v->from.reset();
+  for (std::optional<Values>* whole : {&r.aWhole, &r.xWhole, &r.yWhole}) {
+    if (*whole) (*whole)->from.reset();
+  }
+  return state;
+}
+
 // What a call brings back to the instruction after it, given what the caller
 // held before and after the call instruction and what the routine's return
 // proves: a register the routine gives back as it took it is the caller's, the
@@ -951,9 +1096,9 @@ State returned(const Summary& summary, const State& callerBefore, const State& c
   State state = atReturn ? *atReturn : unknownState();
   const RegisterState& c = callerAfter.registers;
   RegisterState& r = state.registers;
-  if (summary.transparent & TA) { r.aLow = c.aLow; r.aHigh = c.aHigh; }
-  if (summary.transparent & TX) { r.xLow = c.xLow; r.xHigh = c.xHigh; }
-  if (summary.transparent & TY) { r.yLow = c.yLow; r.yHigh = c.yHigh; }
+  if (summary.transparent & TA) { r.aLow = c.aLow; r.aHigh = c.aHigh; r.aWhole = c.aWhole; }
+  if (summary.transparent & TX) { r.xLow = c.xLow; r.xHigh = c.xHigh; r.xWhole = c.xWhole; }
+  if (summary.transparent & TY) { r.yLow = c.yLow; r.yHigh = c.yHigh; r.yWhole = c.yWhole; }
   if (summary.transparent & TD) r.d = c.d;
   if (summary.transparent & TDBR) r.dbr = c.dbr;
   if (summary.balanced) r.s = callerBefore.registers.s;
@@ -1013,6 +1158,9 @@ class Propagation {
         for (Values* v : {&r.aLow, &r.aHigh, &r.xLow, &r.xHigh, &r.yLow, &r.yHigh, &r.d, &r.s, &r.dbr}) {
           if (v->known && v->values.size() > 1) *v = Values::none();
         }
+        r.aWhole.reset();
+        r.xWhole.reset();
+        r.yWhole.reset();
       }
       Evaluation ev = evaluate(node, *in_[i], image_, stack_);
       out_[i] = ev.after;
@@ -1048,9 +1196,7 @@ class Propagation {
             break;
           }
           if (!held_) {
-            State into = ev.after;
-            into.compare = std::nullopt;
-            into.pushed.clear();
+            const State into = enteringCall(ev.after);
             if (graph_.target[i]) {
               join(*graph_.target[i], into);
             } else {
@@ -1090,13 +1236,35 @@ class Propagation {
     RegisterState& r = state.registers;
     Values* low = compare->place == Place::A ? &r.aLow : compare->place == Place::X ? &r.xLow : &r.yLow;
     Values* high = compare->place == Place::A ? &r.aHigh : compare->place == Place::X ? &r.xHigh : &r.yHigh;
+    std::optional<Values>* held = compare->place == Place::A ? &r.aWhole : compare->place == Place::X ? &r.xWhole : &r.yWhole;
     if (compare->bits == 8) {
-      *low = low->known ? filter(*low, keep) : (carrySet ? Values::none() : below(bound));
+      if (*held) {
+        // A register held whole keeps the values whose low byte the compare
+        // admits, and its bytes follow them: the high byte is the high byte
+        // of those values, not of every value the whole held.
+        const Values kept = filter(**held, [&keep](std::uint32_t v) { return keep(v & 0xFFu); });
+        *low = lowByte(kept);
+        *high = highByte(kept);
+        *held = wholeOf(kept);
+      } else if (low->known) {
+        *low = filter(*low, keep);
+      } else {
+        const std::optional<Loaded> from = low->from;
+        *low = carrySet ? Values::none() : below(bound);
+        low->from = carrySet ? std::nullopt : from;
+      }
     } else {
-      Values whole = join16(*low, *high);
-      whole = whole.known ? filter(whole, keep) : (carrySet ? Values::none() : below(bound));
+      Values whole = *held ? **held : join16(*low, *high);
+      if (whole.known) {
+        whole = filter(whole, keep);
+      } else {
+        const std::optional<Loaded> from = whole.from;
+        whole = carrySet ? Values::none() : below(bound);
+        whole.from = carrySet ? std::nullopt : from;
+      }
       *low = lowByte(whole);
       *high = highByte(whole);
+      *held = wholeOf(whole);
     }
     return state;
   }

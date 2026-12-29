@@ -21,7 +21,9 @@
 // which is how a jump through a table becomes a set of destinations when the
 // index is bounded and the table is in the cartridge. Memory is otherwise
 // unknown: a load from work RAM or a register is a value the runtime supplies,
-// and the analysis says so by knowing nothing about it.
+// and the analysis says so by knowing nothing about it — except, for a load
+// from one proven work-RAM address, where it came from, which it carries until
+// the value is computed with or bounded.
 //
 // Paths are the program's own: falling through, branching, jumping, calling and
 // returning, and the destinations a run saw or an earlier analysis derived. A
@@ -72,6 +74,18 @@ struct Symbol {
   friend bool operator==(const Symbol&, const Symbol&) = default;
 };
 
+// Where a value that is not known was loaded from, when every path proves one
+// work-RAM address for the load: the address in bank `$7E` or `$7F`, and the
+// width. The analysis carries it through copies, transfers, pushes, pulls and
+// the splitting and joining of a register's bytes, and keeps it on the set a
+// mask or a compare bounds the value to; an operation that computes drops it,
+// and so does a call's entry, since the load was the caller's.
+struct Loaded {
+  Address address = 0;
+  unsigned bits = 8;
+  friend bool operator==(const Loaded&, const Loaded&) = default;
+};
+
 // The values a place can hold as every path proves them: not known, or a set.
 // One value is a fact; several are what different paths prove, or the values an
 // idiom bounded an index to. `values` is sorted and distinct. A value that is not
@@ -84,11 +98,14 @@ struct Values {
   // left leaves the low bit clear, a shift right the high one, and a mask says
   // which bits it admits. Zero when the value is known.
   std::uint32_t zeroBits = 0;
+  // The work-RAM address the value was loaded from, when the paths prove one;
+  // on a known set, the address the value it was bounded from was loaded from.
+  std::optional<Loaded> from;
 
-  [[nodiscard]] static Values one(std::uint32_t value) { return Values{true, {value}, std::nullopt, 0}; }
+  [[nodiscard]] static Values one(std::uint32_t value) { return Values{true, {value}, std::nullopt, 0, std::nullopt}; }
   [[nodiscard]] static Values none() { return Values{}; }
   [[nodiscard]] static Values entry(Place place, std::uint8_t part) {
-    return Values{false, {}, Symbol{place, part, 0}, 0};
+    return Values{false, {}, Symbol{place, part, 0}, 0, std::nullopt};
   }
 
   // The one value, when there is exactly one.
@@ -113,8 +130,15 @@ struct RegisterState {
   Values s;
   Values dbr;
   Values pbr;
+  // The whole of A, X or Y where its set is not the product of its two bytes'
+  // sets — a compare against an immediate and a branch on the carry bound a
+  // sixteen-bit register to the values below the immediate, and two byte sets
+  // cannot hold that — and nothing where it is.
+  std::optional<Values> aWhole, xWhole, yWhole;
 
-  // A register whole: the product of its two bytes, or not known when either is.
+  // A register whole: the set held whole where there is one; otherwise the
+  // product of its two bytes, or not known when either is. A whole is held only
+  // where it is not the product of the bytes, so each set has one form.
   [[nodiscard]] Values a() const;
   [[nodiscard]] Values x() const;
   [[nodiscard]] Values y() const;
