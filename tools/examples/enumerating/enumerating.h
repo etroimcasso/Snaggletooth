@@ -22,12 +22,12 @@ namespace snaggletooth::examples {
 // at `$8400`, run-length at `$8440`, the endless kind at `$8480`, and raw of
 // 255 bytes at `$84C0`; every other entry builds 32.
 //
-// The second loader, `sub_008500`, is the same body over a table of four at
-// `$8600`, its index loaded from `$7F:0012` inside it; reset calls it for the
-// entry at `$8380`. Reset then jumps through the pointer at `$807C` to
-// `loc_008700`, which copies sixteen bytes from `$9000` to `$7F:0100`, sends
-// them to VRAM on channel 1, and jumps back to `$807E`. The third loader,
-// `sub_008800`, takes an index in A at sixteen bits, which reset bounds with a
+// The second loader, `sub_008500`, loads its index from `$7F:0012` inside it
+// and masks it with `$0006`, then runs the first loader's body over a table of
+// four at `$8600`; reset stores 4 there and calls it, for the entry at `$8380`.
+// Reset then jumps through the pointer at `$807C` to `loc_008700`, which copies
+// sixteen bytes from `$9000` to `$7F:0100`, sends them to VRAM on channel 1,
+// and jumps back to `$807E`. The third loader, `sub_008800`, takes an index in A at sixteen bits, which reset bounds with a
 // compare against four and a branch on the carry: it copies sixteen bytes of
 // the blob the table at `$8900` points at into `$7F:0200`, and reset sends them
 // to CGRAM on channel 2. The fourth, `sub_008B00`, takes an index in A at eight
@@ -35,7 +35,7 @@ namespace snaggletooth::examples {
 // the table at `$8C00` points at into `$7F:0300`, waits for the vertical
 // blank, and sends them to OAM on channel 3. Both tables point at the four
 // blobs at `$8A00`, `$8A20`, `$8A40` and `$8A60`. Reset calls them for entries
-// 1 and 2, and idles.
+// 1 and 2, then calls the sixth routine, and idles.
 //
 // The fifth loader, `sub_008D00`, takes an index in A at sixteen bits and
 // writes X before it reads it. It reads a pointer from the table at `$8F00`,
@@ -48,7 +48,14 @@ namespace snaggletooth::examples {
 // 48 and sends them all; `$9180` builds 48 and sends 16; `$8A10` builds the
 // 32 bytes from `$8A12`, across the blob at `$8A20`, and sends them all; and
 // `$8A30` builds the 48 from `$8A32`, across the blobs at `$8A40` and `$8A60`,
-// and sends 16. Every site the tests name is commented with its address.
+// and sends 16.
+//
+// The sixth routine, `sub_009200`, stores `$0002` to `$7F:0018` and then loads
+// its index from there, masked with `$0006`: it copies sixteen bytes of the
+// blob the table at `$9300` points at into `$7F:0500` and sends them to VRAM on
+// channel 5. The table's four entries point at the blobs at `$9400`, `$9410`,
+// `$9420` and `$9430`, blob b's byte i holding `$C0 + $10 * b + i`. Every site
+// the tests name is commented with its address.
 inline std::vector<std::uint8_t> enumeratingImage() {
   std::vector<std::uint8_t> rom = loRomImage(1);
   rom[0x7FC0u + 0x2Au] = 0x00u;  // native NMI -> $8E00
@@ -135,7 +142,8 @@ inline std::vector<std::uint8_t> enumeratingImage() {
       0x29u, 0x03u,                // $80DB AND #$03
       0x20u, 0x00u, 0x8Bu,         // $80DD JSR !$8B00      sub_008B00, entry 2, A8
       0xC2u, 0x20u,                // $80E0 REP #$20
-      0x80u, 0xFEu,                // $80E2 BRA *           idle while the interrupts come
+      0x20u, 0x00u, 0x92u,         // $80E2 JSR !$9200      sub_009200
+      0x80u, 0xFEu,                // $80E5 BRA *           idle while the interrupts come
   });
   // The first loader. The pointer's bank is `$02`, which reset clears; the
   // length goes to `$04`, a run's count to `$06`.
@@ -195,64 +203,66 @@ inline std::vector<std::uint8_t> enumeratingImage() {
       0x8Fu, 0x0Bu, 0x42u, 0x00u,  // $817C STA $00:420B    MDMAEN: channel 0
       0x60u,                       // $8180 RTS
   });
-  // The second loader: its index from work RAM, then the first loader's body
-  // over the table at `$8600`.
+  // The second loader: its index loaded from work RAM and masked, then the
+  // first loader's body over the table at `$8600`.
   put(rom, 0x0500u, {
-      0xAEu, 0x12u, 0x00u,         // $8500 LDX !$0012      the index, loaded from work RAM
-      0xBFu, 0x00u, 0x86u, 0x00u,  // $8503 LDA $00:8600,X   the blob's address, from the table
-      0x85u, 0x00u,                // $8507 STA $00         the pointer, in the direct page
-      0xE2u, 0x20u,                // $8509 SEP #$20        A8
-      0x64u, 0x05u,                // $850B STZ $05         the length's high byte
-      0xA0u, 0x01u, 0x00u,         // $850D LDY #$0001
-      0xB7u, 0x00u,                // $8510 LDA [$00],Y     the length
-      0x85u, 0x04u,                // $8512 STA $04
-      0xA7u, 0x00u,                // $8514 LDA [$00]       the kind
-      0xF0u, 0x0Eu,                // $8516 BEQ             0: raw
-      0xC9u, 0x01u,                // $8518 CMP #$01
-      0xF0u, 0x1Du,                // $851A BEQ             1: run-length
-      0xC9u, 0x03u,                // $851C CMP #$03
-      0xD0u, 0x35u,                // $851E BNE             2: the loop that never ends
-      0xA9u, 0x80u,                // $8520 LDA #$80        3: forced blank first, then raw
-      0x8Fu, 0x00u, 0x21u, 0x00u,  // $8522 STA $00:2100    INIDISP
-      0xA2u, 0x00u, 0x00u,         // $8526 LDX #$0000      the output index
-      0xA0u, 0x02u, 0x00u,         // $8529 LDY #$0002      the blob's bytes after the header
-      0xB7u, 0x00u,                // $852C LDA [$00],Y
-      0x9Du, 0x00u, 0x00u,         // $852E STA !$0000,X    $7F:0000+X
-      0xE8u,                       // $8531 INX
-      0xC8u,                       // $8532 INY
-      0xE4u, 0x04u,                // $8533 CPX $04
-      0xD0u, 0xF5u,                // $8535 BNE
-      0x80u, 0x1Eu,                // $8537 BRA             send
-      0xA2u, 0x00u, 0x00u,         // $8539 LDX #$0000
-      0xA0u, 0x02u, 0x00u,         // $853C LDY #$0002
-      0xB7u, 0x00u,                // $853F LDA [$00],Y     the count
-      0x85u, 0x06u,                // $8541 STA $06
-      0xC8u,                       // $8543 INY
-      0xB7u, 0x00u,                // $8544 LDA [$00],Y     the value
-      0xC8u,                       // $8546 INY
-      0x9Du, 0x00u, 0x00u,         // $8547 STA !$0000,X    $7F:0000+X
-      0xE8u,                       // $854A INX
-      0xC6u, 0x06u,                // $854B DEC $06
-      0xD0u, 0xF8u,                // $854D BNE
-      0xE4u, 0x04u,                // $854F CPX $04
-      0xD0u, 0xECu,                // $8551 BNE
-      0x80u, 0x02u,                // $8553 BRA             send
-      0x80u, 0xFEu,                // $8555 BRA *
-      0xA9u, 0x01u,                // $8557 LDA #$01
-      0x8Fu, 0x00u, 0x43u, 0x00u,  // $8559 STA $00:4300    DMAP0 = $01: a word, two registers
-      0xA9u, 0x18u,                // $855D LDA #$18
-      0x8Fu, 0x01u, 0x43u, 0x00u,  // $855F STA $00:4301    BBAD0 = VMDATAL
-      0xA9u, 0x00u,                // $8563 LDA #$00
-      0x8Fu, 0x02u, 0x43u, 0x00u,  // $8565 STA $00:4302    A1T0 low
-      0x8Fu, 0x03u, 0x43u, 0x00u,  // $8569 STA $00:4303    A1T0 high: $0000
-      0x8Fu, 0x06u, 0x43u, 0x00u,  // $856D STA $00:4306    DAS0 high
-      0xA9u, 0x7Fu,                // $8571 LDA #$7F
-      0x8Fu, 0x04u, 0x43u, 0x00u,  // $8573 STA $00:4304    A1B0
-      0xA5u, 0x04u,                // $8577 LDA $04
-      0x8Fu, 0x05u, 0x43u, 0x00u,  // $8579 STA $00:4305    DAS0 low: the length
-      0xA9u, 0x01u,                // $857D LDA #$01
-      0x8Fu, 0x0Bu, 0x42u, 0x00u,  // $857F STA $00:420B    MDMAEN: channel 0
-      0x60u,                       // $8583 RTS
+      0xADu, 0x12u, 0x00u,         // $8500 LDA !$0012      the index, loaded from work RAM: A16, X16
+      0x29u, 0x06u, 0x00u,         // $8503 AND #$0006      bounded to the table's four entries
+      0xAAu,                       // $8506 TAX
+      0xBFu, 0x00u, 0x86u, 0x00u,  // $8507 LDA $00:8600,X   the blob's address, from the table
+      0x85u, 0x00u,                // $850B STA $00         the pointer, in the direct page
+      0xE2u, 0x20u,                // $850D SEP #$20        A8
+      0x64u, 0x05u,                // $850F STZ $05         the length's high byte
+      0xA0u, 0x01u, 0x00u,         // $8511 LDY #$0001
+      0xB7u, 0x00u,                // $8514 LDA [$00],Y     the length
+      0x85u, 0x04u,                // $8516 STA $04
+      0xA7u, 0x00u,                // $8518 LDA [$00]       the kind
+      0xF0u, 0x0Eu,                // $851A BEQ             0: raw
+      0xC9u, 0x01u,                // $851C CMP #$01
+      0xF0u, 0x1Du,                // $851E BEQ             1: run-length
+      0xC9u, 0x03u,                // $8520 CMP #$03
+      0xD0u, 0x35u,                // $8522 BNE             2: the loop that never ends
+      0xA9u, 0x80u,                // $8524 LDA #$80        3: forced blank first, then raw
+      0x8Fu, 0x00u, 0x21u, 0x00u,  // $8526 STA $00:2100    INIDISP
+      0xA2u, 0x00u, 0x00u,         // $852A LDX #$0000      the output index
+      0xA0u, 0x02u, 0x00u,         // $852D LDY #$0002      the blob's bytes after the header
+      0xB7u, 0x00u,                // $8530 LDA [$00],Y
+      0x9Du, 0x00u, 0x00u,         // $8532 STA !$0000,X    $7F:0000+X
+      0xE8u,                       // $8535 INX
+      0xC8u,                       // $8536 INY
+      0xE4u, 0x04u,                // $8537 CPX $04
+      0xD0u, 0xF5u,                // $8539 BNE
+      0x80u, 0x1Eu,                // $853B BRA             send
+      0xA2u, 0x00u, 0x00u,         // $853D LDX #$0000
+      0xA0u, 0x02u, 0x00u,         // $8540 LDY #$0002
+      0xB7u, 0x00u,                // $8543 LDA [$00],Y     the count
+      0x85u, 0x06u,                // $8545 STA $06
+      0xC8u,                       // $8547 INY
+      0xB7u, 0x00u,                // $8548 LDA [$00],Y     the value
+      0xC8u,                       // $854A INY
+      0x9Du, 0x00u, 0x00u,         // $854B STA !$0000,X    $7F:0000+X
+      0xE8u,                       // $854E INX
+      0xC6u, 0x06u,                // $854F DEC $06
+      0xD0u, 0xF8u,                // $8551 BNE
+      0xE4u, 0x04u,                // $8553 CPX $04
+      0xD0u, 0xECu,                // $8555 BNE
+      0x80u, 0x02u,                // $8557 BRA             send
+      0x80u, 0xFEu,                // $8559 BRA *
+      0xA9u, 0x01u,                // $855B LDA #$01
+      0x8Fu, 0x00u, 0x43u, 0x00u,  // $855D STA $00:4300    DMAP0 = $01: a word, two registers
+      0xA9u, 0x18u,                // $8561 LDA #$18
+      0x8Fu, 0x01u, 0x43u, 0x00u,  // $8563 STA $00:4301    BBAD0 = VMDATAL
+      0xA9u, 0x00u,                // $8567 LDA #$00
+      0x8Fu, 0x02u, 0x43u, 0x00u,  // $8569 STA $00:4302    A1T0 low
+      0x8Fu, 0x03u, 0x43u, 0x00u,  // $856D STA $00:4303    A1T0 high: $0000
+      0x8Fu, 0x06u, 0x43u, 0x00u,  // $8571 STA $00:4306    DAS0 high
+      0xA9u, 0x7Fu,                // $8575 LDA #$7F
+      0x8Fu, 0x04u, 0x43u, 0x00u,  // $8577 STA $00:4304    A1B0
+      0xA5u, 0x04u,                // $857B LDA $04
+      0x8Fu, 0x05u, 0x43u, 0x00u,  // $857D STA $00:4305    DAS0 low: the length
+      0xA9u, 0x01u,                // $8581 LDA #$01
+      0x8Fu, 0x0Bu, 0x42u, 0x00u,  // $8583 STA $00:420B    MDMAEN: channel 0
+      0x60u,                       // $8587 RTS
   });
   // The routine reset jumps to.
   put(rom, 0x0700u, {
@@ -441,6 +451,47 @@ inline std::vector<std::uint8_t> enumeratingImage() {
   sized(0x1180u, 0x30u, 0x10u, 0x80u);  // $9180: entry 2
   put(rom, 0x0A10u, {0x20u, 0x20u});    // $8A10: entry 3
   put(rom, 0x0A30u, {0x30u, 0x10u});    // $8A30: entry 4
+  // The sixth routine: it stores its own index in work RAM, then loads and
+  // masks it, and copies sixteen bytes of the blob the table at `$9300` points
+  // at into `$7F:0500`, which it sends to VRAM on channel 5.
+  put(rom, 0x1200u, {
+      0xA9u, 0x02u, 0x00u,         // $9200 LDA #$0002      sub_009200: A16, X16
+      0x8Du, 0x18u, 0x00u,         // $9203 STA !$0018      $7F:0018: the index, the routine's own store
+      0xADu, 0x18u, 0x00u,         // $9206 LDA !$0018
+      0x29u, 0x06u, 0x00u,         // $9209 AND #$0006
+      0xAAu,                       // $920C TAX
+      0xBFu, 0x00u, 0x93u, 0x00u,  // $920D LDA $00:9300,X  the blob's address
+      0x85u, 0x00u,                // $9211 STA $00
+      0xE2u, 0x20u,                // $9213 SEP #$20
+      0xA0u, 0x00u, 0x00u,         // $9215 LDY #$0000
+      0xB7u, 0x00u,                // $9218 LDA [$00],Y
+      0x99u, 0x00u, 0x05u,         // $921A STA !$0500,Y    $7F:0500+Y
+      0xC8u,                       // $921D INY
+      0xC0u, 0x10u, 0x00u,         // $921E CPY #$0010
+      0xD0u, 0xF5u,                // $9221 BNE
+      0xA9u, 0x01u,                // $9223 LDA #$01
+      0x8Fu, 0x50u, 0x43u, 0x00u,  // $9225 STA $00:4350    DMAP5 = $01: a word, two registers
+      0xA9u, 0x18u,                // $9229 LDA #$18
+      0x8Fu, 0x51u, 0x43u, 0x00u,  // $922B STA $00:4351    BBAD5 = VMDATAL
+      0xA9u, 0x00u,                // $922F LDA #$00
+      0x8Fu, 0x52u, 0x43u, 0x00u,  // $9231 STA $00:4352    A1T5 low
+      0x8Fu, 0x56u, 0x43u, 0x00u,  // $9235 STA $00:4356    DAS5 high
+      0xA9u, 0x05u,                // $9239 LDA #$05
+      0x8Fu, 0x53u, 0x43u, 0x00u,  // $923B STA $00:4353    A1T5 high: $0500
+      0xA9u, 0x7Fu,                // $923F LDA #$7F
+      0x8Fu, 0x54u, 0x43u, 0x00u,  // $9241 STA $00:4354    A1B5
+      0xA9u, 0x10u,                // $9245 LDA #$10
+      0x8Fu, 0x55u, 0x43u, 0x00u,  // $9247 STA $00:4355    DAS5 low: 16
+      0xA9u, 0x20u,                // $924B LDA #$20
+      0x8Fu, 0x0Bu, 0x42u, 0x00u,  // $924D STA $00:420B    MDMAEN: channel 5
+      0xC2u, 0x20u,                // $9251 REP #$20
+      0x60u,                       // $9253 RTS
+  });
+  words(0x1300u, {0x9400u, 0x9410u, 0x9420u, 0x9430u});  // $9300
+  // Its four blobs of sixteen bytes: blob b's byte i is $C0 + $10 * b + i.
+  for (std::size_t blob = 0; blob < 4; ++blob) {
+    for (std::size_t i = 0; i < 16; ++i) rom[0x1400u + 0x10u * blob + i] = static_cast<std::uint8_t>(0xC0u + 0x10u * blob + i);
+  }
   return rom;
 }
 

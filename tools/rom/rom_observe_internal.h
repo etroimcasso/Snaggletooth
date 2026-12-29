@@ -1620,24 +1620,37 @@ struct Lockstep final : CheckHook {
   }
 };
 
-// One value to run a routine for: the register, its width and the value.
+// One value to run a routine for: the input, its width and the value.
 struct VariantSetting {
   InputRegister reg = InputRegister::X;
   unsigned bits = 8;
+  // The address it sets, for a memory input.
+  std::optional<Address> memory;
   std::uint32_t value = 0;
 };
 
-// A value as a note names it: the register, `=`, and `$XX` at eight bits or
+// A value as a note names it: the input, `=`, and `$XX` at eight bits or
 // `$XXXX` at sixteen.
 inline std::string variantText(const VariantSetting& setting) {
-  return std::string(inputRegisterName(setting.reg)) + "=$" + text::hex(setting.value, setting.bits == 8u ? 2 : 4);
+  return inputName(setting.reg, setting.memory) + "=$" + text::hex(setting.value, setting.bits == 8u ? 2 : 4);
 }
 
-// The snapshot's state with the value in its register: the accumulator's low
-// byte alone at eight bits, its high byte as the snapshot held it; an index
-// whole, its high byte zero at eight bits, as the chip keeps an eight-bit index.
-inline void setInput(SnesState& state, const VariantSetting& setting) {
+// The snapshot's state with the value in its input. A register: the
+// accumulator's low byte alone at eight bits, its high byte as the snapshot held
+// it; an index whole, its high byte zero at eight bits, as the chip keeps an
+// eight-bit index. A work-RAM address: the byte there, and at sixteen bits the
+// byte after it the high byte, in work RAM and in `copy`, whose bytes say the
+// toolkit supplied them (`Provenance::supplied`).
+inline void setInput(SnesState& state, const VariantSetting& setting, ir::Provenance& copy) {
   const auto value = static_cast<std::uint16_t>(setting.value);
+  if (setting.memory) {
+    const std::optional<std::size_t> index = ir::Provenance::workRamIndex(*setting.memory);
+    if (!index) throw std::logic_error("a memory input lies outside work RAM");
+    state.wram[*index] = static_cast<std::uint8_t>(value & 0xFFu);
+    if (setting.bits == 16u) state.wram[*index + 1u] = static_cast<std::uint8_t>(value >> 8);
+    copy.supplied(*setting.memory, setting.bits / 8u);
+    return;
+  }
   switch (setting.reg) {
     case InputRegister::A:
       state.cpu.a = setting.bits == 16u ? value : static_cast<std::uint16_t>((state.cpu.a & 0xFF00u) | (value & 0xFFu));
@@ -1651,6 +1664,12 @@ inline void setInput(SnesState& state, const VariantSetting& setting) {
 // beside `step` and `rec` until the routine returns, refuses or runs out of
 // budget, `pads` told before the first step and after each. Answers the run,
 // or nothing with the refusing note in `notes`.
+//
+// For a memory input, the first access the routine's frames make to the
+// input's bytes decides, the CPU's in order and then an engine's, an interrupt
+// handler's excepted: a read lets the run go on, and a write — the load was of
+// the routine's own store — refuses the value with no note and sets
+// `inputWritten`, for the caller to say once for the input.
 //
 // The caller restores `sandbox`, binds `copy` — the snapshot's shadow — to
 // `rec`, and builds `step` over `copy` from the restored registers, expecting
@@ -1681,6 +1700,7 @@ inline void setInput(SnesState& state, const VariantSetting& setting) {
 [[nodiscard]] inline std::optional<EnumeratedRun> runVariant(const Snapshot& snapshot, const Planned& planned,
                                                              std::span<const std::uint16_t> recordedClasses,
                                                              std::vector<bool>& scratch, bool& wroteScratch,
+                                                             bool& inputWritten,
                                                              const VariantSetting& setting, Snes& sandbox, Lockstep& step,
                                                              Recorder& rec, ir::Provenance& copy,
                                                              std::span<const std::uint8_t> rom, const CartridgeBoard& board,
@@ -1700,6 +1720,19 @@ inline void setInput(SnesState& state, const VariantSetting& setting) {
     notes.push_back(head + why);
     cycles += spent;
     return std::optional<EnumeratedRun>{};
+  };
+  inputWritten = false;
+  // The input's bytes, as work-RAM indices, until the routine's first access to
+  // them decides.
+  std::optional<std::size_t> inputFirst;
+  std::size_t inputEnd = 0;
+  if (setting.memory) {
+    inputFirst = ir::Provenance::workRamIndex(*setting.memory);
+    if (inputFirst) inputEnd = *inputFirst + setting.bits / 8u;
+  }
+  const auto inputByte = [&](Address address) {
+    const std::optional<std::size_t> index = ir::Provenance::workRamIndex(address);
+    return inputFirst && index && *index >= *inputFirst && *index < inputEnd;
   };
   pads.present(sandbox, frame, snapshot.spent, false);
   for (;;) {
@@ -1721,6 +1754,30 @@ inline void setInput(SnesState& state, const VariantSetting& setting) {
                     "; not lifted");
     }
     if (copy.within(routine)) {
+      if (inputFirst) {
+        bool writtenFirst = false;
+        bool decided = false;
+        for (const BusAccess& access : rec.cpu.data) {
+          if (!inputByte(access.address)) continue;
+          writtenFirst = access.write;
+          decided = true;
+          break;
+        }
+        if (!decided) {
+          for (const Address address : rec.engineWrites) {
+            if (!inputByte(address)) continue;
+            writtenFirst = true;
+            decided = true;
+            break;
+          }
+        }
+        if (decided) inputFirst.reset();
+        if (writtenFirst) {
+          inputWritten = true;
+          cycles += spent;
+          return std::nullopt;
+        }
+      }
       for (const BusAccess& access : rec.cpu.data) {
         if (!access.write) continue;
         if (const std::optional<std::size_t> index = ir::Provenance::workRamIndex(access.address)) {
@@ -1787,6 +1844,7 @@ inline void setInput(SnesState& state, const VariantSetting& setting) {
   EnumeratedRun run{.routine = planned.routine.address,
                     .reg = setting.reg,
                     .bits = setting.bits,
+                    .memory = setting.memory,
                     .values = {setting.value},
                     .enteredFrom = snapshot.enteredFrom,
                     .extents = {}};

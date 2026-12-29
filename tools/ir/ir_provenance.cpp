@@ -255,16 +255,10 @@ void Provenance::wrote(Place place, unsigned bits) noexcept {
 }
 
 std::optional<std::size_t> Provenance::workRamIndex(Address address) noexcept {
-  const std::uint32_t bank = (address >> 16) & 0xFFu;
-  const std::uint32_t offset = address & 0xFFFFu;
-  if (bank == 0x7Eu || bank == 0x7Fu) return ((bank - 0x7Eu) << 16) | offset;
-  if (inSystemBank(address) && offset < 0x2000u) return offset;
-  return std::nullopt;
+  return ir::workRamIndex(address);
 }
 
-Address Provenance::workRamAddress(std::size_t index) noexcept {
-  return 0x7E0000u + static_cast<Address>(index);
-}
+Address Provenance::workRamAddress(std::size_t index) noexcept { return ir::workRamAddress(index); }
 
 bool Provenance::inSystemBank(Address address) noexcept {
   const std::uint32_t bank = (address >> 16) & 0xFFu;
@@ -339,6 +333,18 @@ void Provenance::written(Address address, Origin origin, Writer writer) {
   const Invocation& running = frames_[running_];
   invocation_[*index] = running.id;
   hold(running.id);
+}
+
+void Provenance::supplied(Address address, unsigned bytes) {
+  for (unsigned byte = 0; byte < bytes; ++byte) {
+    const std::optional<std::size_t> index = workRamIndex((address + byte) & 0xFFFFFFu);
+    if (!index) continue;
+    workRam_[*index] = kNoOrigin;
+    writers_[*index] = Writer{};
+    written_[*index] = false;
+    if (const std::uint32_t old = invocation_[*index]; old != 0) release(old);
+    invocation_[*index] = 0;
+  }
 }
 
 void Provenance::hold(std::uint32_t invocation) { ++refs_[invocation]; }

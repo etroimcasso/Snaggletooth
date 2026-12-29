@@ -53,7 +53,57 @@ std::optional<EnumerationInput> inputOf(InputRegister reg, bool wide, bool settl
   if (!settled) return std::nullopt;
   const ir::Values& values = wide ? whole : low;
   if (!values.known || values.values.size() < 2) return std::nullopt;
-  return EnumerationInput{.reg = reg, .bits = wide ? 16u : 8u, .values = values.values};
+  return EnumerationInput{.reg = reg, .bits = wide ? 16u : 8u, .values = values.values, .memory = std::nullopt};
+}
+
+// The nodes at an address, every mode it reads under, by index into the
+// program's nodes.
+std::vector<std::size_t> nodesAt(const CartridgeDisassembly& disassembly, Address address) {
+  const std::vector<ir::Node>& nodes = disassembly.program.nodes;
+  std::vector<std::size_t> out;
+  auto at = std::lower_bound(nodes.begin(), nodes.end(), address,
+                             [](const ir::Node& node, Address wanted) { return node.instruction.address < wanted; });
+  for (; at != nodes.end() && at->instruction.address == address; ++at) {
+    out.push_back(static_cast<std::size_t>(at - nodes.begin()));
+  }
+  return out;
+}
+
+// The work-RAM addresses a routine loads a value from and then bounds, each at
+// the width of its load, with every value a bound admits at any of the
+// routine's nodes: A, X and Y read at the width the node's mode gives them, the
+// low byte alone at eight bits, and a set of two values or more that carries
+// the address it was loaded from adds its values under that address.
+std::map<std::pair<Address, unsigned>, std::set<std::uint32_t>> memoryInputs(const CartridgeDisassembly& disassembly,
+                                                                            const ProvenProgram& proven,
+                                                                            const Routine& routine) {
+  std::map<std::pair<Address, unsigned>, std::set<std::uint32_t>> out;
+  const std::vector<ir::Node>& nodes = disassembly.program.nodes;
+  const auto add = [&](const ir::Values& v) {
+    if (!v.known || v.values.size() < 2 || !v.from) return;
+    out[{v.from->address, v.from->bits}].insert(v.values.begin(), v.values.end());
+  };
+  for (const Address line : routine.lines) {
+    for (const std::size_t index : nodesAt(disassembly, line)) {
+      const ir::State* state = proven.flow->before(index);
+      if (state == nullptr) continue;
+      const ir::Mode& mode = nodes[index].mode;
+      const ir::RegisterState& r = state->registers;
+      if (mode.emulation || (mode.accumulatorKnown && mode.accumulator8)) {
+        add(r.aLow);
+      } else if (mode.accumulatorKnown) {
+        add(r.a());
+      }
+      if (mode.emulation || (mode.indexKnown && mode.index8)) {
+        add(r.xLow);
+        add(r.yLow);
+      } else if (mode.indexKnown) {
+        add(r.x());
+        add(r.y());
+      }
+    }
+  }
+  return out;
 }
 
 // The bytes of A, X and Y as six bits: A's low byte 1 and high 2, X's 4 and 8, Y's 16 and 32.
@@ -158,17 +208,8 @@ const Routine* routineAtAddress(const CartridgeDisassembly& disassembly, Address
   // The routine's nodes, every mode at each of its lines, by index into `nodes`.
   std::vector<std::size_t> own;
   std::map<std::size_t, std::size_t> slotOf;
-  const auto nodesAt = [&](Address address) {
-    std::vector<std::size_t> out;
-    auto at = std::lower_bound(nodes.begin(), nodes.end(), address,
-                               [](const ir::Node& node, Address wanted) { return node.instruction.address < wanted; });
-    for (; at != nodes.end() && at->instruction.address == address; ++at) {
-      out.push_back(static_cast<std::size_t>(at - nodes.begin()));
-    }
-    return out;
-  };
   for (const Address line : lines) {
-    for (const std::size_t index : nodesAt(line)) {
+    for (const std::size_t index : nodesAt(disassembly, line)) {
       slotOf.emplace(index, own.size());
       own.push_back(index);
     }
@@ -192,7 +233,7 @@ const Routine* routineAtAddress(const CartridgeDisassembly& disassembly, Address
         out.beyond = kEveryByte;
         return;
       }
-      const std::vector<std::size_t> at = nodesAt(*address);
+      const std::vector<std::size_t> at = nodesAt(disassembly, *address);
       if (at.empty()) out.beyond = kEveryByte;
       for (const std::size_t index : at) out.next.push_back(slotOf.at(index));
     };
@@ -265,7 +306,7 @@ const Routine* routineAtAddress(const CartridgeDisassembly& disassembly, Address
   }
 
   LiveBytes answer = 0;
-  const std::vector<std::size_t> entry = nodesAt(routine.address);
+  const std::vector<std::size_t> entry = nodesAt(disassembly, routine.address);
   if (entry.empty()) answer = kEveryByte;
   for (const std::size_t index : entry) {
     const auto slot = slotOf.find(index);
@@ -390,18 +431,28 @@ EnumerationPlan enumerationPlan(const CartridgeDisassembly& disassembly, const P
           inputOf(InputRegister::Y, indexWide, indexSettled, r.y(), r.yLow)}) {
       if (input) bounded.push_back(*input);
     }
-    if (bounded.empty()) {
+    const std::map<std::pair<Address, unsigned>, std::set<std::uint32_t>> memory =
+        memoryInputs(disassembly, proven, routine);
+    if (bounded.empty() && memory.empty()) {
       notes.push_back(head + "no input every path bounds; not run");
       continue;
     }
-    const LiveBytes live = liveAtEntry(disassembly, routine, known, visiting);
-    for (EnumerationInput& input : bounded) {
-      if (readsInput(live, input)) {
-        planned.inputs.push_back(std::move(input));
-      } else {
-        notes.push_back(head + std::string(inputRegisterName(input.reg)) +
-                        " is bounded on every path and read on none before it is written; not an input");
+    if (!bounded.empty()) {
+      const LiveBytes live = liveAtEntry(disassembly, routine, known, visiting);
+      for (EnumerationInput& input : bounded) {
+        if (readsInput(live, input)) {
+          planned.inputs.push_back(std::move(input));
+        } else {
+          notes.push_back(head + std::string(inputRegisterName(input.reg)) +
+                          " is bounded on every path and read on none before it is written; not an input");
+        }
       }
+    }
+    for (const auto& [input, values] : memory) {
+      planned.inputs.push_back(EnumerationInput{.reg = InputRegister::A,
+                                                .bits = input.second,
+                                                .values = std::vector<std::uint32_t>(values.begin(), values.end()),
+                                                .memory = input.first});
     }
     if (planned.inputs.empty()) continue;
     plan.routines.push_back(std::move(planned));

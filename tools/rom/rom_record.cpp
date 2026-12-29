@@ -583,9 +583,13 @@ bool writerBefore(const StagedWriter& a, const StagedWriter& b) {
   return a.writer < b.writer;
 }
 
-// The order the run reports outcomes in: by routine, then register, then the first value.
+// The order the run reports outcomes in: by routine, then the register inputs
+// before the memory inputs, the memory inputs by address, then by register,
+// then by the first value.
 bool outcomeBefore(const EnumeratedRun& a, const EnumeratedRun& b) {
   if (a.routine != b.routine) return a.routine < b.routine;
+  if (a.memory.has_value() != b.memory.has_value()) return !a.memory.has_value();
+  if (a.memory && *a.memory != *b.memory) return *a.memory < *b.memory;
   if (a.reg != b.reg) return static_cast<int>(a.reg) < static_cast<int>(b.reg);
   const std::uint32_t first = a.values.empty() ? 0u : a.values.front();
   const std::uint32_t second = b.values.empty() ? 0u : b.values.front();
@@ -621,6 +625,7 @@ void joinEnumerated(std::vector<EnumeratedRun>& into, const std::vector<Enumerat
   for (const EnumeratedRun& outcome : from) {
     const auto same = std::find_if(into.begin(), into.end(), [&](const EnumeratedRun& held) {
       return held.routine == outcome.routine && held.reg == outcome.reg && held.bits == outcome.bits &&
+             held.memory == outcome.memory &&
              held.enteredFrom == outcome.enteredFrom && held.extents == outcome.extents;
     });
     if (same != into.end()) {
@@ -922,7 +927,7 @@ void renderRecord(const RunRecord& record, std::size_t imageBytes, std::optional
   }
   if (!o.enumerated.empty()) out += "\n";
   for (const EnumeratedRun& run : o.enumerated) {
-    out += "enumerated " + address24(run.routine) + " " + std::string(inputRegisterName(run.reg)) + " bits " +
+    out += "enumerated " + address24(run.routine) + " " + inputName(run.reg, run.memory) + " bits " +
            std::to_string(run.bits) + " values " + valuesText(run.bits, run.values) + " entered-from " +
            address24(run.enteredFrom) + "\n";
     for (const EnumeratedExtent& extent : run.extents) {
@@ -1214,10 +1219,20 @@ std::optional<RunRecord> parseRecord(std::string_view text, std::string& error) 
       sample.loop = *loop;
       if (f.complete()) o.samples.push_back(std::move(sample));
     } else if (kind == "enumerated") {
-      shape = "an enumerated line is the routine, the register, `bits`, `values` and `entered-from`";
+      shape = "an enumerated line is the routine, the register or the work-RAM address, `bits`, `values` and "
+              "`entered-from`";
       EnumeratedRun run;
       run.routine = f.address();
-      const std::optional<InputRegister> reg = parseInputRegister(f.take());
+      // The word after the routine: a register, or the work-RAM address the
+      // toolkit set.
+      const std::string input(f.take());
+      std::optional<InputRegister> reg;
+      if (!input.empty() && input.front() == '$') {
+        run.memory = parseLongAddress(input);
+        if (run.memory) reg = InputRegister::A;
+      } else {
+        reg = parseInputRegister(input);
+      }
       f.expect("bits");
       run.bits = f.count32();
       f.expect("values");

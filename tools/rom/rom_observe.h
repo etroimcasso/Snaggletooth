@@ -476,22 +476,31 @@ enum class InputRegister : std::uint8_t { A, X, Y };
 // A register as a manifest and a note name it: `A`, `X`, `Y`.
 [[nodiscard]] std::string_view inputRegisterName(InputRegister reg);
 
+// An input as a manifest and a note name it: `A`, `X` or `Y` for a register,
+// `$7E:XXXX` or `$7F:XXXX` for a work-RAM address.
+[[nodiscard]] std::string inputName(InputRegister reg, std::optional<Address> memory);
+
 // The values a line names: sorted runs, `$lo-$hi` for consecutive values, `$lo-$hi/d` for three or more a step `d`
 // apart, a value alone otherwise, joined by `,`; `$XX` at eight bits, `$XXXX` at sixteen, the step in decimal.
 [[nodiscard]] std::string inputValuesText(unsigned bits, std::span<const std::uint32_t> values);
 
-// One register every path into a routine bounds: the register, the width the
-// mode at the routine's entry gives it — 8 or 16 bits — and the values every
-// path proves it holds there, ascending, distinct, each below `1 << bits`.
+// One input of a routine: a register every path into it bounds, with the width
+// the mode at the routine's entry gives it, or a work-RAM address it loads a
+// value from and bounds, with the width of the load — 8 or 16 bits — and the
+// values the paths admit, ascending, distinct, each below `1 << bits`.
 struct EnumerationInput {
   InputRegister reg = InputRegister::X;
   unsigned bits = 8;
   std::vector<std::uint32_t> values;
+  // A memory input: the work-RAM address the routine loads the value from, in
+  // bank `$7E` or `$7F`, and `reg` is not read; nothing for a register input.
+  std::optional<Address> memory;
 };
 
 // A routine a run is to run once for each value of each of its inputs: its
-// address, as the tree places it, its label, and its inputs in the order A, X,
-// Y — only those with two values or more.
+// address, as the tree places it, its label, and its inputs — the registers in
+// the order A, X, Y, then the work-RAM addresses in address order and then
+// width — only those with two values or more.
 struct PlannedRoutine {
   Address address = 0;
   std::string label;
@@ -539,7 +548,7 @@ struct EnumeratedExtent {
 };
 
 // One outcome of the toolkit's runs of a routine: the routine's address, the
-// register it set and at what width, the values that built it — ascending,
+// input it set and at what width, the values that built it — ascending,
 // distinct; every one of them, entered from the same call, built these same
 // extents field for field — the call the run entered the routine from, as the
 // tree places it, and the extents, in address order.
@@ -547,6 +556,8 @@ struct EnumeratedRun {
   Address routine = 0;
   InputRegister reg = InputRegister::X;
   unsigned bits = 8;
+  // The address it set, for a memory input.
+  std::optional<Address> memory;
   std::vector<std::uint32_t> values;
   Address enteredFrom = 0;
   std::vector<EnumeratedExtent> extents;

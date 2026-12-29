@@ -3247,8 +3247,12 @@ TEST(RomDisasm, ARefusedPieceNamesTheFileTheTreeFinallyWrites) {
 
 TEST(RomDisasm, AnEnumeratedLineIsWrittenPerFileExtentClassAndOutcome) {
   const std::vector<std::string> lines = linesStarting(renderManifest(enumeratingLift()), "enumerated ");
-  EXPECT_EQ(lines.size(), 17u);
+  EXPECT_EQ(lines.size(), 19u);
   for (const char* line : {
+           "enumerated vram/00_8300.bin at $7F:0000 bytes 32 to Vram by sub_008500 $7F:0012=$0000 entered from "
+           "$00:8076 exact",
+           "enumerated vram/00_8380.bin at $7F:0000 bytes 32 to Vram by sub_008500 $7F:0012=$0004 entered from "
+           "$00:8076 exact",
            "enumerated vram/00_8300.bin at $7F:0000 bytes 32 to Vram by sub_008100 X=$0000 entered from $00:804A exact",
            "enumerated vram/00_8380.bin at $7F:0000 bytes 32 to Vram by sub_008100 X=$0004 entered from $00:804A exact",
            "enumerated staged/00_8A00.bin at $7F:0200 bytes 16 to Cgram by sub_008800 A=$0000 entered from $00:8096 "
@@ -3390,10 +3394,10 @@ TEST(RomDisasm, AProvenTransferFromAnUnwrittenExtentIsNoted) {
 
 TEST(RomDisasm, TheSummaryCountsTheVariants) {
   const EnumerationCount& count = enumeratingLift().enumeration;
-  EXPECT_EQ(count.planned, 21u);
-  EXPECT_EQ(count.run, 21u);
-  EXPECT_EQ(count.returned, 18u);
-  EXPECT_EQ(count.confined, 18u);
+  EXPECT_EQ(count.planned, 29u);
+  EXPECT_EQ(count.run, 26u);
+  EXPECT_EQ(count.returned, 20u);
+  EXPECT_EQ(count.confined, 20u);
   EXPECT_GT(count.cycles, 21'477'272u);
 }
 

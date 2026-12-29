@@ -380,4 +380,20 @@ struct Program {
   }
 };
 
+// The index into work RAM's 128 KB an address reaches — banks `$7E`-`$7F` whole
+// and the first 8 KB of every bank that mirrors them — or nothing for an
+// address outside work RAM; and the address in bank `$7E` or `$7F` an index
+// names.
+[[nodiscard]] inline std::optional<std::size_t> workRamIndex(Address address) noexcept {
+  const std::uint32_t bank = (address >> 16) & 0xFFu;
+  const std::uint32_t offset = address & 0xFFFFu;
+  if (bank == 0x7Eu || bank == 0x7Fu) return ((bank - 0x7Eu) << 16) | offset;
+  const bool systemBank = bank <= 0x3Fu || (bank >= 0x80u && bank <= 0xBFu);
+  if (systemBank && offset < 0x2000u) return offset;
+  return std::nullopt;
+}
+[[nodiscard]] inline Address workRamAddress(std::size_t index) noexcept {
+  return 0x7E0000u + static_cast<Address>(index);
+}
+
 }  // namespace snaggletooth::ir

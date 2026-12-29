@@ -114,6 +114,7 @@ EnumeratedRun outcome(std::vector<std::uint32_t> values, Address extentMemory) {
   return EnumeratedRun{.routine = 0x0080C0,
                        .reg = InputRegister::X,
                        .bits = 8,
+                       .memory = std::nullopt,
                        .values = std::move(values),
                        .enteredFrom = 0x008011,
                        .extents = {EnumeratedExtent{.memory = extentMemory,
@@ -280,6 +281,7 @@ RunRecord everyKind() {
       .routine = 0x0080C0,
       .reg = InputRegister::X,
       .bits = 8,
+      .memory = std::nullopt,
       .values = {0, 2, 4, 6, 9},
       .enteredFrom = 0x008011,
       .extents = {EnumeratedExtent{.memory = 0x7E6000,
@@ -393,6 +395,63 @@ TEST(RomRecord, ARecordOfEveryKindReadsBackEqualAndRendersAgainToItsOwnText) {
   EXPECT_NE(text.find(" at vram $1000-$101F shown areas tilemap2+tiles1 depths 2+4 palette 1\n"), std::string::npos);
   EXPECT_NE(text.find(" origin image $000100-$00013B,$000200-$000203 registers $2137,$4214 save approximate\n"),
             std::string::npos);
+}
+
+// A memory input's outcome names the work-RAM address where a register input's
+// names the register, one word, and reads back equal.
+TEST(RomRecord, AMemoryInputsOutcomeIsWrittenAndReadBack) {
+  const std::vector<std::uint8_t> rom = liftingImage();
+  EnumeratedRun run = outcome({0, 2, 4, 6}, 0x7E6000);
+  run.reg = InputRegister::A;
+  run.bits = 16;
+  run.memory = 0x7F0012u;
+  RunRecord record;
+  record.observation.enumerated = {run};
+  const std::string text = renderRecord(record, rom);
+  EXPECT_NE(text.find("\nenumerated $00:80C0 $7F:0012 bits 16 values $0000-$0006/2 entered-from $00:8011\n"),
+            std::string::npos)
+      << text;
+  std::string error;
+  const std::optional<RunRecord> read = parseRecord(text, error);
+  ASSERT_TRUE(read.has_value()) << error;
+  EXPECT_TRUE(*read == record);
+  ASSERT_EQ(read->observation.enumerated.size(), 1u);
+  EXPECT_EQ(read->observation.enumerated[0].memory, std::optional<Address>(0x7F0012u));
+  EXPECT_FALSE(parseRecord(withLine(rom, "enumerated $00:80C0 Q bits 8 values $00 entered-from $00:8011"), error)
+                   .has_value());
+  EXPECT_NE(error.find("the register or the work-RAM address"), std::string::npos) << error;
+}
+
+// Two outcomes equal in every field but the address they set are two
+// outcomes, a routine's register inputs stand before its memory inputs, and
+// two of one address join.
+TEST(RomRecord, TwoOutcomesApartOnlyInTheirMemoryStayApart) {
+  EnumeratedRun first = outcome({0}, 0x7E6000);
+  first.reg = InputRegister::A;
+  first.bits = 16;
+  first.memory = 0x7F0014u;
+  EnumeratedRun second = first;
+  second.memory = 0x7F0012u;
+  second.values = {2};
+  EnumeratedRun registerInput = first;
+  registerInput.memory = std::nullopt;
+  registerInput.values = {6};
+  RunObservation into;
+  into.enumerated = {first};
+  RunObservation from;
+  from.enumerated = {second, registerInput};
+  joinObservation(into, from);
+  ASSERT_EQ(into.enumerated.size(), 3u);
+  EXPECT_EQ(into.enumerated[0].memory, std::nullopt);
+  EXPECT_EQ(into.enumerated[1].memory, std::optional<Address>(0x7F0012u));
+  EXPECT_EQ(into.enumerated[2].memory, std::optional<Address>(0x7F0014u));
+  EnumeratedRun again = first;
+  again.values = {4};
+  RunObservation more;
+  more.enumerated = {again};
+  joinObservation(into, more);
+  ASSERT_EQ(into.enumerated.size(), 3u);
+  EXPECT_EQ(into.enumerated[2].values, (std::vector<std::uint32_t>{0, 4}));
 }
 
 TEST(RomRecord, AReaderRefusesALineItCannotReadAndNamesIt) {
@@ -844,7 +903,7 @@ TEST(RomRecord, ARecordOfARunOfEachExampleCartridgeReadsBackEqual) {
   EXPECT_TRUE(reached && ran && noted && streamed && sampled);
   // The parameters — level 19, the long window, one thread — give these files,
   // byte for byte, on every platform.
-  EXPECT_EQ(files, 4680697128569359145u) << "the 28 records' files, byte for byte";
+  EXPECT_EQ(files, 17107898986048033494u) << "the 28 records' files, byte for byte";
   EXPECT_EQ(secondPass, 8570390983280928726u) << "second_pass's record file, byte for byte";
 }
 

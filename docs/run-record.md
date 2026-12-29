@@ -199,12 +199,12 @@ sample $0308 loop $0311 times 1 bytes B0123456789ABCDEF0B30FEDCBA987654321
 ### 2.10 What the toolkit ran
 
 ```
-enumerated <routine> A|X|Y bits 8|16 values <values>|none entered-from <site>
+enumerated <routine> A|X|Y|$BB:XXXX bits 8|16 values <values>|none entered-from <site>
   extent <address> bytes <n> classes <classes>|none values <bytes> sources <runs>|none origin <origin>
     carried <class> as <kind> register <register> from <site>
 ```
 
-An `enumerated` line is one outcome of the toolkit's runs of a routine: the routine, the register it set and at what width, the values that built this outcome, written as the manifest writes them (`$00-$06/2,$09`), and the call the run entered the routine from. Under it stand the extents the values wrote, in address order: the lowest address, the count, the classes the bytes went to joined by `+`, the bytes as work RAM held them when the routine returned, the image bytes they were built from, and their origin. A `carried` line is one of the value's own transfers that carried a byte of the extent: the class, the kind, the register and the instruction that started it. From the outcomes the toolkit kept for the `enumerating` example cartridge:
+An `enumerated` line is one outcome of the toolkit's runs of a routine: the routine; the register the toolkit set, or the work-RAM address it set the bytes at, `$7E:XXXX` or `$7F:XXXX`, one word either way; the width; the values that built this outcome, written as the manifest writes them (`$00-$06/2,$09`), and the call the run entered the routine from. Under it stand the extents the values wrote, in address order: the lowest address, the count, the classes the bytes went to joined by `+`, the bytes as work RAM held them when the routine returned, the image bytes they were built from, and their origin. A `carried` line is one of the value's own transfers that carried a byte of the extent: the class, the kind, the register and the instruction that started it. From the outcomes the toolkit kept for the `enumerating` example cartridge:
 
 ```
 enumerated $00:8100 X bits 16 values $0000 entered-from $00:804A

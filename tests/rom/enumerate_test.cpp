@@ -89,22 +89,23 @@ std::vector<std::uint32_t> evens(std::uint32_t count) {
 // ---- the plan -------------------------------------------------------------------
 
 // The writers of every staged extent and the routines that call them: the
-// four loaders whose index a caller bounds are planned; the writer whose index
-// it loads itself, the reset routine, the routine reset jumps to, the fifth
-// loader's X and the vertical-blank handler are each named once, in address
-// order.
+// four loaders whose index a caller bounds and the two that load and mask
+// their own are planned; the reset routine, the routine reset jumps to, the
+// fifth loader's X, the vertical-blank handler and the sixth routine's X are
+// each named once, in address order.
 TEST(RomEnumerate, TheWritersAndTheirCallersArePlanned) {
   const PlanAndNotes planned = planOf(enumerating(), enumeratingRom());
   std::vector<std::string> labels;
   for (const PlannedRoutine& routine : planned.plan.routines) labels.push_back(routine.label);
-  EXPECT_EQ(labels, (std::vector<std::string>{"sub_008100", "sub_008800", "sub_008B00", "sub_008D00"}));
+  EXPECT_EQ(labels, (std::vector<std::string>{"sub_008100", "sub_008500", "sub_008800", "sub_008B00", "sub_008D00",
+                                              "sub_009200"}));
   EXPECT_EQ(planned.notes,
             (std::vector<std::string>{
                 "enumerate reset: entered by a jump, no return to end at; not run",
-                "enumerate sub_008500: no input every path bounds; not run",
                 "enumerate loc_008700: entered by a jump, no return to end at; not run",
                 "enumerate sub_008D00: X is bounded on every path and read on none before it is written; not an input",
                 "enumerate nmi_native: entered by a jump, no return to end at; not run",
+                "enumerate sub_009200: X is bounded on every path and read on none before it is written; not an input",
             }));
 }
 
@@ -128,7 +129,7 @@ TEST(RomEnumerate, ABareSiteIsNotRun) {
   const PlanAndNotes planned = planOf(disassembly, enumeratingRom());
   ASSERT_FALSE(planned.notes.empty());
   EXPECT_EQ(planned.notes.front(), "enumerate $7E:1000: no routine holds the site; not run");
-  EXPECT_EQ(planned.plan.routines.size(), 4u) << "the routines are planned as before";
+  EXPECT_EQ(planned.plan.routines.size(), 6u) << "the routines are planned as before";
 }
 
 // A routine the analysis reaches by no path has no state at its entry.
@@ -152,7 +153,7 @@ TEST(RomEnumerate, ARoutineNoPathReachesIsNotRun) {
   std::vector<std::string> notes;
   const EnumerationPlan plan = enumerationPlan(disassembly, proven, notes);
   EXPECT_TRUE(plan.routines.empty());
-  for (const char* label : {"sub_008100", "sub_008500", "sub_008800", "sub_008B00"}) {
+  for (const char* label : {"sub_008100", "sub_008500", "sub_008800", "sub_008B00", "sub_009200"}) {
     EXPECT_TRUE(hasNote(notes, std::string("enumerate ") + label +
                                    ": no path the analysis follows reaches its entry; not run"))
         << label;
@@ -182,11 +183,17 @@ TEST(RomEnumerate, AnIndexComparedInTheCallerIsAnInput) {
   EXPECT_EQ(loader->inputs[0].values, (std::vector<std::uint32_t>{0, 1, 2, 3}));
 }
 
-// An index the routine loads from work RAM itself bounds nothing at its entry.
-TEST(RomEnumerate, AnIndexLoadedFromWorkRamIsNoInput) {
+// An index the routine loads from work RAM itself and masks is a memory input:
+// the address, at the width of the load, over the four values the mask admits.
+TEST(RomEnumerate, AnIndexLoadedFromWorkRamAndBoundedInsideIsAnInput) {
   const PlanAndNotes planned = planOf(enumerating(), enumeratingRom());
-  EXPECT_EQ(routineAt(planned.plan, 0x008500u), nullptr);
-  EXPECT_TRUE(hasNote(planned.notes, "enumerate sub_008500: no input every path bounds; not run"));
+  const PlannedRoutine* loader = routineAt(planned.plan, 0x008500u);
+  ASSERT_NE(loader, nullptr);
+  ASSERT_EQ(loader->inputs.size(), 1u);
+  EXPECT_EQ(loader->inputs[0].memory, std::optional<Address>(0x7F0012u));
+  EXPECT_EQ(loader->inputs[0].bits, 16u);
+  EXPECT_EQ(loader->inputs[0].values, (std::vector<std::uint32_t>{0, 2, 4, 6}));
+  for (const std::string& note : planned.notes) EXPECT_EQ(note.find("sub_008500"), std::string::npos) << note;
 }
 
 // The width is the entry's: A at eight bits for the loader entered with an
@@ -338,6 +345,147 @@ void putXBoundingReset(std::vector<std::uint8_t>& rom) {
       0x20u, 0x00u, 0x81u,         // $801A JSR !$8100
       0x80u, 0xFEu,                // $801D BRA *
   });
+}
+
+// Reset storing 4 at `$7F:0012` under the data bank `$7F` and calling `$8100`,
+// A16 X16, every register one value.
+void putMemoryIndexReset(std::vector<std::uint8_t>& rom) {
+  put(rom, 0x0000u, {
+      0x18u, 0xFBu,                // $8000 CLC / XCE
+      0xC2u, 0x30u,                // $8002 REP #$30
+      0xA2u, 0xFFu, 0x1Fu,         // $8004 LDX #$1FFF
+      0x9Au,                       // $8007 TXS
+      0xA9u, 0x00u, 0x00u,         // $8008 LDA #$0000
+      0x5Bu,                       // $800B TCD
+      0xE2u, 0x20u,                // $800C SEP #$20
+      0xA9u, 0x7Fu,                // $800E LDA #$7F
+      0x48u, 0xABu,                // $8010 PHA / PLB       DBR = $7F
+      0xC2u, 0x30u,                // $8012 REP #$30
+      0xA9u, 0x04u, 0x00u,         // $8014 LDA #$0004
+      0x8Du, 0x12u, 0x00u,         // $8017 STA !$0012      $7F:0012
+      0xA2u, 0x00u, 0x00u,         // $801A LDX #$0000
+      0xA0u, 0x00u, 0x00u,         // $801D LDY #$0000
+      0x20u, 0x00u, 0x81u,         // $8020 JSR !$8100
+      0x80u, 0xFEu,                // $8023 BRA *
+  });
+}
+
+// A loader that loads its index from `$7F:0012`, doubles it and then masks it.
+std::vector<std::uint8_t> computedIndexImage() {
+  std::vector<std::uint8_t> rom = loRomImage(1);
+  putMemoryIndexReset(rom);
+  put(rom, 0x0100u, {
+      0xADu, 0x12u, 0x00u,         // $8100 LDA !$0012      sub_008100
+      0x0Au,                       // $8103 ASL A           computed before the mask
+      0x29u, 0x06u, 0x00u,         // $8104 AND #$0006
+      0xAAu,                       // $8107 TAX
+      0xE2u, 0x20u,                // $8108 SEP #$20
+      0xBFu, 0x00u, 0x90u, 0x00u,  // $810A LDA $00:9000,X
+      0x8Fu, 0x00u, 0x00u, 0x7Fu,  // $810E STA $7F:0000
+  });
+  putPaletteSend(rom, 0x0112u);   // $8112
+  put(rom, 0x013Eu, {0x60u});      // $813E RTS
+  for (std::size_t i = 0; i < 8; ++i) rom[0x1000u + i] = static_cast<std::uint8_t>(0x50u + i);  // $9000
+  return rom;
+}
+
+TEST(RomEnumerate, AnIndexComputedBeforeItsBoundIsNoInput) {
+  const std::vector<std::uint8_t> rom = computedIndexImage();
+  const PlanAndNotes planned = planOf(disassembled(rom), rom);
+  EXPECT_EQ(routineAt(planned.plan, 0x008100u), nullptr);
+  EXPECT_TRUE(hasNote(planned.notes, "enumerate sub_008100: no input every path bounds; not run"));
+}
+
+// A loader that loads `$7F:0012` twice, masking it with `first` into X and with
+// `second` into Y: one input, the values either mask admits.
+std::vector<std::uint8_t> twoMasksImage(std::uint8_t first, std::uint8_t second) {
+  std::vector<std::uint8_t> rom = loRomImage(1);
+  putMemoryIndexReset(rom);
+  put(rom, 0x0100u, {
+      0xADu, 0x12u, 0x00u,         // $8100 LDA !$0012      sub_008100
+      0x29u, first, 0x00u,         // $8103 AND #first
+      0xAAu,                       // $8106 TAX
+      0xADu, 0x12u, 0x00u,         // $8107 LDA !$0012
+      0x29u, second, 0x00u,        // $810A AND #second
+      0xA8u,                       // $810D TAY
+      0xBFu, 0x00u, 0x90u, 0x00u,  // $810E LDA $00:9000,X
+      0xE2u, 0x20u,                // $8112 SEP #$20
+      0x8Fu, 0x00u, 0x00u, 0x7Fu,  // $8114 STA $7F:0000
+  });
+  putPaletteSend(rom, 0x0118u);   // $8118
+  put(rom, 0x0144u, {0x60u});      // $8144 RTS
+  for (std::size_t i = 0; i < 8; ++i) rom[0x1000u + i] = static_cast<std::uint8_t>(0x50u + i);  // $9000
+  return rom;
+}
+
+TEST(RomEnumerate, TwoLoadsOfOneAddressAreOneInput) {
+  const PlanAndNotes fixture = planOf(enumerating(), enumeratingRom());
+  const PlannedRoutine* sixth = routineAt(fixture.plan, 0x009200u);
+  ASSERT_NE(sixth, nullptr);
+  ASSERT_EQ(sixth->inputs.size(), 1u);
+  EXPECT_EQ(sixth->inputs[0].memory, std::optional<Address>(0x7F0018u));
+  EXPECT_EQ(sixth->inputs[0].values, (std::vector<std::uint32_t>{0, 2, 4, 6}));
+
+  // Either order: the wider mask first, and the narrower first, whose node
+  // holds two values where a later one holds four.
+  for (const auto& [first, second] : {std::pair<std::uint8_t, std::uint8_t>{0x06u, 0x02u}, {0x02u, 0x06u}}) {
+    const std::vector<std::uint8_t> rom = twoMasksImage(first, second);
+    const PlanAndNotes planned = planOf(disassembled(rom), rom);
+    const PlannedRoutine* loader = routineAt(planned.plan, 0x008100u);
+    ASSERT_NE(loader, nullptr) << (planned.notes.empty() ? "" : planned.notes.front());
+    ASSERT_EQ(loader->inputs.size(), 1u) << static_cast<unsigned>(first);
+    EXPECT_EQ(loader->inputs[0].memory, std::optional<Address>(0x7F0012u));
+    EXPECT_EQ(loader->inputs[0].bits, 16u);
+    EXPECT_EQ(loader->inputs[0].values, (std::vector<std::uint32_t>{0, 2, 4, 6})) << static_cast<unsigned>(first);
+  }
+}
+
+// A loader entered with A bounded by its caller, which also loads and masks
+// `$7F:0012`: two inputs, the register's first.
+std::vector<std::uint8_t> bothInputsImage() {
+  std::vector<std::uint8_t> rom = loRomImage(1);
+  put(rom, 0x0000u, {
+      0x18u, 0xFBu,                // $8000 CLC / XCE
+      0xC2u, 0x30u,                // $8002 REP #$30
+      0xA2u, 0xFFu, 0x1Fu,         // $8004 LDX #$1FFF
+      0x9Au,                       // $8007 TXS
+      0xA9u, 0x00u, 0x00u,         // $8008 LDA #$0000
+      0x5Bu,                       // $800B TCD
+      0xAFu, 0x10u, 0x00u, 0x7Eu,  // $800C LDA $7E:0010
+      0x29u, 0x03u, 0x00u,         // $8010 AND #$0003      A in {0, 1, 2, 3}
+      0xA2u, 0x00u, 0x00u,         // $8013 LDX #$0000
+      0xA0u, 0x00u, 0x00u,         // $8016 LDY #$0000
+      0x20u, 0x00u, 0x81u,         // $8019 JSR !$8100
+      0x80u, 0xFEu,                // $801C BRA *
+  });
+  put(rom, 0x0100u, {
+      0x0Au,                       // $8100 ASL A           sub_008100: reads A
+      0xAAu,                       // $8101 TAX
+      0xAFu, 0x12u, 0x00u, 0x7Fu,  // $8102 LDA $7F:0012
+      0x29u, 0x06u, 0x00u,         // $8106 AND #$0006
+      0xA8u,                       // $8109 TAY
+      0xBFu, 0x00u, 0x90u, 0x00u,  // $810A LDA $00:9000,X
+      0xE2u, 0x20u,                // $810E SEP #$20
+      0x8Fu, 0x00u, 0x00u, 0x7Fu,  // $8110 STA $7F:0000
+  });
+  putPaletteSend(rom, 0x0114u);   // $8114
+  put(rom, 0x0140u, {0x60u});      // $8140 RTS
+  for (std::size_t i = 0; i < 8; ++i) rom[0x1000u + i] = static_cast<std::uint8_t>(0x50u + i);  // $9000
+  return rom;
+}
+
+TEST(RomEnumerate, AMemoryInputAndARegisterInputAreBothRead) {
+  const std::vector<std::uint8_t> rom = bothInputsImage();
+  const PlanAndNotes planned = planOf(disassembled(rom), rom);
+  const PlannedRoutine* loader = routineAt(planned.plan, 0x008100u);
+  ASSERT_NE(loader, nullptr) << (planned.notes.empty() ? "" : planned.notes.front());
+  ASSERT_EQ(loader->inputs.size(), 2u);
+  EXPECT_EQ(loader->inputs[0].reg, InputRegister::A);
+  EXPECT_EQ(loader->inputs[0].memory, std::nullopt);
+  EXPECT_EQ(loader->inputs[0].values, (std::vector<std::uint32_t>{0, 1, 2, 3}));
+  EXPECT_EQ(loader->inputs[1].memory, std::optional<Address>(0x7F0012u));
+  EXPECT_EQ(loader->inputs[1].bits, 16u);
+  EXPECT_EQ(loader->inputs[1].values, (std::vector<std::uint32_t>{0, 2, 4, 6}));
 }
 
 // A loader bounded in X that saves X on the stack, builds its byte from a
@@ -555,6 +703,27 @@ const EnumeratedExtent* extentAt(const EnumeratedRun& run, Address memory) {
   return found == run.extents.end() ? nullptr : &*found;
 }
 
+// The loader of `bothInputsImage` run: its memory input sets a byte the loader reads and does
+// not index by, so every value of it builds what the register's recorded value
+// builds, and each input's outcome is a line of its own.
+TEST(RomEnumerate, AMemoryInputsOutcomeStandsApartFromARegisters) {
+  const std::vector<std::uint8_t> rom = bothInputsImage();
+  const Enumerated runs = enumerateRun(rom, disassembled(rom));
+  const EnumeratedRun* registerZero = nullptr;
+  const EnumeratedRun* memory = nullptr;
+  for (const EnumeratedRun& r : runs.second.enumerated) {
+    if (r.routine != 0x008100u) continue;
+    if (r.memory) memory = &r;
+    else if (std::find(r.values.begin(), r.values.end(), 0u) != r.values.end()) registerZero = &r;
+  }
+  ASSERT_NE(registerZero, nullptr);
+  ASSERT_NE(memory, nullptr);
+  EXPECT_EQ(registerZero->values, (std::vector<std::uint32_t>{0}));
+  EXPECT_EQ(*memory->memory, 0x7F0012u);
+  EXPECT_EQ(memory->values, (std::vector<std::uint32_t>{0, 2, 4, 6}));
+  EXPECT_EQ(memory->extents, registerZero->extents) << "the same bytes, two outcomes";
+}
+
 // The snapshot is the first invocation's: every value is entered from the
 // first call, whose index was entry 2, not the second's.
 TEST(RomEnumerate, TheSnapshotIsTheFirstInvocations) {
@@ -572,7 +741,7 @@ TEST(RomEnumerate, TheSecondRunMatchesTheFirst) {
   const Enumerated& runs = enumeratingRuns();
   EXPECT_EQ(runs.second.instructions, runs.first.instructions);
   EXPECT_EQ(runs.second.divergences, runs.first.divergences);
-  EXPECT_EQ(runs.second.variantsRun, 21u);
+  EXPECT_EQ(runs.second.variantsRun, 26u);
   const Enumerated off = enumerateRun(enumeratingRom(), enumerating(), 1);
   EXPECT_TRUE(off.second.enumerated.empty());
   EXPECT_EQ(off.second.variantsPlanned, 0u);
@@ -762,16 +931,18 @@ TEST(RomEnumerate, ARoutinesInvocationIsCountedToTheStepThatEndedIt) {
 
 // ---- the values -----------------------------------------------------------------
 
-// Every value of every input runs: eight for the first loader's X, four each
-// for the third and fourth loaders' A, five for the fifth's; the first
-// loader's five confined values are kept and its three others refused, and
-// every other value is kept.
+// Every value of every input runs: eight for the first loader's X, four for
+// the second's `$7F:0012`, four each for the third and fourth loaders' A, five
+// for the fifth's, and the first of the sixth's four for `$7F:0018`, which is
+// refused for the input and the rest not run; the first loader's five confined
+// values are kept and its three others refused, the second's two kept and two
+// refused, and every other value is kept.
 TEST(RomEnumerate, EveryAdmittedValueRuns) {
   const RunObservation& run = enumeratingRuns().second;
-  EXPECT_EQ(run.variantsPlanned, 21u);
-  EXPECT_EQ(run.variantsRun, 21u);
-  EXPECT_EQ(run.variantsReturned, 18u);
-  EXPECT_EQ(run.variantsConfined, 18u);
+  EXPECT_EQ(run.variantsPlanned, 29u);
+  EXPECT_EQ(run.variantsRun, 26u);
+  EXPECT_EQ(run.variantsReturned, 20u);
+  EXPECT_EQ(run.variantsConfined, 20u);
   for (std::uint32_t value = 0; value < 5; ++value) {
     const EnumeratedRun* r = runOf(run, 0x008D00u, value);
     ASSERT_NE(r, nullptr) << value;
@@ -863,12 +1034,12 @@ TEST(RomEnumerate, ADivergingVariantIsRefused) {
                                   .entryS = machine.state().cpu.s,
                                   .frame = 0,
                                   .spent = 0};
-  const detail::VariantSetting setting{.reg = InputRegister::X, .bits = 16, .value = 4};
+  const detail::VariantSetting setting{.reg = InputRegister::X, .bits = 16, .memory = std::nullopt, .value = 4};
   SnesState state = snapshot.state;
-  detail::setInput(state, setting);
+  ir::Provenance copy = snapshot.shadow;
+  detail::setInput(state, setting, copy);
   Snes sandbox{SnesConfig{.rom = rom}};
   ASSERT_TRUE(sandbox.restore(state));
-  ir::Provenance copy = snapshot.shadow;
   detail::Recorder rec{detail::MachineView{sandbox}, copy};
   copy.carries = &rec;
   sandbox.setObserver(&rec);
@@ -890,16 +1061,79 @@ TEST(RomEnumerate, ADivergingVariantIsRefused) {
   std::uint64_t cycles = 0;
   std::vector<bool> scratch(0x20000u, false);
   bool wroteScratch = false;
+  bool inputWritten = false;
   const InputScript none;
   detail::ScriptPads pads{none};
   const std::optional<EnumeratedRun> run =
-      detail::runVariant(snapshot, planned, {}, scratch, wroteScratch, setting, sandbox, step, rec, copy, rom, board,
-                         pads, routine.label, notes, cycles);
+      detail::runVariant(snapshot, planned, {}, scratch, wroteScratch, inputWritten, setting, sandbox, step, rec, copy,
+                         rom, board, pads, routine.label, notes, cycles);
   sandbox.setObserver(nullptr);
   EXPECT_FALSE(run.has_value());
   EXPECT_EQ(notes, (std::vector<std::string>{
                        "enumerate sub_008100 X=$0004: the lift disagreed with the machine at $00:8100; not lifted"}));
   EXPECT_GT(cycles, 0u);
+}
+
+// The second loader's four values, each set at `$7F:0012` in the snapshot:
+// entry 0 keeps the blob at `$8300`, entry 2 is the recorded entry's, the
+// run-length entry writes its counter outside the one invocation the run
+// recorded, and kind 3 writes `INIDISP`; the notes name the address.
+TEST(RomEnumerate, AMemoryInputSetsTheBytesInTheSnapshot) {
+  const Enumerated& runs = enumeratingRuns();
+  const EnumeratedRun* first = runOf(runs.second, 0x008500u, 0u);
+  ASSERT_NE(first, nullptr);
+  EXPECT_EQ(first->memory, std::optional<Address>(0x7F0012u));
+  EXPECT_EQ(first->bits, 16u);
+  EXPECT_EQ(first->values, (std::vector<std::uint32_t>{0}));
+  const EnumeratedExtent* raw = extentAt(*first, 0x7F0000u);
+  ASSERT_NE(raw, nullptr);
+  ASSERT_EQ(raw->values.size(), 32u);
+  for (std::size_t i = 0; i < 32; ++i) EXPECT_EQ(raw->values[i], i);
+  EXPECT_EQ(raw->sources, (std::vector<ir::OriginInterval>{{0x0300u, 0x0321u}}));
+  const EnumeratedRun* recorded = runOf(runs.second, 0x008500u, 4u);
+  ASSERT_NE(recorded, nullptr);
+  const EnumeratedExtent* entry2 = extentAt(*recorded, 0x7F0000u);
+  ASSERT_NE(entry2, nullptr);
+  ASSERT_EQ(entry2->values.size(), 32u);
+  for (std::size_t i = 0; i < 32; ++i) EXPECT_EQ(entry2->values[i], 0x20u + i);
+  EXPECT_EQ(runOf(runs.second, 0x008500u, 2u), nullptr);
+  EXPECT_EQ(runOf(runs.second, 0x008500u, 6u), nullptr);
+  EXPECT_TRUE(hasNote(runs.notes, "enumerate sub_008500 $7F:0012=$0002: wrote $7E:0006, outside what the run saw the "
+                                  "routine write; not lifted"));
+  EXPECT_TRUE(hasNote(runs.notes, "enumerate sub_008500 $7F:0012=$0006: wrote INIDISP, a register the run never saw "
+                                  "the routine write; not lifted"));
+}
+
+// Setting a memory input writes its bytes, low byte first, into the snapshot's
+// work RAM and gives them no origin and no writer in the shadow, through which
+// the run reads where they came from; the registers stay as they were.
+TEST(RomEnumerate, TheSuppliedBytesHaveNoOrigin) {
+  const std::vector<std::uint8_t>& rom = enumeratingRom();
+  const CartridgeBoard board = cartridgeBoard(rom);
+  Snes machine{SnesConfig{.rom = rom}};
+  while ((static_cast<Address>(machine.state().cpu.pbr) << 16 | machine.state().cpu.pc) != 0x008500u) {
+    (void)machine.step();
+  }
+  ir::Provenance shadow{board, rom.size(), 64};
+  const ir::Origin image = shadow.at(0x008014u);  // an image byte's origin
+  ASSERT_NE(image, ir::kNoOrigin);
+  for (const Address byte : {0x7F0012u, 0x7F0013u}) {
+    shadow.written(byte, image, ir::Writer{.site = 0x00806Du, .engine = true});
+  }
+  ASSERT_TRUE(shadow.writerOf(0x7F0012u).has_value());
+  const detail::VariantSetting setting{.reg = InputRegister::A, .bits = 16, .memory = 0x7F0012u, .value = 0x0306u};
+  SnesState state = machine.state();
+  ir::Provenance copy = shadow;
+  detail::setInput(state, setting, copy);
+  EXPECT_EQ(state.wram[0x10012u], 0x06u);
+  EXPECT_EQ(state.wram[0x10013u], 0x03u);
+  EXPECT_EQ(state.cpu.a, machine.state().cpu.a);
+  EXPECT_EQ(state.cpu.x, machine.state().cpu.x);
+  for (const Address byte : {0x7F0012u, 0x7F0013u}) {
+    EXPECT_EQ(copy.originOf(byte), std::optional<ir::Origin>(ir::kNoOrigin)) << byte;
+    EXPECT_FALSE(copy.writerOf(byte).has_value()) << byte;
+  }
+  EXPECT_TRUE(shadow.writerOf(0x7F0012u).has_value()) << "the snapshot's own shadow is left as it was";
 }
 
 // The values run once the run is over, against everything the run saw: entry
@@ -1237,6 +1471,61 @@ TEST(RomEnumerate, TheValuesOfALineAreWrittenAsRuns) {
   EXPECT_EQ(inputValuesText(16, std::vector<std::uint32_t>{4}), "$0004");
 }
 
+// The sixth routine stores its index at `$7F:0018` before it loads it: its first
+// value writes the input's bytes before reading them, and the input is refused
+// once; its other values are planned and not run, nothing is kept for it, and
+// the file its recorded run sent stays the run's own.
+TEST(RomEnumerate, AnInputWrittenBeforeItIsReadIsRefusedOnce) {
+  const Enumerated& runs = enumeratingRuns();
+  const std::string refused = "enumerate sub_009200 $7F:0018: written before it is read; not run";
+  EXPECT_EQ(std::count(runs.notes.begin(), runs.notes.end(), refused), 1);
+  for (const std::string& note : runs.notes) {
+    if (note.rfind("enumerate sub_009200 ", 0) == 0) {
+      EXPECT_EQ(note, refused);
+    }
+  }
+  EXPECT_TRUE(std::none_of(runs.second.enumerated.begin(), runs.second.enumerated.end(),
+                           [](const EnumeratedRun& r) { return r.routine == 0x009200u; }));
+  const std::string manifest = renderManifest(enumerating());
+  EXPECT_TRUE(enumeratedLinesBy(manifest, "sub_009200").empty());
+  EXPECT_NE(manifest.find("\nstaged   vram/00_9410.bin at $7F:0500 bytes 16 to Vram by sub_009200 exact\n"),
+            std::string::npos)
+      << manifest;
+}
+
+// A memory input's outcome names the address where a register's names the
+// register, in the `by` field's one word.
+TEST(RomEnumerate, AMemoryInputsLineNamesTheAddress) {
+  const std::vector<std::string> lines = enumeratedLinesBy(renderManifest(enumerating()), "sub_008500");
+  EXPECT_EQ(lines, (std::vector<std::string>{
+                       "enumerated vram/00_8380.bin at $7F:0000 bytes 32 to Vram by sub_008500 $7F:0012=$0004 entered "
+                       "from $00:8076 exact",
+                       "enumerated vram/00_8300.bin at $7F:0000 bytes 32 to Vram by sub_008500 $7F:0012=$0000 entered "
+                       "from $00:8076 exact",
+                   }));
+}
+
+// The summary counts a memory input's values with a register input's: every
+// value the plan holds is planned, and the sixth routine's three after its
+// refused first are planned and not run.
+TEST(RomEnumerate, TheSummaryCountsMemoryInputsWithTheRest) {
+  const PlanAndNotes planned = planOf(enumerating(), enumeratingRom());
+  std::uint64_t values = 0;
+  std::uint64_t memory = 0;
+  for (const PlannedRoutine& routine : planned.plan.routines) {
+    for (const EnumerationInput& input : routine.inputs) {
+      values += input.values.size();
+      if (input.memory) memory += input.values.size();
+    }
+  }
+  EXPECT_EQ(memory, 8u);
+  const EnumerationCount& count = enumerating().enumeration;
+  EXPECT_EQ(count.planned, values);
+  EXPECT_EQ(count.planned, 29u);
+  EXPECT_EQ(count.run, count.planned - 3u);
+  EXPECT_EQ(count.returned, 20u);
+}
+
 // A loader indexed in X that writes `$7F:0000` and `$7F:0100` and sends one
 // of them on channel 0 to the register its entry names: entry 0, the run's,
 // sends `$7F:0000` to the palette; entry 1 sends `$7F:0100`, which no recorded
@@ -1570,7 +1859,8 @@ RunObservation valuesFrom(const SteppedToEntry& run, std::shared_ptr<const detai
   detail::Planned planned;
   planned.routine = PlannedRoutine{.address = 0x008100u,
                                    .label = "sub_008100",
-                                   .inputs = {EnumerationInput{.reg = InputRegister::X, .bits = 16, .values = {0, 4, 8}}}};
+                                   .inputs = {EnumerationInput{.reg = InputRegister::X, .bits = 16, .values = {0, 4, 8},
+                                                               .memory = std::nullopt}}};
   planned.longest = kSecond;
   planned.footprint.assign(0x20000u, true);
   for (std::uint16_t r = 0x2100u; r <= 0x43FFu; ++r) planned.registers.insert(r);

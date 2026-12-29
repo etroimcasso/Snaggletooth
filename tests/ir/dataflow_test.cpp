@@ -143,6 +143,45 @@ Node nodeOf(std::vector<std::uint8_t> bytes, Address address, const Cpu65816Mode
 
 const ImageReader kNoImage = [](Address) { return std::optional<std::uint8_t>{}; };
 
+// One instruction of a program built by hand: its bytes and the mode it is
+// decoded under.
+struct Built {
+  std::vector<std::uint8_t> bytes;
+  Cpu65816Mode mode;
+};
+
+// A program of instructions placed one after another from `origin`, the
+// analysis run over it from `origin` with nothing known but the program bank,
+// and loads answered from `image` and nothing else.
+struct BuiltFlow {
+  Program program;
+  Dataflow flow;
+
+  BuiltFlow(const std::vector<Built>& instructions, Address origin, ImageReader image = kNoImage)
+      : program(programOf(instructions, origin)),
+        flow(program, {FlowEntry{.address = origin, .state = entryState(origin)}}, {}, std::move(image),
+             [](Address a) { return std::optional<Address>(a); }) {}
+
+  [[nodiscard]] const State& at(Address address) const {
+    const State* state = flow.before(address);
+    EXPECT_NE(state, nullptr) << "no path reaches $" << std::hex << address;
+    static const State nothing;
+    return state ? *state : nothing;
+  }
+
+  static Program programOf(const std::vector<Built>& instructions, Address origin) {
+    Program out;
+    Address address = origin;
+    for (const Built& built : instructions) {
+      const std::optional<disasm::Instruction> decoded = disasm::decodeAt(built.bytes, address, address, built.mode);
+      EXPECT_TRUE(decoded.has_value());
+      out.nodes.push_back(liftInstruction(*decoded, built.mode));
+      address += static_cast<Address>(built.bytes.size());
+    }
+    return out;
+  }
+};
+
 }  // namespace
 
 // ---- what the idioms prove ----------------------------------------------------------
@@ -672,7 +711,7 @@ TEST(Dataflow, FetchAndIdleLeaveTheDerivedStateUnchanged) {
 
 TEST(Dataflow, AMaskOverAValueNotKnownBoundsItToTheMasksSubsets) {
   const Evaluation ev = evaluate(nodeOf({0x29u, 0x05u}, 0x008000u, Cpu65816Mode::native(true, true)), State{}, kNoImage);
-  EXPECT_EQ(ev.after.registers.aLow, (Values{true, {0u, 1u, 4u, 5u}, std::nullopt, 0}));
+  EXPECT_EQ(ev.after.registers.aLow, (Values{true, {0u, 1u, 4u, 5u}, std::nullopt, 0, std::nullopt}));
   const Evaluation wide = evaluate(nodeOf({0x29u, 0xFFu, 0x03u}, 0x008000u, Cpu65816Mode::native(false, true)), State{}, kNoImage);
   EXPECT_FALSE(wide.after.registers.aLow.known) << "a ten-bit mask admits more values than are worth knowing";
 }
@@ -683,13 +722,13 @@ TEST(Dataflow, AMaskOverAValueNotKnownBoundsItToTheMasksSubsets) {
 TEST(Dataflow, TwoSetsTogetherAreEachValueOnceAndNotKnownPastTheMost) {
   const Node xce = nodeOf({0xFBu}, 0x008000u, Cpu65816Mode::native(true, true));
   State shared;
-  shared.registers.s = Values{true, {0x0100u, 0x0105u, 0x0205u}, std::nullopt, 0};
-  EXPECT_EQ(evaluate(xce, shared, kNoImage).after.registers.s, (Values{true, {0x0100u, 0x0105u, 0x0205u}, std::nullopt, 0}))
+  shared.registers.s = Values{true, {0x0100u, 0x0105u, 0x0205u}, std::nullopt, 0, std::nullopt};
+  EXPECT_EQ(evaluate(xce, shared, kNoImage).after.registers.s, (Values{true, {0x0100u, 0x0105u, 0x0205u}, std::nullopt, 0, std::nullopt}))
       << "$0205 pinned is $0105, which the set holds";
   State apart;
-  apart.registers.s = Values{true, {0x0203u, 0x0301u}, std::nullopt, 0};
+  apart.registers.s = Values{true, {0x0203u, 0x0301u}, std::nullopt, 0, std::nullopt};
   EXPECT_EQ(evaluate(xce, apart, kNoImage).after.registers.s,
-            (Values{true, {0x0101u, 0x0103u, 0x0203u, 0x0301u}, std::nullopt, 0}));
+            (Values{true, {0x0101u, 0x0103u, 0x0203u, 0x0301u}, std::nullopt, 0, std::nullopt}));
   // 256 values and the 256 they pin to: the most a set holds.
   State most;
   most.registers.s.known = true;
@@ -723,13 +762,13 @@ TEST(Dataflow, AStoreCarriesTheAddressesAndValuesItCanMove) {
   State before = resetState();
   before.registers.d = Values::one(0x4300u);
   before.registers.aLow = Values::one(0x18u);
-  before.registers.xLow = Values{true, {0u, 1u}, std::nullopt, 0};
+  before.registers.xLow = Values{true, {0u, 1u}, std::nullopt, 0, std::nullopt};
   before.registers.xHigh = Values::one(0u);
   // STA $00,X under D = $4300 with X one of two values reaches two addresses.
   const Evaluation ev = evaluate(nodeOf({0x95u, 0x00u}, 0x008000u, Cpu65816Mode::native(true, true)), before, kNoImage);
   ASSERT_EQ(ev.accesses.size(), 1u);
   EXPECT_EQ(ev.accesses[0].op, Op::Store);
-  EXPECT_EQ(ev.accesses[0].address, (Values{true, {0x4300u, 0x4301u}, std::nullopt, 0}));
+  EXPECT_EQ(ev.accesses[0].address, (Values{true, {0x4300u, 0x4301u}, std::nullopt, 0, std::nullopt}));
   EXPECT_EQ(ev.accesses[0].value, Values::one(0x18u));
 }
 
@@ -779,6 +818,297 @@ TEST(Dataflow, AnArithmeticResultWithTheCarryInItIsNotKnown) {
   EXPECT_FALSE(adc.after.registers.aLow.known) << "the carry is not followed";
   const Evaluation inc = evaluate(nodeOf({0x1Au}, 0x008000u, Cpu65816Mode::native(true, true)), before, kNoImage);
   EXPECT_EQ(inc.after.registers.aLow, Values::one(0x11u)) << "an increment has no carry in";
+}
+
+// ---- a sixteen-bit register held whole ------------------------------------------------
+
+// `CMP #$0180 ; BCS` bounds A to the 384 values below the immediate on the edge
+// not taken. The two bytes alone are 0-255 and 0-1, whose product is 512 values;
+// the whole set is what the register holds.
+TEST(Dataflow, ASixteenBitCompareBoundHoldsTheValuesBelowIt) {
+  const Cpu65816Mode wide = Cpu65816Mode::native(false, false);
+  const BuiltFlow built({{{0xC9u, 0x80u, 0x01u}, wide},  // $8000 CMP #$0180
+                         {{0xB0u, 0x01u}, wide},         // $8003 BCS $8006
+                         {{0xEAu}, wide},                // $8005 NOP
+                         {{0xEAu}, wide}},               // $8006 NOP
+                        0x008000u);
+  const RegisterState& below = built.at(0x008005u).registers;
+  const Values a = below.a();
+  ASSERT_TRUE(a.known);
+  EXPECT_EQ(a.values.size(), 384u);
+  EXPECT_EQ(a.values.front(), 0u);
+  EXPECT_EQ(a.values.back(), 0x17Fu);
+  EXPECT_EQ(below.aLow.values.size(), 256u);
+  EXPECT_EQ(below.aHigh, (Values{true, {0u, 1u}, std::nullopt, 0, std::nullopt}));
+  EXPECT_FALSE(built.at(0x008006u).registers.a().known) << "the edge taken proves nothing, and the meet with it is not known";
+}
+
+// An eight-bit compare over a register held whole keeps the values whose low
+// byte passes, and the high byte follows them: of 0-383, the values whose low
+// byte is $80 or more are $80-$FF alone, with the high byte zero — not the 256
+// values the bytes would hold apart, which reach $180-$1FF.
+TEST(Dataflow, AnEightBitCompareFiltersTheWholeByItsLowByte) {
+  const Cpu65816Mode wide = Cpu65816Mode::native(false, false);
+  const Cpu65816Mode narrow = Cpu65816Mode::native(true, false);
+  const BuiltFlow built({{{0xC9u, 0x80u, 0x01u}, wide},  // $8000 CMP #$0180
+                         {{0xB0u, 0x08u}, wide},         // $8003 BCS $800D
+                         {{0xE2u, 0x20u}, wide},         // $8005 SEP #$20
+                         {{0xC9u, 0x80u}, narrow},       // $8007 CMP #$80
+                         {{0xB0u, 0x01u}, narrow},       // $8009 BCS $800C
+                         {{0x60u}, narrow},              // $800B RTS
+                         {{0xEAu}, narrow},              // $800C NOP
+                         {{0xEAu}, wide}},               // $800D NOP
+                        0x008000u);
+  const RegisterState& passed = built.at(0x00800Cu).registers;
+  const Values a = passed.a();
+  ASSERT_TRUE(a.known);
+  EXPECT_EQ(a.values.size(), 128u);
+  EXPECT_EQ(a.values.front(), 0x80u);
+  EXPECT_EQ(a.values.back(), 0xFFu);
+  EXPECT_EQ(passed.aHigh, (Values{true, {0u}, std::nullopt, 0, std::nullopt}));
+  EXPECT_FALSE(passed.aWhole.has_value()) << "the bytes hold $80-$FF, so no whole is kept";
+
+  const RegisterState& failed = built.at(0x00800Bu).registers;
+  const Values below = failed.a();
+  ASSERT_TRUE(below.known);
+  EXPECT_EQ(below.values.size(), 256u) << "0-$7F and $100-$17F";
+  EXPECT_EQ(below.values.back(), 0x17Fu);
+  EXPECT_EQ(failed.aHigh, (Values{true, {0u, 1u}, std::nullopt, 0, std::nullopt}));
+}
+
+// A whole index register under `SEP #$10` holds its values and their low bytes
+// together, since the node does not say which way the width went; the node after,
+// run under eight-bit index registers, holds the low bytes alone; and `REP #$10`
+// keeps what the eight-bit register held.
+TEST(Dataflow, TheWholeSetFollowsAnEightBitIndexAndANarrowing) {
+  const Cpu65816Mode wide = Cpu65816Mode::native(false, false);
+  const Cpu65816Mode narrow = Cpu65816Mode::native(false, true);
+  const BuiltFlow built({{{0xE0u, 0x80u, 0x01u}, wide},  // $8000 CPX #$0180
+                         {{0xB0u, 0x06u}, wide},         // $8003 BCS $800B
+                         {{0xE2u, 0x10u}, wide},         // $8005 SEP #$10
+                         {{0xEAu}, narrow},              // $8007 NOP
+                         {{0xC2u, 0x10u}, narrow},       // $8008 REP #$10
+                         {{0xEAu}, wide},                // $800A NOP
+                         {{0xEAu}, wide}},               // $800B NOP
+                        0x008000u);
+  const Values before = built.at(0x008005u).registers.x();
+  ASSERT_TRUE(before.known);
+  EXPECT_EQ(before.values.size(), 384u);
+
+  const Node sep = nodeOf({0xE2u, 0x10u}, 0x008005u, wide);
+  const Values atTheNarrowing = evaluate(sep, built.at(0x008005u), kNoImage).after.registers.x();
+  ASSERT_TRUE(atTheNarrowing.known);
+  EXPECT_EQ(atTheNarrowing.values.size(), 384u) << "0-383 and their low bytes, 0-255, together";
+  EXPECT_EQ(atTheNarrowing.values.back(), 0x17Fu);
+
+  const Node nop = nodeOf({0xEAu}, 0x008007u, narrow);
+  const Values eight = evaluate(nop, built.at(0x008007u), kNoImage).after.registers.x();
+  ASSERT_TRUE(eight.known);
+  EXPECT_EQ(eight.values.size(), 256u);
+  EXPECT_EQ(eight.values.back(), 0xFFu);
+
+  const Values widened = built.at(0x00800Au).registers.x();
+  ASSERT_TRUE(widened.known);
+  EXPECT_EQ(widened.values.size(), 256u);
+  EXPECT_EQ(widened.values.back(), 0xFFu);
+}
+
+// The stack holds bytes. A sixteen-bit set its two bytes cannot hold is pushed as
+// two bytes not known, so the pull after it knows nothing rather than the product.
+TEST(Dataflow, APushedSetThatIsNotAProductIsNotKnownWhenPulled) {
+  const Cpu65816Mode wide = Cpu65816Mode::native(false, false);
+  const BuiltFlow built({{{0xC9u, 0x80u, 0x01u}, wide},  // $8000 CMP #$0180
+                         {{0xB0u, 0x03u}, wide},         // $8003 BCS $8008
+                         {{0x48u}, wide},                // $8005 PHA
+                         {{0x68u}, wide},                // $8006 PLA
+                         {{0xEAu}, wide},                // $8007 NOP
+                         {{0xEAu}, wide}},               // $8008 NOP
+                        0x008000u);
+  EXPECT_EQ(built.at(0x008005u).registers.a().values.size(), 384u);
+  const RegisterState& pulled = built.at(0x008007u).registers;
+  EXPECT_FALSE(pulled.a().known);
+  EXPECT_FALSE(pulled.aLow.known);
+  EXPECT_FALSE(pulled.aHigh.known);
+}
+
+// `AND #$01FE ; TAX ; CPX #$0180 ; BCS` bounds X to the 192 even values below
+// $180, and a jump through a table indexed by it derives one destination per
+// slot those values select — not the 256 the product of the bytes would, which
+// reach the 64 words past the table.
+TEST(Dataflow, AJumpTableIsDerivedForTheValuesBelowTheBoundAlone) {
+  const Cpu65816Mode wide = Cpu65816Mode::native(false, false);
+  std::vector<std::uint8_t> table;
+  for (std::uint32_t slot = 0; slot < 192u; ++slot) {
+    const std::uint32_t target = 0xA000u + 4u * slot;
+    table.push_back(static_cast<std::uint8_t>(target & 0xFFu));
+    table.push_back(static_cast<std::uint8_t>(target >> 8));
+  }
+  for (std::uint32_t past = 0; past < 64u; ++past) {  // the words after the table
+    table.push_back(static_cast<std::uint8_t>(past));
+    table.push_back(0xB0u);
+  }
+  const ImageReader image = [table](Address address) -> std::optional<std::uint8_t> {
+    if (address < 0x009000u || address >= 0x009000u + table.size()) return std::nullopt;
+    return table[address - 0x009000u];
+  };
+  const BuiltFlow built({{{0x29u, 0xFEu, 0x01u}, wide},  // $8000 AND #$01FE
+                         {{0xAAu}, wide},                // $8003 TAX
+                         {{0xE0u, 0x80u, 0x01u}, wide},  // $8004 CPX #$0180
+                         {{0xB0u, 0x03u}, wide},         // $8007 BCS $800C
+                         {{0x7Cu, 0x00u, 0x90u}, wide},  // $8009 JMP ($9000,X)
+                         {{0xEAu}, wide}},               // $800C NOP
+                        0x008000u, image);
+  const std::vector<DerivedTarget>& derived = built.flow.derived();
+  EXPECT_EQ(derived.size(), 192u);
+  for (const DerivedTarget& d : derived) {
+    EXPECT_EQ(d.site, 0x008009u);
+    EXPECT_LT(d.target & 0xFFFFu, 0xB000u) << "a word past the table";
+  }
+}
+
+// ---- where a value was loaded from -----------------------------------------------------
+
+// `LDA !$0012` under the data bank `$7F` loads from one work-RAM address every
+// path proves: each byte carries its own address and the register whole the
+// first, at sixteen bits. A bank the paths do not prove, and a pointer read from
+// work RAM, name nothing; a bank that mirrors work RAM names the address in
+// bank `$7E`.
+TEST(Dataflow, ALoadFromOneProvenWorkRamAddressCarriesIt) {
+  const Cpu65816Mode wide = Cpu65816Mode::native(false, false);
+  const Node load = nodeOf({0xADu, 0x12u, 0x00u}, 0x008000u, wide);  // LDA !$0012
+  State proven;
+  proven.registers.dbr = Values::one(0x7Fu);
+  const RegisterState& r = evaluate(load, proven, kNoImage).after.registers;
+  EXPECT_EQ(r.aLow.from, (Loaded{.address = 0x7F0012u, .bits = 8}));
+  EXPECT_EQ(r.aHigh.from, (Loaded{.address = 0x7F0013u, .bits = 8}));
+  EXPECT_EQ(r.a().from, (Loaded{.address = 0x7F0012u, .bits = 16}));
+  EXPECT_FALSE(r.a().known);
+
+  EXPECT_FALSE(evaluate(load, State{}, kNoImage).after.registers.a().from.has_value()) << "the data bank not known";
+
+  State mirror;
+  mirror.registers.dbr = Values::one(0x00u);
+  EXPECT_EQ(evaluate(load, mirror, kNoImage).after.registers.a().from, (Loaded{.address = 0x7E0012u, .bits = 16}));
+
+  State direct;
+  direct.registers.d = Values::one(0u);
+  direct.registers.dbr = Values::one(0x7Fu);
+  const Node indirect = nodeOf({0xA7u, 0x00u}, 0x008000u, wide);  // LDA [$00]
+  EXPECT_FALSE(evaluate(indirect, direct, kNoImage).after.registers.a().from.has_value()) << "a load through a pointer";
+}
+
+// A mask over the loaded value bounds it to the mask's subsets, and the set
+// keeps the address, at sixteen bits and at eight.
+TEST(Dataflow, TheAddressStaysOnTheSetAMaskBoundsTheValueTo) {
+  const Cpu65816Mode wide = Cpu65816Mode::native(false, false);
+  State state;
+  state.registers.dbr = Values::one(0x7Fu);
+  state = evaluate(nodeOf({0xADu, 0x12u, 0x00u}, 0x008000u, wide), state, kNoImage).after;  // LDA !$0012
+  state = evaluate(nodeOf({0x29u, 0x06u, 0x00u}, 0x008003u, wide), state, kNoImage).after;  // AND #$0006
+  const Values a = state.registers.a();
+  EXPECT_EQ(a.values, (std::vector<std::uint32_t>{0u, 2u, 4u, 6u}));
+  EXPECT_EQ(a.from, (Loaded{.address = 0x7F0012u, .bits = 16}));
+
+  const Cpu65816Mode narrow = Cpu65816Mode::native(true, false);
+  State byte;
+  byte.registers.dbr = Values::one(0x7Fu);
+  byte = evaluate(nodeOf({0xADu, 0x12u, 0x00u}, 0x008000u, narrow), byte, kNoImage).after;  // LDA !$0012
+  byte = evaluate(nodeOf({0x29u, 0x06u}, 0x008003u, narrow), byte, kNoImage).after;         // AND #$06
+  EXPECT_EQ(byte.registers.aLow.values, (std::vector<std::uint32_t>{0u, 2u, 4u, 6u}));
+  EXPECT_EQ(byte.registers.aLow.from, (Loaded{.address = 0x7F0012u, .bits = 8}));
+}
+
+// `CMP #$0004 ; BCS` after the load bounds A to 0-3 on the edge not taken, and
+// the set keeps the address; the edge taken proves nothing.
+TEST(Dataflow, AndOnTheSetACompareBoundsItTo) {
+  const Cpu65816Mode wide = Cpu65816Mode::native(false, false);
+  const BuiltFlow built({{{0xAFu, 0x12u, 0x00u, 0x7Fu}, wide},  // $8000 LDA $7F:0012
+                         {{0xC9u, 0x04u, 0x00u}, wide},         // $8004 CMP #$0004
+                         {{0xB0u, 0x01u}, wide},                // $8007 BCS $800A
+                         {{0xEAu}, wide},                       // $8009 NOP
+                         {{0xEAu}, wide}},                      // $800A NOP
+                        0x008000u);
+  const RegisterState& below = built.at(0x008009u).registers;
+  EXPECT_EQ(below.aLow.values, (std::vector<std::uint32_t>{0u, 1u, 2u, 3u}));
+  EXPECT_EQ(below.aLow.from, (Loaded{.address = 0x7F0012u, .bits = 8}));
+  EXPECT_EQ(below.a().values, (std::vector<std::uint32_t>{0u, 1u, 2u, 3u}));
+  EXPECT_EQ(below.a().from, (Loaded{.address = 0x7F0012u, .bits = 16}));
+  EXPECT_FALSE(built.at(0x00800Au).registers.a().known);
+}
+
+// A shift, an increment or an addition computes with the value, and the set a
+// mask then bounds the result to names no address.
+TEST(Dataflow, ArithmeticDropsTheAddress) {
+  const Cpu65816Mode wide = Cpu65816Mode::native(false, false);
+  State loaded;
+  loaded.registers.dbr = Values::one(0x7Fu);
+  loaded = evaluate(nodeOf({0xADu, 0x12u, 0x00u}, 0x008000u, wide), loaded, kNoImage).after;  // LDA !$0012
+  ASSERT_TRUE(loaded.registers.a().from.has_value());
+  const Node mask = nodeOf({0x29u, 0x06u, 0x00u}, 0x008004u, wide);  // AND #$0006
+  for (const std::vector<std::uint8_t>& computes : {std::vector<std::uint8_t>{0x0Au},                // ASL A
+                                                    std::vector<std::uint8_t>{0x1Au},                // INC A
+                                                    std::vector<std::uint8_t>{0x69u, 0x01u, 0x00u}}) {  // ADC #$0001
+    const State computed = evaluate(nodeOf(computes, 0x008003u, wide), loaded, kNoImage).after;
+    const Values a = evaluate(mask, computed, kNoImage).after.registers.a();
+    EXPECT_TRUE(a.known);
+    EXPECT_FALSE(a.from.has_value()) << "opcode $" << std::hex << static_cast<unsigned>(computes.front());
+  }
+}
+
+// A transfer, a push and the pull of it, and `XBA` twice carry the address with
+// the value; between the two `XBA`s the bytes are swapped and the register
+// whole names nothing.
+TEST(Dataflow, ACopyAPushAndAPullKeepTheAddress) {
+  const Cpu65816Mode wide = Cpu65816Mode::native(false, false);
+  const Loaded whole{.address = 0x7F0012u, .bits = 16};
+  State state;
+  state.registers.dbr = Values::one(0x7Fu);
+  state = evaluate(nodeOf({0xADu, 0x12u, 0x00u}, 0x008000u, wide), state, kNoImage).after;  // LDA !$0012
+  state = evaluate(nodeOf({0x29u, 0x06u, 0x00u}, 0x008003u, wide), state, kNoImage).after;  // AND #$0006
+  state = evaluate(nodeOf({0xAAu}, 0x008006u, wide), state, kNoImage).after;                // TAX
+  EXPECT_EQ(state.registers.x().from, whole);
+  EXPECT_EQ(state.registers.x().values, (std::vector<std::uint32_t>{0u, 2u, 4u, 6u}));
+  state = evaluate(nodeOf({0x48u}, 0x008007u, wide), state, kNoImage).after;  // PHA
+  state = evaluate(nodeOf({0xA9u, 0x00u, 0x00u}, 0x008008u, wide), state, kNoImage).after;  // LDA #$0000
+  EXPECT_FALSE(state.registers.a().from.has_value());
+  state = evaluate(nodeOf({0x68u}, 0x00800Bu, wide), state, kNoImage).after;  // PLA
+  EXPECT_EQ(state.registers.a().from, whole);
+  EXPECT_EQ(state.registers.a().values, (std::vector<std::uint32_t>{0u, 2u, 4u, 6u}));
+  state = evaluate(nodeOf({0xEBu}, 0x00800Cu, wide), state, kNoImage).after;  // XBA
+  EXPECT_FALSE(state.registers.a().from.has_value());
+  EXPECT_EQ(state.registers.aHigh.from, (Loaded{.address = 0x7F0012u, .bits = 8}));
+  state = evaluate(nodeOf({0xEBu}, 0x00800Du, wide), state, kNoImage).after;  // XBA
+  EXPECT_EQ(state.registers.a().from, whole);
+}
+
+// A routine entered with a bounded index knows the values and not where the
+// caller loaded them from; a routine that loads and masks a value and returns
+// it gives the caller the address with the set.
+TEST(Dataflow, ACallsEntryDropsTheAddressAndAReturnKeepsIt) {
+  const Cpu65816Mode wide = Cpu65816Mode::native(false, false);
+  const BuiltFlow caller({{{0xAFu, 0x12u, 0x00u, 0x7Fu}, wide},  // $8000 LDA $7F:0012
+                          {{0x29u, 0x06u, 0x00u}, wide},         // $8004 AND #$0006
+                          {{0xAAu}, wide},                       // $8007 TAX
+                          {{0x20u, 0x0Du, 0x80u}, wide},         // $8008 JSR !$800D
+                          {{0x80u, 0xFEu}, wide},                // $800B BRA *
+                          {{0xEAu}, wide},                       // $800D NOP   the routine
+                          {{0x60u}, wide}},                      // $800E RTS
+                         0x008000u);
+  const Values entered = caller.at(0x00800Du).registers.x();
+  EXPECT_EQ(entered.values, (std::vector<std::uint32_t>{0u, 2u, 4u, 6u}));
+  EXPECT_FALSE(entered.from.has_value());
+
+  const BuiltFlow returned({{{0x20u, 0x06u, 0x80u}, wide},          // $8000 JSR !$8006
+                            {{0xEAu}, wide},                        // $8003 NOP
+                            {{0x80u, 0xFEu}, wide},                 // $8004 BRA *
+                            {{0xAFu, 0x12u, 0x00u, 0x7Fu}, wide},   // $8006 LDA $7F:0012  the routine
+                            {{0x29u, 0x06u, 0x00u}, wide},          // $800A AND #$0006
+                            {{0xAAu}, wide},                        // $800D TAX
+                            {{0x60u}, wide}},                       // $800E RTS
+                           0x008000u);
+  const Values back = returned.at(0x008003u).registers.x();
+  EXPECT_EQ(back.values, (std::vector<std::uint32_t>{0u, 2u, 4u, 6u}));
+  EXPECT_EQ(back.from, (Loaded{.address = 0x7F0012u, .bits = 16}));
 }
 
 }  // namespace snaggletooth::ir
